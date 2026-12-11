@@ -212,26 +212,26 @@
 <style>
   .space-details { min-width: 0; min-height: 0; overflow: auto; padding: .9rem; border-left: 1px solid var(--border, rgba(127,127,127,.22)); }
   .space-details section + section { margin-top: 1.25rem; padding-top: 1rem; border-top: 1px solid var(--border, rgba(127,127,127,.22)); }
-  .space-details h2 { margin: 0 0 .6rem; font-size: .9rem; }
-  .space-details h3 { margin: .75rem 0 .4rem; font-size: .82rem; }
-  .space-details dl { display: grid; grid-template-columns: 1fr auto; gap: .35rem .7rem; font-size: .8rem; }
+  .space-details h2 { margin: 0 0 .5rem; font-size: .8rem; }
+  .space-details h3 { margin: .6rem 0 .35rem; font-size: .76rem; }
+  .space-details dl { display: grid; grid-template-columns: 1fr auto; gap: .3rem .6rem; font-size: .75rem; }
   .space-details dt, .space-muted { color: var(--text-muted, #888); }
   .space-details dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
   .space-asset-list, .space-revision-list, .space-chat-list { display: grid; gap: .55rem; margin: .5rem 0 0; padding: 0; list-style: none; }
   .space-asset-row { display: flex; align-items: center; gap: .5rem; min-width: 0; }
   .space-asset-row img, .space-asset-icon { width: 2.5rem; height: 2.5rem; object-fit: cover; border-radius: .35rem; background: var(--surface-hover, rgba(127,127,127,.12)); }
   .space-asset-icon { display: grid; place-items: center; flex: 0 0 2.5rem; font-size: .6rem; color: var(--text-muted, #888); }
-  .space-asset-copy { display: grid; min-width: 0; flex: 1; font-size: .78rem; }
+  .space-asset-copy { display: grid; min-width: 0; flex: 1; font-size: .74rem; }
   .space-asset-copy a, .space-asset-copy span { overflow: hidden; color: inherit; text-overflow: ellipsis; white-space: nowrap; }
   .space-asset-copy small { color: var(--text-muted, #888); overflow: hidden; text-overflow: ellipsis; }
   .space-asset-remove { border: 0; padding: .25rem; color: var(--text-muted, #888); background: transparent; cursor: pointer; }
   .space-detail-heading { display: flex; align-items: center; justify-content: space-between; }
-  .space-chat-list li { display: grid; gap: .15rem; min-width: 0; font-size: .78rem; }
+  .space-chat-list li { display: grid; gap: .15rem; min-width: 0; font-size: .74rem; }
   .space-chat-list small { color: var(--text-muted, #888); }
   .space-chat-link { overflow: hidden; border: 0; padding: 0; color: inherit; background: transparent; text-align: left; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
   .space-chat-link:hover, .space-chat-link:focus-visible { text-decoration: underline; }
   .space-chat-error, .space-diff-cut { color: var(--danger, #b33); font-size: .78rem; }
-  .space-revision-list li { display: flex; justify-content: space-between; gap: .4rem; align-items: center; font-size: .78rem; }
+  .space-revision-list li { display: flex; justify-content: space-between; gap: .4rem; align-items: center; font-size: .74rem; }
   .space-revision-copy { display: flex; flex-wrap: wrap; align-items: center; gap: .2rem .35rem; min-width: 0; }
   .space-revision-copy small { width: 100%; color: var(--text-muted, #888); }
   .space-revision-copy .space-revision-note { color: var(--text, inherit); }

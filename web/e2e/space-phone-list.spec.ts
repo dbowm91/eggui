@@ -221,7 +221,10 @@ test('the desktop keeps its column and shows no phone list', async ({ page, requ
     const panel = page.locator('.space-tree-panel');
     await expect(panel, 'the tree must stay in its column at ' + width + 'px').toBeVisible();
     await expect(page.locator('.space-inline-pages'), 'the phone list must stay out of the desktop at ' + width + 'px').toBeHidden();
-    await expect(page.locator('.space-editor'), 'the desktop keeps its editor at ' + width + 'px').toBeVisible();
+    // Space M013: with no page open the row holds the page list alone, so
+    // the empty editor canvas and the empty details column are not drawn.
+    await expect(page.locator('.space-editor'), 'the empty editor is not drawn at ' + width + 'px').toBeHidden();
+    await expect(page.locator('.space-details'), 'the empty details column is not drawn at ' + width + 'px').toBeHidden();
     // M029: the tree fills from the store after the page has loaded, so the
     // column is only evidence once the pages it seeded are in it. The frame
     // the gate takes must show them, not an empty tree.
@@ -229,6 +232,11 @@ test('the desktop keeps its column and shows no phone list', async ({ page, requ
       panel.locator('.space-tree-item').filter({ hasText: title(run, 1) }).first(),
       'the tree must hold the pages it seeded at ' + width + 'px'
     ).toBeVisible();
+    // A page brings the document back: the editor and the details column
+    // are the row's other two columns once there is something to show.
+    await panel.locator('.space-tree-item').filter({ hasText: title(run, 1) }).first().click();
+    await expect(page.locator('.space-editor'), 'the editor returns with a page at ' + width + 'px').toBeVisible();
+    await page.goto('/#/space/pages');
     if (width === 1440) {
       await page.screenshot({ path: resolve(evidence, 'space-desktop-1440.png'), fullPage: false });
     }

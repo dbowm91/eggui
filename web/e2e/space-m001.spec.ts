@@ -1,7 +1,13 @@
 import { mkdir } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
+/** The page actions live in one menu, so a spec opens it first. */
+async function openPageAction(page: Page, name: string): Promise<void> {
+  await page.getByRole('button', { name: 'More page actions' }).click();
+  await page.getByRole('menuitem', { name, exact: true }).click();
+}
+
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = 'http://127.0.0.1:' + port;
@@ -88,7 +94,7 @@ for (const viewport of [
     await closeTree();
 
     // Create and save a child through the UI; expand its parent to expose the row.
-    await page.getByRole('button', { name: 'New subpage', exact: true }).click();
+    await openPageAction(page, 'New subpage');
     await titleField.fill(childTitle);
     await editor.fill('# Initial subpage');
     await page.keyboard.press(saveShortcut);
@@ -145,13 +151,13 @@ for (const viewport of [
     // Move the child to the root and back through the Move form; focus should follow it.
     await openTree();
     await childItem.click();
-    await page.getByRole('button', { name: 'Move', exact: true }).click();
+    await openPageAction(page, 'Move');
     await page.getByLabel('Move to').selectOption('');
     await page.getByRole('button', { name: 'Move page', exact: true }).click();
     if (phone) await expect(page.getByRole('textbox', { name: 'Page title' })).toBeFocused();
     else await expect(childItem).toBeFocused();
 
-    await page.getByRole('button', { name: 'Move', exact: true }).click();
+    await openPageAction(page, 'Move');
     await page.getByLabel('Move to').selectOption(parentId);
     await page.getByRole('button', { name: 'Move page', exact: true }).click();
     if (phone) await expect(page.getByRole('textbox', { name: 'Page title' })).toBeFocused();
@@ -191,7 +197,7 @@ for (const viewport of [
 
     await page.goto('/#/space/pages/' + encodeURIComponent(childId));
     await expect(editor).toBeVisible();
-    await page.getByRole('button', { name: 'Insert file', exact: true }).click();
+    await openPageAction(page, 'Insert file');
     const insertPicker = page.getByRole('region', { name: 'Insert from Library' });
     await expect(insertPicker).toBeVisible();
     const insertRow = insertPicker.getByRole('listitem').filter({ hasText: imageName });
@@ -211,7 +217,7 @@ for (const viewport of [
     await expect(titleField).toHaveValue(parentTitle);
     const [exported] = await Promise.all([
       page.waitForEvent('download'),
-      page.getByRole('button', { name: 'Export', exact: true }).click()
+      openPageAction(page, 'Export')
     ]);
     expect(exported.suggestedFilename()).toMatch(/\.md$/);
     const exportedPath = await exported.path();
@@ -228,7 +234,7 @@ for (const viewport of [
     const parentRow = page.locator('.space-tree-item[data-page-id="' + parentId + '"]:visible');
     const childRow = page.locator('.space-tree-item[data-page-id="' + childId + '"]:visible');
     page.once('dialog', dialog => dialog.accept());
-    await page.getByRole('button', { name: 'Archive', exact: true }).click();
+    await openPageAction(page, 'Archive');
     await expect(parentRow).toHaveCount(0);
     await expect(childRow).toHaveCount(0);
     // On a phone the page list stands in for the page, so the focus goes
@@ -241,7 +247,10 @@ for (const viewport of [
     await openTree();
     await expect(parentRow).toBeVisible();
     await expect(childRow).toBeVisible();
-    await page.getByRole('button', { name: 'Restore ' + parentTitle, exact: true }).click();
+    // M010: the archived row restores from its own row menu, so the row's
+    // actions are opened before the Restore item is taken.
+    await parentRow.getByRole('button', { name: 'Actions for ' + parentTitle, exact: true }).click();
+    await page.getByRole('menuitem', { name: 'Restore', exact: true }).click();
     await expect(parentItem).toBeVisible();
     await expect(childItem).toBeVisible();
     await closeTree();

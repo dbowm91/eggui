@@ -98,7 +98,9 @@ function toolbarAgent(page: Page) {
 }
 
 function phoneAgent(page: Page) {
-  return page.locator('.space-pages-bar').getByRole('button', { name: /^(Agent|Hide agent)$/ });
+  // Space M013: the toolbar carries the Agent control at every width, so the
+  // phone no longer repeats it in the Pages bar.
+  return toolbarAgent(page);
 }
 
 async function clickSend(page: Page) {

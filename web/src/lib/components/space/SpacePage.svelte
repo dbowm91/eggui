@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { FileText } from '@lucide/svelte';
+  import { DropdownMenu } from 'bits-ui';
   import type { LibraryAsset } from '../../api';
   import { router } from '../../router.svelte';
   import { libraryState } from '../../library-state.svelte';
@@ -36,6 +37,8 @@
   let pageListOpen = $state(false);
   // Space M007: the agent pane beside the page.
   let paneOpen = $state(false);
+  // The page actions live in one menu, so the toolbar stays a toolbar.
+  let moreOpen = $state(false);
   let paneInstruction = $state('');
   let agentTrigger = $state<HTMLButtonElement | null>(null);
 
@@ -425,20 +428,31 @@
   {:else}
     <div class="space-toolbar" role="toolbar" aria-label="Page actions">
       <Button variant="primary" size="sm" disabled={creatingPage} onclick={() => void createPage()}>New page</Button>
-      <Button variant="secondary" size="sm" disabled={creatingPage || !spaceState.current} onclick={() => void createPage(spaceState.current?.id ?? null)}>New subpage</Button>
-      <Button variant="secondary" size="sm" disabled={!spaceState.current} onclick={onRename}>Rename</Button>
-      <button class="btn btn--secondary btn--sm" type="button" disabled={!spaceState.current} aria-expanded={moveOpen} onclick={() => (moveOpen = !moveOpen)}>Move</button>
-      <Button variant="secondary" size="sm" disabled={!spaceState.current} onclick={() => void spaceState.loadRevisions()}>Revisions</Button>
-      <button class="btn btn--secondary btn--sm" type="button" disabled={!spaceState.current} aria-expanded={filePickerOpen} onclick={() => void openFilePicker()}>Insert file</button>
-      <Button variant="secondary" size="sm" disabled={!spaceState.current} onclick={() => void exportPage()}>Export</Button>
-      <button class="btn btn--secondary btn--sm" type="button" disabled={!spaceState.current} aria-expanded={paneOpen} bind:this={agentTrigger} onclick={(event) => togglePane(event.currentTarget)}>
-        {paneOpen ? 'Hide agent' : 'Agent'}
-      </button>
-      {#if conversationId}
-        <a class="btn btn--secondary btn--sm space-page-chat-link" href={'#/chat/' + encodeURIComponent(conversationId)}>Open page chat</a>
+      {#if spaceState.current}
+        <button class="btn btn--secondary btn--sm" type="button" aria-expanded={paneOpen} bind:this={agentTrigger} onclick={(event) => togglePane(event.currentTarget)}>
+          {paneOpen ? 'Hide agent' : 'Agent'}
+        </button>
+        <DropdownMenu.Root open={moreOpen} onOpenChange={(next: boolean) => (moreOpen = next)}>
+          <DropdownMenu.Trigger class="btn btn--secondary btn--sm" type="button" aria-haspopup="menu" aria-label="More page actions">More</DropdownMenu.Trigger>
+          <DropdownMenu.Portal>
+            <DropdownMenu.Content class="menu-content space-page-menu" sideOffset={4} align="start">
+              <DropdownMenu.Item class="menu-item" onclick={() => void createPage(spaceState.current?.id ?? null)}>New subpage</DropdownMenu.Item>
+              <DropdownMenu.Item class="menu-item" onclick={onRename}>Rename</DropdownMenu.Item>
+              <DropdownMenu.Item class="menu-item" onclick={() => (moveOpen = !moveOpen)}>Move</DropdownMenu.Item>
+              <DropdownMenu.Item class="menu-item" onclick={() => void spaceState.loadRevisions()}>Revisions</DropdownMenu.Item>
+              <DropdownMenu.Item class="menu-item" onclick={() => void openFilePicker()}>Insert file</DropdownMenu.Item>
+              <DropdownMenu.Item class="menu-item" onclick={() => void exportPage()}>Export</DropdownMenu.Item>
+              <DropdownMenu.Item class="menu-item space-page-menu-danger" onclick={() => void archiveCurrent()}>Archive</DropdownMenu.Item>
+            </DropdownMenu.Content>
+          </DropdownMenu.Portal>
+        </DropdownMenu.Root>
+        {#if conversationId}
+          <a class="btn btn--secondary btn--sm space-page-chat-link" href={'#/chat/' + encodeURIComponent(conversationId)}>Open page chat</a>
+        {/if}
       {/if}
-      <Button variant="danger" size="sm" disabled={!spaceState.current} onclick={() => void archiveCurrent()}>Archive</Button>
-      <label class="space-archived-toggle"><input type="checkbox" bind:checked={showArchived} onchange={() => { spaceState.showArchived = showArchived; void spaceState.loadPages(); }} /> Archived</label>
+      <!-- The archived toggle lives with the page list; the phone keeps it in
+           the toolbar because the list column is not on the phone. -->
+      <label class="space-archived-toggle space-archived-toggle--phone"><input type="checkbox" bind:checked={showArchived} onchange={() => { spaceState.showArchived = showArchived; void spaceState.loadPages(); }} /> Archived</label>
     </div>
 
     {#if moveOpen && spaceState.current}
@@ -491,11 +505,6 @@
         <span class="space-pages-count">{spaceState.pages.length}</span>
       </button>
       <span class="space-pages-current">{spaceState.current?.title ?? 'No page open'}</span>
-      {#if spaceState.current}
-        <button class="space-agent-trigger" type="button" aria-expanded={paneOpen} onclick={(event) => togglePane(event.currentTarget)}>
-          {paneOpen ? 'Hide agent' : 'Agent'}
-        </button>
-      {/if}
     </div>
 
     <PageListDialog
@@ -508,7 +517,7 @@
       onRestore={id => void spaceState.restore(id)}
     />
 
-    <div class="space-content" class:space-content--pane={paneOpen}>
+    <div class="space-content" class:space-content--pane={paneOpen} class:space-content--list={!spaceState.current}>
       <!-- M028: on a phone the page list is the page. With no page open the
            space used to be an empty editor canvas that asked the owner to
            find the new button, so the list stands there instead. -->
@@ -532,7 +541,10 @@
         </section>
       {/if}
       <aside class="space-tree-panel" aria-label="Pages">
-        <div class="space-panel-heading"><h2>Pages</h2><span>{spaceState.pages.length}</span></div>
+        <div class="space-panel-heading">
+          <h2>Pages</h2><span>{spaceState.pages.length}</span>
+          <label class="space-archived-toggle"><input type="checkbox" bind:checked={showArchived} onchange={() => { spaceState.showArchived = showArchived; void spaceState.loadPages(); }} /> Archived</label>
+        </div>
         <PageTree
           roots={spaceState.tree}
           selectedId={spaceState.current?.id ?? null}
@@ -621,17 +633,17 @@
 </section>
 
 <style>
-  .space-page { display: flex; flex: 1; flex-direction: column; gap: .75rem; min-width: 0; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 1rem; }
+  .space-page { display: flex; flex: 1; flex-direction: column; gap: .6rem; min-width: 0; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: .85rem; }
   .space-page-header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
-  .space-page-header h1 { margin: 0; font-size: 1.45rem; }
-  .space-refresh-summary { margin: .2rem 0 0; color: var(--text-muted, #888); font-size: .75rem; }
+  .space-page-header h1 { margin: 0; font-size: 1.15rem; }
+  .space-refresh-summary { margin: .15rem 0 0; color: var(--text-muted, #888); font-size: .7rem; }
   .page-living-grid { display: grid; grid-template-columns: minmax(14rem, 1fr) minmax(14rem, 1fr) minmax(18rem, 1.35fr); align-items: start; gap: .6rem; }
-  .space-eyebrow { margin: 0 0 .15rem; color: var(--text-muted, #888); font-size: .75rem; }
+  .space-eyebrow { margin: 0 0 .1rem; color: var(--text-muted, #888); font-size: .7rem; }
   .space-view-switch { display: inline-flex; padding: .2rem; gap: .15rem; border: 1px solid var(--border, rgba(127,127,127,.24)); border-radius: .6rem; }
-  .space-view-switch button { border: 0; border-radius: .4rem; padding: .4rem .8rem; color: inherit; background: transparent; cursor: pointer; }
+  .space-view-switch button { border: 0; border-radius: .4rem; padding: .3rem .65rem; color: inherit; background: transparent; font-size: .8rem; cursor: pointer; }
   .space-view-switch button[aria-selected="true"] { background: var(--surface-hover, rgba(127,127,127,.15)); font-weight: 650; }
-  .space-toolbar { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; }
-  .space-archived-toggle { display: inline-flex; align-items: center; gap: .35rem; margin-left: auto; color: var(--text-muted, #888); font-size: .8rem; }
+  .space-toolbar { display: flex; align-items: center; gap: .35rem; flex-wrap: wrap; }
+  .space-archived-toggle { display: inline-flex; align-items: center; gap: .3rem; margin-left: auto; color: var(--text-muted, #888); font-size: .72rem; }
   .space-move-form, .space-library-picker { display: flex; align-items: center; gap: .6rem; padding: .65rem; border: 1px solid var(--border, rgba(127,127,127,.24)); border-radius: .55rem; }
   .space-move-form select { min-width: 10rem; max-width: 24rem; padding: .4rem; color: inherit; background: var(--surface, transparent); }
   .space-library-picker { display: block; max-height: 18rem; overflow: auto; }
@@ -642,11 +654,11 @@
   .space-library-picker li > span:not(.space-asset-icon) { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .space-library-picker img { width: 2.25rem; height: 2.25rem; object-fit: cover; border-radius: .35rem; }
   .space-action-message { margin: 0; padding: .35rem .6rem; color: var(--danger, #b33); font-size: .85rem; }
-  .space-content { display: grid; grid-template-columns: minmax(12rem, 15rem) minmax(0, 1fr) minmax(12rem, 16rem); min-height: 30rem; height: calc(100dvh - 12rem); border: 1px solid var(--border, rgba(127,127,127,.22)); border-radius: .6rem; overflow: hidden; }
-  .space-tree-panel { min-width: 0; min-height: 0; overflow: hidden; padding: .7rem; border-right: 1px solid var(--border, rgba(127,127,127,.22)); }
-  .space-panel-heading { display: flex; justify-content: space-between; align-items: center; padding: 0 .25rem .5rem; }
-  .space-panel-heading h2 { margin: 0; font-size: .9rem; }
-  .space-panel-heading span { color: var(--text-muted, #888); font-size: .75rem; }
+  .space-content { display: grid; grid-template-columns: minmax(9rem, 11rem) minmax(0, 1fr) minmax(10rem, 12rem); min-height: 30rem; height: calc(100dvh - 12rem); border: 1px solid var(--border, rgba(127,127,127,.22)); border-radius: .6rem; overflow: hidden; }
+  .space-tree-panel { min-width: 0; min-height: 0; overflow: hidden; padding: .55rem; border-right: 1px solid var(--border, rgba(127,127,127,.22)); }
+  .space-panel-heading { display: flex; align-items: center; gap: .4rem; padding: 0 .25rem .4rem; }
+  .space-panel-heading h2 { margin: 0; font-size: .8rem; }
+  .space-panel-heading span { color: var(--text-muted, #888); font-size: .7rem; }
   .space-asset-icon { display: grid; place-items: center; flex: 0 0 2.25rem; width: 2.25rem; height: 2.25rem; border-radius: .35rem; color: var(--text-muted, #888); background: var(--surface-hover, rgba(127,127,127,.12)); font-size: .58rem; }
   @media (max-width: 1200px) { .page-living-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .page-living-grid > :global(.page-proposals) { grid-column: 1 / -1; } }
   @media (max-width: 1000px) { .space-content { grid-template-columns: minmax(10rem, 12rem) minmax(0, 1fr); } .space-content > :global(.space-details) { display: none; } }
@@ -657,8 +669,6 @@
   .space-pages-count { padding: .05rem .4rem; border-radius: 999px; background: var(--surface-hover, rgba(127,127,127,.15)); font-size: .75rem; }
   .space-pages-current { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted, #888); font-size: .8rem; }
   .space-head-notice { margin: 0; padding: .35rem .6rem; color: var(--text, inherit); background: color-mix(in srgb, var(--accent) 10%, transparent); border: 1px solid var(--border, rgba(127,127,127,.22)); border-radius: .5rem; font-size: .82rem; }
-  .space-agent-trigger { display: inline-flex; align-items: center; min-height: 44px; margin-left: auto; padding: 0 .7rem; border: 1px solid var(--border, rgba(127,127,127,.24)); border-radius: .5rem; background: var(--surface, transparent); color: inherit; font: inherit; font-size: .85rem; cursor: pointer; }
-  .space-agent-trigger:focus-visible { outline: 2px solid var(--accent, #6c9fff); outline-offset: 1px; }
   /* Space M007: the pane is a fourth column beside the page. Below 1200px the
      details column steps aside, and below 1000px the pane shares the row with
      the editor. On a phone it is a full-height sheet over the page. */
@@ -691,4 +701,13 @@
        44-pixel target the desktop column does not have to meet. */
     .space-inline-pages :global(.space-tree-item) { min-height: 44px; }
   }
+  /* With no page open the editor and the details column have nothing to
+     show, so the page list takes the whole row instead of leaving two empty
+     columns beside it. */
+  .space-content--list { grid-template-columns: minmax(0, 1fr); }
+  .space-content--list > :global(.space-editor), .space-content--list > :global(.space-details) { display: none; }
+  .space-archived-toggle--phone { display: none; }
+  @media (max-width: 640px) { .space-archived-toggle--phone { display: inline-flex; } }
+  :global(.space-page-menu) { min-width: 11rem; }
+  :global(.space-page-menu-danger) { color: var(--danger, #b33); }
 </style>

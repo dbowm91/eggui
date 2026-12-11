@@ -2,6 +2,12 @@ import { readFileSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+/** The page actions live in one menu, so a spec opens it first. */
+async function openPageAction(page: Page, name: string): Promise<void> {
+  await page.getByRole('button', { name: 'More page actions' }).click();
+  await page.getByRole('menuitem', { name, exact: true }).click();
+}
+
 import { mockProviderUrl } from './test-config';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
@@ -127,7 +133,7 @@ test('Space M002 page chat authors a revision and links back to Space', async ({
   await page.screenshot({ path: resolve(evidence, 'space-m002-page-after-agent-write-' + run + '.png'), fullPage: true });
 
   // Revision conflicts are covered by the server-side stale-revision test, not forced here.
-  await page.getByRole('button', { name: 'Revisions', exact: true }).click();
+  await openPageAction(page, 'Revisions');
   const revisions = page.locator('.space-revision-list');
   await expect(revisions).toBeVisible();
   const agentRevision = revisions.locator('li').filter({ hasText: 'agent' });
@@ -244,7 +250,7 @@ test('Space M002 page tools read, append, attach and report a stale-write confli
   await pageChip().click();
   await expect(page).toHaveURL(/#\/space\/pages\//);
   await expect(editor).toHaveValue(appendedBody);
-  await page.getByRole('button', { name: 'Revisions', exact: true }).click();
+  await openPageAction(page, 'Revisions');
   const revisions = page.locator('.space-revision-list');
   await expect(revisions).toBeVisible();
   const agentRevision = revisions.locator('li').filter({ hasText: 'agent' });

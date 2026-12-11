@@ -137,7 +137,9 @@
           {:else}
             <span class="space-tree-chevron" aria-hidden="true"></span>
           {/if}
-          <span class="space-tree-title">{node.page.title}</span>
+          <!-- The column is narrow, so a long title is cut. The full title
+               stays in the tooltip and in the row's accessible name. -->
+          <span class="space-tree-title" title={node.page.title}>{node.page.title}</span>
           {#if node.page.archived_at_ms !== null}
             <span class="space-tree-archived">Archived</span>
           {/if}
@@ -187,10 +189,10 @@
   .space-tree { min-height: 0; overflow: auto; }
   .space-tree-list { list-style: none; margin: 0; padding: 0; }
   .space-tree-list[role="group"] { padding-left: 1rem; }
-  .space-tree-item { display: flex; flex: 1 1 auto; align-items: center; gap: .45rem; min-width: 0; width: auto; border: 0; border-radius: .4rem; padding: .42rem .5rem; padding-left: calc(.5rem + var(--tree-level) * .25rem); color: inherit; background: transparent; text-align: left; cursor: pointer; }
+  .space-tree-item { display: flex; flex: 1 1 auto; align-items: center; gap: .4rem; min-width: 0; width: auto; border: 0; border-radius: .4rem; padding: .3rem .45rem; padding-left: calc(.5rem + var(--tree-level) * .25rem); color: inherit; background: transparent; text-align: left; cursor: pointer; }
   .space-tree-item:hover, .space-tree-item[aria-current="page"] { background: var(--surface-hover, rgba(127,127,127,.14)); }
   .space-tree-item:focus-visible { outline: 2px solid var(--accent, #6c9fff); outline-offset: 1px; }
-  :global(.space-tree-actions-trigger) { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0; border: 1px solid transparent; border-radius: .35rem; color: var(--text-muted, #888); background: transparent; cursor: pointer; }
+  :global(.space-tree-actions-trigger) { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; border: 1px solid transparent; border-radius: .35rem; color: var(--text-muted, #888); background: transparent; cursor: pointer; }
   :global(.space-tree-actions-trigger:hover) { color: inherit; background: var(--surface-hover, rgba(127,127,127,.14)); }
   :global(.space-tree-actions-trigger:focus-visible) { outline: 2px solid var(--accent, #6c9fff); outline-offset: 1px; }
   :global(.space-tree-menu-content) { min-width: 160px; }
@@ -198,7 +200,7 @@
      trigger keeps the 44-pixel phone target. */
   @media (max-width: 640px) { :global(.space-tree-actions-trigger) { width: 44px; height: 44px; } }
   .space-tree-chevron { flex: 0 0 1rem; text-align: center; color: var(--text-muted, #888); }
-  .space-tree-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .space-tree-archived { margin-left: auto; color: var(--text-muted, #888); font-size: .72rem; }
+  .space-tree-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .82rem; }
+  .space-tree-archived { margin-left: auto; color: var(--text-muted, #888); font-size: .68rem; }
   .space-empty-hint { padding: .75rem; color: var(--text-muted, #888); }
 </style>

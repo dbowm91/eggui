@@ -764,7 +764,7 @@
 <style>
   .space-editor { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; }
   .space-editor-head { display: flex; align-items: center; gap: 1rem; padding: .65rem .9rem; border-bottom: 1px solid var(--border, rgba(127,127,127,.22)); }
-  .space-editor-title { flex: 1; min-width: 0; border: 1px solid transparent; border-radius: .4rem; padding: .4rem .5rem; color: inherit; background: transparent; font: inherit; font-size: 1.1rem; font-weight: 650; }
+  .space-editor-title { flex: 1; min-width: 0; border: 1px solid transparent; border-radius: .4rem; padding: .4rem .5rem; color: inherit; background: transparent; font: inherit; font-size: 1rem; font-weight: 650; }
   .space-editor-title:focus { border-color: var(--border, rgba(127,127,127,.4)); outline: none; }
   .space-editor-save { display: flex; align-items: center; gap: .6rem; }
   .space-save-status { color: var(--text-muted, #888); font-size: .78rem; white-space: nowrap; }
@@ -792,6 +792,8 @@
   .space-conflict-actions { display: flex; gap: .5rem; flex-wrap: wrap; }
   .space-editor-error { padding: 0 1rem; color: var(--danger, #b33); }
   .space-editor-empty { margin: auto; color: var(--text-muted, #888); text-align: center; }
+  .space-editor-empty h1 { margin: 0 0 .3rem; font-size: 1.05rem; }
+  .space-editor-empty p { margin: 0; font-size: .8rem; }
   @media (max-width: 800px) {
     .space-editor-panes { grid-template-columns: 1fr; grid-template-rows: minmax(16rem, 1fr) minmax(16rem, 1fr); }
     .space-conflict { align-items: flex-start; flex-direction: column; }

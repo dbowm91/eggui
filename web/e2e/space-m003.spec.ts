@@ -2,6 +2,12 @@ import { readFileSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+/** The page actions live in one menu, so a spec opens it first. */
+async function openPageAction(page: Page, name: string): Promise<void> {
+  await page.getByRole('button', { name: 'More page actions' }).click();
+  await page.getByRole('menuitem', { name, exact: true }).click();
+}
+
 import { mockProviderUrl } from './test-config';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
@@ -279,7 +285,7 @@ test('Space M003 declares sources, refreshes and applies a proposal, suppresses 
     expect(attributedRevision?.source_run_id).toBeTruthy();
     await page.reload();
     await expect(page.getByRole('textbox', { name: 'Markdown editor' })).toHaveValue(appliedBody);
-    await page.getByRole('button', { name: 'Revisions', exact: true }).click();
+    await openPageAction(page, 'Revisions');
     const revisionList = page.locator('.space-revision-list');
     await expect(revisionList).toBeVisible();
     const agentRevision = revisionList.locator('li').filter({ hasText: 'agent' });
@@ -422,6 +428,11 @@ test('Space M003 global switch is browser-visible and leaves explicit Refresh no
   const run = Date.now().toString(36) + '-' + Math.random().toString(16).slice(2, 8);
   const pageTitle = 'M003 switch page ' + run;
 
+  // The gate owns the global switch. A previous run left it on, so the
+  // starting state is set explicitly instead of being assumed.
+  const off = await request.patch('/api/v1/settings', { headers, data: { space_refresh_enabled: false } });
+  expect(off.ok()).toBe(true);
+
   await page.goto('/#/space/pages');
   await expect(page.getByRole('region', { name: 'Page tree' })).toBeVisible();
   const pageId = await createPage(page, pageTitle, '# M003 switch page\n\nSwitch fixture.');
@@ -463,4 +474,11 @@ test('Space M003 global switch is browser-visible and leaves explicit Refresh no
   await expect(refreshed.getByRole('button', { name: 'Refresh now', exact: true })).toBeVisible();
   await expect(refreshed.locator('.page-refresh-switch-off')).toHaveCount(0);
   await page.screenshot({ path: resolve(evidence, 'space-m003-global-switch-on-' + run + '.png'), fullPage: true });
+
+  // The switch is left as it was found, so the next run starts from the
+  // same state.
+  await page.goto('/#/settings/data');
+  await expect(toggle).toBeChecked();
+  await toggle.click();
+  await expect(toggle).not.toBeChecked({ timeout: 15_000 });
 });
