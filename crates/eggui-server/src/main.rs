@@ -1,10 +1,10 @@
 #![recursion_limit = "256"]
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -23819,7 +23819,8 @@ async fn fallback(state: AppState, request: Request) -> Response {
         && !path.starts_with("/api/")
         && matches!(*request.method(), Method::GET | Method::HEAD)
     {
-        let mut response = with_security_headers(&state, static_response(request.uri()));
+        let mut response =
+            with_security_headers(&state, static_response(request.uri(), request.headers()));
         // The bounded tabular worker is served from the app origin, but its
         // script response gets its own no-network policy. The app shell CSP is
         // unchanged; this only tightens the worker asset (M003).
@@ -24067,7 +24068,158 @@ impl tower::Service<HttpRequest<eggserve_server::interop::HttpRequestBody>> for 
     }
 }
 
-fn static_response(uri: &Uri) -> Response {
+const STATIC_COMPRESSION_MIN_BYTES: usize = 1024;
+const STATIC_COMPRESSION_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+struct StaticCompressionCache {
+    entries: HashMap<String, Arc<[u8]>>,
+    insertion_order: VecDeque<String>,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl StaticCompressionCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            insertion_order: VecDeque::new(),
+            bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<Arc<[u8]>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: String, value: Arc<[u8]>) -> Arc<[u8]> {
+        if let Some(existing) = self.entries.get(&key) {
+            return Arc::clone(existing);
+        }
+        if value.len() > self.max_bytes {
+            return value;
+        }
+        while self.bytes.saturating_add(value.len()) > self.max_bytes {
+            let Some(oldest) = self.insertion_order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.bytes -= evicted.len();
+            }
+        }
+        self.bytes += value.len();
+        self.insertion_order.push_back(key.clone());
+        self.entries.insert(key, Arc::clone(&value));
+        value
+    }
+}
+
+fn gzip_static_bytes(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    use std::io::Write;
+
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(bytes)?;
+    encoder.finish()
+}
+
+fn compressed_static_asset(path: &str, bytes: &[u8]) -> Option<Arc<[u8]>> {
+    static CACHE: OnceLock<Mutex<StaticCompressionCache>> = OnceLock::new();
+    let cache = CACHE
+        .get_or_init(|| Mutex::new(StaticCompressionCache::new(STATIC_COMPRESSION_CACHE_BYTES)));
+    let cached = {
+        cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(path)
+    };
+    if cached.is_some() {
+        return cached;
+    }
+
+    // Compress outside the mutex. Concurrent misses may duplicate this work;
+    // the second insert reuses the first value and the cache remains bounded.
+    let compressed: Arc<[u8]> = Arc::from(gzip_static_bytes(bytes).ok()?);
+    Some(
+        cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.to_owned(), compressed),
+    )
+}
+
+fn is_compressible_static(mime: &str, bytes: &[u8]) -> bool {
+    bytes.len() >= STATIC_COMPRESSION_MIN_BYTES
+        && matches!(
+            mime,
+            "text/javascript"
+                | "application/javascript"
+                | "text/css"
+                | "text/html"
+                | "application/json"
+                | "image/svg+xml"
+        )
+}
+
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|encoding| {
+            let mut parts = encoding.trim().split(';');
+            if !parts
+                .next()
+                .is_some_and(|coding| coding.trim().eq_ignore_ascii_case("gzip"))
+            {
+                return false;
+            }
+            let quality = parts
+                .filter_map(|parameter| parameter.trim().split_once('='))
+                .find_map(|(name, value)| {
+                    name.trim()
+                        .eq_ignore_ascii_case("q")
+                        .then_some(value.trim())
+                });
+            quality.is_none_or(|quality| {
+                quality
+                    .parse::<f32>()
+                    .is_ok_and(|quality| quality.is_finite() && quality > 0.0)
+            })
+        })
+}
+
+fn embedded_index_etag() -> Option<&'static str> {
+    static ETAG: OnceLock<Option<String>> = OnceLock::new();
+    ETAG.get_or_init(|| {
+        let asset = Assets::get("index.html")?;
+        let digest = Sha256::digest(asset.data.as_ref());
+        let hex = digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        Some(format!("W/\"{hex}\""))
+    })
+    .as_deref()
+}
+
+fn weak_etag_matches(left: &str, right: &str) -> bool {
+    left.strip_prefix("W/").unwrap_or(left) == right.strip_prefix("W/").unwrap_or(right)
+}
+
+fn if_none_match(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|candidate| {
+            let candidate = candidate.trim();
+            candidate == "*" || weak_etag_matches(candidate, etag)
+        })
+}
+
+fn static_response(uri: &Uri, request_headers: &HeaderMap) -> Response {
     let requested = uri.path().trim_start_matches('/');
     let path = if requested.is_empty() {
         "index.html"
@@ -24091,14 +24243,61 @@ fn static_response(uri: &Uri) -> Response {
     let Some((resolved_path, asset)) = resolved else {
         return StatusCode::NOT_FOUND.into_response();
     };
+
     let mime = mime_guess::from_path(resolved_path).first_or_octet_stream();
-    let mut response = Response::new(Body::from(asset.data.into_owned()));
-    *response.status_mut() = StatusCode::OK;
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_str(mime.as_ref())
-            .unwrap_or(HeaderValue::from_static("application/octet-stream")),
-    );
+    let mime_type = mime.as_ref();
+    let bytes = asset.data.into_owned();
+    let compressible = is_compressible_static(mime_type, &bytes);
+    let etag = (resolved_path == "index.html")
+        .then(embedded_index_etag)
+        .flatten();
+    let not_modified = etag.is_some_and(|etag| if_none_match(request_headers, etag));
+    let compressed = if !not_modified && compressible && accepts_gzip(request_headers) {
+        compressed_static_asset(resolved_path, &bytes)
+    } else {
+        None
+    };
+    let mut response = if not_modified {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        let body = compressed
+            .as_ref()
+            .map_or(bytes, |compressed| compressed.as_ref().to_vec());
+        Response::new(Body::from(body))
+    };
+    *response.status_mut() = if not_modified {
+        StatusCode::NOT_MODIFIED
+    } else {
+        StatusCode::OK
+    };
+    {
+        let response_headers = response.headers_mut();
+        response_headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_str(mime_type)
+                .unwrap_or(HeaderValue::from_static("application/octet-stream")),
+        );
+        response_headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(if resolved_path.starts_with("assets/") {
+                "public, max-age=31536000, immutable"
+            } else {
+                "no-cache"
+            }),
+        );
+        if let Some(etag) = etag.and_then(|etag| HeaderValue::from_str(etag).ok()) {
+            response_headers.insert(header::ETAG, etag);
+        }
+        if compressible {
+            response_headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        }
+        if let Some(compressed) = compressed.as_ref() {
+            response_headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            if let Ok(length) = HeaderValue::from_str(&compressed.len().to_string()) {
+                response_headers.insert(header::CONTENT_LENGTH, length);
+            }
+        }
+    }
     response
 }
 
@@ -26091,6 +26290,141 @@ mod tests {
         assert!(!is_worker_asset("/assets/index-CVPlhbkI.js"));
         assert!(!is_worker_asset("/assets/data-worker-CVPlhbkI.js.map"));
         assert!(!is_worker_asset("/assets/other.js"));
+    }
+
+    fn embedded_javascript_asset() -> (String, Vec<u8>) {
+        let path = Assets::iter()
+            .find(|path| path.starts_with("assets/") && path.ends_with(".js"))
+            .expect("the built web app includes a JavaScript asset")
+            .into_owned();
+        let bytes = Assets::get(&path)
+            .expect("the enumerated JavaScript asset exists")
+            .data
+            .into_owned();
+        (path, bytes)
+    }
+
+    #[test]
+    fn static_hashed_assets_are_immutable_and_missing_extensions_are_404() {
+        let (path, _) = embedded_javascript_asset();
+        let uri = Uri::try_from(format!("/{path}")).unwrap();
+        let response = static_response(&uri, &HeaderMap::new());
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+
+        let missing = static_response(
+            &Uri::from_static("/assets/definitely-not-present.js"),
+            &HeaderMap::new(),
+        );
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let traversal = static_response(&Uri::from_static("/../index.html"), &HeaderMap::new());
+        assert_eq!(traversal.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn static_index_and_spa_fallback_are_no_cache_with_a_stable_weak_etag() {
+        let mut first_etag = None;
+        for path in ["/", "/conversations/deep/client-route"] {
+            let response = static_response(&Uri::from_static(path), &HeaderMap::new());
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-cache"
+            );
+            let etag = response.headers().get(header::ETAG).unwrap();
+            assert!(etag.to_str().unwrap().starts_with("W/\""));
+            if let Some(first) = first_etag.as_ref() {
+                assert_eq!(etag, first);
+            } else {
+                first_etag = Some(etag.clone());
+            }
+        }
+    }
+
+    #[test]
+    fn static_index_honors_if_none_match_with_304() {
+        let first = static_response(&Uri::from_static("/"), &HeaderMap::new());
+        let etag = first.headers().get(header::ETAG).unwrap().clone();
+        let mut request_headers = HeaderMap::new();
+        request_headers.insert(header::IF_NONE_MATCH, etag.clone());
+        let response = static_response(&Uri::from_static("/"), &request_headers);
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(response.headers().get(header::ETAG), Some(&etag));
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn static_gzip_negotiation_preserves_content_type_and_original_bytes() {
+        use std::io::Read;
+
+        let (path, original) = embedded_javascript_asset();
+        let uri = Uri::try_from(format!("/{path}")).unwrap();
+        let plain = static_response(&uri, &HeaderMap::new());
+        let content_type = plain.headers().get(header::CONTENT_TYPE).unwrap().clone();
+        let plain_body = axum::body::to_bytes(plain.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(plain_body.as_ref(), original.as_slice());
+
+        let mut request_headers = HeaderMap::new();
+        request_headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip, br"),
+        );
+        let compressed = static_response(&uri, &request_headers);
+        assert_eq!(
+            compressed.headers().get(header::CONTENT_ENCODING).unwrap(),
+            "gzip"
+        );
+        assert_eq!(
+            compressed.headers().get(header::CONTENT_TYPE),
+            Some(&content_type)
+        );
+        assert_eq!(
+            compressed.headers().get(header::VARY).unwrap(),
+            "Accept-Encoding"
+        );
+        let content_length = compressed
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let compressed_body = axum::body::to_bytes(compressed.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(compressed_body.len() < plain_body.len());
+        assert_eq!(content_length, compressed_body.len());
+        let mut decoder = flate2::read::GzDecoder::new(compressed_body.as_ref());
+        let mut decompressed = Vec::new();
+        decoder.read_to_end(&mut decompressed).unwrap();
+        assert_eq!(decompressed, original);
+    }
+
+    #[test]
+    fn static_compression_cache_never_exceeds_its_byte_bound() {
+        let mut cache = StaticCompressionCache::new(STATIC_COMPRESSION_CACHE_BYTES);
+        let first: std::sync::Arc<[u8]> = std::sync::Arc::from(vec![0_u8; 5 * 1024 * 1024]);
+        let second: std::sync::Arc<[u8]> = std::sync::Arc::from(vec![1_u8; 4 * 1024 * 1024]);
+        cache.insert("first.js".into(), first);
+        cache.insert("second.js".into(), second);
+        assert!(cache.bytes <= STATIC_COMPRESSION_CACHE_BYTES);
+        assert!(cache.get("first.js").is_none());
+        assert_eq!(cache.get("second.js").unwrap().len(), 4 * 1024 * 1024);
+
+        let oversized: std::sync::Arc<[u8]> =
+            std::sync::Arc::from(vec![2_u8; STATIC_COMPRESSION_CACHE_BYTES + 1]);
+        cache.insert("oversized.js".into(), oversized);
+        assert!(cache.bytes <= STATIC_COMPRESSION_CACHE_BYTES);
+        assert!(cache.get("oversized.js").is_none());
     }
 
     #[tokio::test]

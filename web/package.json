@@ -9,6 +9,7 @@
     "check:client-api-types": "node scripts/client-api-types.mjs --check",
     "check": "npm run check:client-api-types && svelte-check --tsconfig ./tsconfig.json",
     "build": "vite build",
+    "asset-budget": "node scripts/asset-budget.mjs",
     "test": "vitest run src",
     "test:e2e": "playwright test"
   },
