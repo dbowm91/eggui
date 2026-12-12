@@ -20,6 +20,7 @@ use sqlx::{
 use crate::{AuditEntry, ControlError, config::ControlConfig};
 
 mod accounts;
+mod limits;
 mod providers;
 mod roles_audit;
 mod schedule;

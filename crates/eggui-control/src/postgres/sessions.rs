@@ -61,13 +61,39 @@ impl PostgresControl {
         session_id: &str,
         revoked_at_ms: i64,
     ) -> Result<(), ControlError> {
-        sqlx::query(
+        let mut transaction = self.pool().begin().await?;
+        let revoked = sqlx::query(
             "UPDATE sessions SET revoked_at_ms = $2 WHERE id = $1 AND revoked_at_ms IS NULL",
         )
         .bind(session_id)
         .bind(revoked_at_ms)
-        .execute(self.pool())
-        .await?;
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected();
+        if revoked > 0 {
+            Self::bump_epoch_in(&mut transaction).await?;
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    /// The installation's session epoch.
+    ///
+    /// Every node reads it at most every five seconds. A revocation moves it
+    /// forward, so a node that cached a session stops trusting its copy
+    /// without every request reading the sessions table.
+    pub async fn session_epoch(&self) -> Result<i64, ControlError> {
+        let row = sqlx::query("SELECT epoch FROM session_epoch WHERE id = 1")
+            .fetch_one(self.pool())
+            .await?;
+        Ok(row.get("epoch"))
+    }
+
+    /// Move the session epoch forward by one.
+    pub async fn bump_session_epoch(&self) -> Result<(), ControlError> {
+        let mut transaction = self.pool().begin().await?;
+        Self::bump_epoch_in(&mut transaction).await?;
+        transaction.commit().await?;
         Ok(())
     }
 
@@ -78,15 +104,21 @@ impl PostgresControl {
         keep_session_id: Option<&str>,
         revoked_at_ms: i64,
     ) -> Result<u64, ControlError> {
-        let result = sqlx::query(
+        let mut transaction = self.pool().begin().await?;
+        let revoked = sqlx::query(
             "UPDATE sessions SET revoked_at_ms = $3 WHERE account_id = $1 AND revoked_at_ms IS NULL AND ($2::TEXT IS NULL OR id <> $2)",
         )
         .bind(account_id)
         .bind(keep_session_id)
         .bind(revoked_at_ms)
-        .execute(self.pool())
-        .await?;
-        Ok(result.rows_affected())
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected();
+        if revoked > 0 {
+            Self::bump_epoch_in(&mut transaction).await?;
+        }
+        transaction.commit().await?;
+        Ok(revoked)
     }
 
     /// Revoke every session of one account, including the named one.
@@ -95,14 +127,34 @@ impl PostgresControl {
         account_id: &str,
         revoked_at_ms: i64,
     ) -> Result<u64, ControlError> {
-        let result = sqlx::query(
+        let mut transaction = self.pool().begin().await?;
+        let revoked = sqlx::query(
             "UPDATE sessions SET revoked_at_ms = $2 WHERE account_id = $1 AND revoked_at_ms IS NULL",
         )
         .bind(account_id)
         .bind(revoked_at_ms)
-        .execute(self.pool())
-        .await?;
-        Ok(result.rows_affected())
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected();
+        if revoked > 0 {
+            Self::bump_epoch_in(&mut transaction).await?;
+        }
+        transaction.commit().await?;
+        Ok(revoked)
+    }
+
+    /// Move the epoch forward inside a transaction, so a revocation and its
+    /// bump commit together or not at all.
+    ///
+    /// It is shared with the audited revocations and the password resets,
+    /// which live in `roles_audit`.
+    pub(super) async fn bump_epoch_in(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> Result<(), ControlError> {
+        sqlx::query("UPDATE session_epoch SET epoch = epoch + 1 WHERE id = 1")
+            .execute(&mut **transaction)
+            .await?;
+        Ok(())
     }
 
     /// The live sessions of one account, newest first.

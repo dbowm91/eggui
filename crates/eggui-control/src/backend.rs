@@ -935,4 +935,100 @@ impl ControlStore {
             }
         }
     }
+
+    /// The installation's session epoch.
+    pub async fn session_epoch(&self) -> Result<i64, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.session_epoch().await,
+            Inner::Postgres(postgres) => postgres.session_epoch().await,
+        }
+    }
+
+    /// Move the session epoch forward by one.
+    pub async fn bump_session_epoch(&self) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.bump_session_epoch().await,
+            Inner::Postgres(postgres) => postgres.bump_session_epoch().await,
+        }
+    }
+
+    /// Charge one request against the installation's token bucket.
+    ///
+    /// `None` means the bucket is empty; the caller waits one refill interval.
+    pub async fn charge_rate_bucket(
+        &self,
+        key: &str,
+        rate_per_minute: u32,
+        burst: u32,
+        now_ms: i64,
+    ) -> Result<Option<i64>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .charge_rate_bucket(key, rate_per_minute, burst, now_ms)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .charge_rate_bucket(key, rate_per_minute, burst, now_ms)
+                    .await
+            }
+        }
+    }
+
+    /// Take one SSE stream slot for an account.
+    pub async fn acquire_stream_lease(
+        &self,
+        account_id: &str,
+        node_id: &str,
+        max_streams: u32,
+        expires_at_ms: i64,
+        now_ms: i64,
+    ) -> Result<bool, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .acquire_stream_lease(account_id, node_id, max_streams, expires_at_ms, now_ms)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .acquire_stream_lease(account_id, node_id, max_streams, expires_at_ms, now_ms)
+                    .await
+            }
+        }
+    }
+
+    /// Return one SSE stream slot.
+    pub async fn release_stream_lease(
+        &self,
+        account_id: &str,
+        node_id: &str,
+    ) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.release_stream_lease(account_id, node_id).await,
+            Inner::Postgres(postgres) => postgres.release_stream_lease(account_id, node_id).await,
+        }
+    }
+
+    /// Renew every live lease this node holds, and reap expired ones.
+    pub async fn heartbeat_stream_leases(
+        &self,
+        node_id: &str,
+        expires_at_ms: i64,
+        now_ms: i64,
+    ) -> Result<u64, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .heartbeat_stream_leases(node_id, expires_at_ms, now_ms)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .heartbeat_stream_leases(node_id, expires_at_ms, now_ms)
+                    .await
+            }
+        }
+    }
 }

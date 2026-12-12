@@ -216,7 +216,7 @@ impl SqliteControl {
         let hash = hash.to_owned();
         let actor = actor.map(str::to_owned);
         let source = source.map(str::to_owned);
-        self.call(move|c|{let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;let changed=tx.execute("UPDATE accounts SET password_hash=?2,must_change_password=1,updated_at_ms=?3 WHERE id=?1",rusqlite::params![id,hash,now])?;if changed==0{return Err(ControlError("account_not_found".into()));}let n=tx.execute("UPDATE sessions SET revoked_at_ms=?2 WHERE account_id=?1 AND revoked_at_ms IS NULL",rusqlite::params![id,now])?;audit(&tx,&AuditEntry{id:Uuid::new_v4().to_string(),actor_account_id:actor,action:"password.reset".into(),target:Some(id),result:"success".into(),detail_json:Some(serde_json::json!({"sessions_revoked":n}).to_string()),source_addr:source,created_at_ms:now})?;tx.commit()?;Ok(n as u64)}).await
+        self.call(move|c|{let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;let changed=tx.execute("UPDATE accounts SET password_hash=?2,must_change_password=1,updated_at_ms=?3 WHERE id=?1",rusqlite::params![id,hash,now])?;if changed==0{return Err(ControlError("account_not_found".into()));}let n=tx.execute("UPDATE sessions SET revoked_at_ms=?2 WHERE account_id=?1 AND revoked_at_ms IS NULL",rusqlite::params![id,now])?;if n>0{crate::bump_session_epoch_in(&tx)?;}audit(&tx,&AuditEntry{id:Uuid::new_v4().to_string(),actor_account_id:actor,action:"password.reset".into(),target:Some(id),result:"success".into(),detail_json:Some(serde_json::json!({"sessions_revoked":n}).to_string()),source_addr:source,created_at_ms:now})?;tx.commit()?;Ok(n as u64)}).await
     }
 
     pub async fn change_password_audited(
@@ -231,7 +231,7 @@ impl SqliteControl {
         let hash = hash.to_owned();
         let actor = actor.map(str::to_owned);
         let source = source.map(str::to_owned);
-        self.call(move|c|{let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;tx.execute("UPDATE accounts SET password_hash=?2,must_change_password=0,updated_at_ms=?3 WHERE id=?1",rusqlite::params![id,hash,now])?;tx.execute("UPDATE sessions SET revoked_at_ms=?2 WHERE account_id=?1 AND revoked_at_ms IS NULL",rusqlite::params![id,now])?;audit(&tx,&AuditEntry{id:Uuid::new_v4().to_string(),actor_account_id:actor,action:"password.change".into(),target:Some(id),result:"success".into(),detail_json:Some("{}".into()),source_addr:source,created_at_ms:now})?;tx.commit()?;Ok(())}).await
+        self.call(move|c|{let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;tx.execute("UPDATE accounts SET password_hash=?2,must_change_password=0,updated_at_ms=?3 WHERE id=?1",rusqlite::params![id,hash,now])?;if tx.execute("UPDATE sessions SET revoked_at_ms=?2 WHERE account_id=?1 AND revoked_at_ms IS NULL",rusqlite::params![id,now])? > 0 { crate::bump_session_epoch_in(&tx)?; }audit(&tx,&AuditEntry{id:Uuid::new_v4().to_string(),actor_account_id:actor,action:"password.change".into(),target:Some(id),result:"success".into(),detail_json:Some("{}".into()),source_addr:source,created_at_ms:now})?;tx.commit()?;Ok(())}).await
     }
 
     pub async fn set_server_setting_audited(
@@ -276,6 +276,7 @@ impl SqliteControl {
                 rusqlite::params![id, now],
             )?;
             if n > 0 {
+                crate::bump_session_epoch_in(&tx)?;
                 audit(
                     &tx,
                     &AuditEntry {
@@ -313,6 +314,7 @@ impl SqliteControl {
                 rusqlite::params![id, now],
             )?;
             if n > 0 {
+                crate::bump_session_epoch_in(&tx)?;
                 audit(
                     &tx,
                     &AuditEntry {
@@ -343,6 +345,6 @@ impl SqliteControl {
         let id = id.to_owned();
         let actor = actor.map(str::to_owned);
         let source = source.map(str::to_owned);
-        self.call(move|c|{let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;let n=tx.execute("UPDATE sessions SET revoked_at_ms=?2 WHERE account_id=?1 AND revoked_at_ms IS NULL",rusqlite::params![id,now])?;audit(&tx,&AuditEntry{id:Uuid::new_v4().to_string(),actor_account_id:actor,action:"session.revoke_all".into(),target:Some(id),result:"success".into(),detail_json:Some(serde_json::json!({"revoked_count":n}).to_string()),source_addr:source,created_at_ms:now})?;tx.commit()?;Ok(n as u64)}).await
+        self.call(move|c|{let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;let n=tx.execute("UPDATE sessions SET revoked_at_ms=?2 WHERE account_id=?1 AND revoked_at_ms IS NULL",rusqlite::params![id,now])?;if n>0{crate::bump_session_epoch_in(&tx)?;}audit(&tx,&AuditEntry{id:Uuid::new_v4().to_string(),actor_account_id:actor,action:"session.revoke_all".into(),target:Some(id),result:"success".into(),detail_json:Some(serde_json::json!({"revoked_count":n}).to_string()),source_addr:source,created_at_ms:now})?;tx.commit()?;Ok(n as u64)}).await
     }
 }

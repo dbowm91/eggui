@@ -719,10 +719,16 @@ impl SqliteControl {
     ) -> Result<(), ControlError> {
         let session_id = session_id.to_owned();
         self.call(move |connection| {
-            connection.execute(
+            let transaction =
+                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let revoked = transaction.execute(
                 "UPDATE sessions SET revoked_at_ms = ?2 WHERE id = ?1 AND revoked_at_ms IS NULL",
                 rusqlite::params![session_id, revoked_at_ms],
             )?;
+            if revoked > 0 {
+                bump_session_epoch_in(&transaction)?;
+            }
+            transaction.commit()?;
             Ok(())
         })
         .await
@@ -738,20 +744,31 @@ impl SqliteControl {
         let account_id = account_id.to_owned();
         let keep = keep_session_id.map(|value| value.to_owned());
         self.call(move |connection| {
-            let mut statement = connection.prepare("SELECT id FROM sessions WHERE account_id = ?1 AND revoked_at_ms IS NULL")?;
-            let ids: Vec<String> = statement
-                .query_map([account_id], |row| row.get(0))?
-                .collect::<Result<Vec<_>, _>>()?;
+            let transaction = connection.transaction_with_behavior(
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let ids: Vec<String> = {
+                let mut statement = transaction.prepare(
+                    "SELECT id FROM sessions WHERE account_id = ?1 AND revoked_at_ms IS NULL",
+                )?;
+                statement
+                    .query_map([account_id], |row| row.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
             let mut revoked = 0u64;
             for id in ids {
                 if keep.as_deref() == Some(id.as_str()) {
                     continue;
                 }
-                revoked += connection.execute(
+                revoked += transaction.execute(
                     "UPDATE sessions SET revoked_at_ms = ?2 WHERE id = ?1 AND revoked_at_ms IS NULL",
                     rusqlite::params![id, revoked_at_ms],
                 )? as u64;
             }
+            if revoked > 0 {
+                bump_session_epoch_in(&transaction)?;
+            }
+            transaction.commit()?;
             Ok(revoked)
         })
         .await
@@ -765,10 +782,17 @@ impl SqliteControl {
     ) -> Result<u64, ControlError> {
         let account_id = account_id.to_owned();
         self.call(move |connection| {
-            let revoked = connection.execute(
+            let transaction = connection.transaction_with_behavior(
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let revoked = transaction.execute(
                 "UPDATE sessions SET revoked_at_ms = ?2 WHERE account_id = ?1 AND revoked_at_ms IS NULL",
                 rusqlite::params![account_id, revoked_at_ms],
             )?;
+            if revoked > 0 {
+                bump_session_epoch_in(&transaction)?;
+            }
+            transaction.commit()?;
             Ok(revoked as u64)
         })
         .await
@@ -879,6 +903,178 @@ impl SqliteControl {
         .await
         .map_err(|_| ControlError("Control database worker task failed.".into()))?
     }
+
+    /// The installation's session epoch.
+    ///
+    /// Every node reads it at most every five seconds. A revocation moves it
+    /// forward, so a node that cached a session stops trusting its copy without
+    /// every request reading the sessions table.
+    pub async fn session_epoch(&self) -> Result<i64, ControlError> {
+        self.call(|connection| {
+            connection
+                .query_row("SELECT epoch FROM session_epoch WHERE id = 1", [], |row| {
+                    row.get(0)
+                })
+                .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Move the session epoch forward by one.
+    pub async fn bump_session_epoch(&self) -> Result<(), ControlError> {
+        self.call(|connection| {
+            bump_session_epoch_in(connection)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Charge one request against a token bucket shared by the installation.
+    ///
+    /// `rate_per_minute` refills the bucket and `burst` caps it: the two
+    /// settings the server already exposes. The refill and the charge are one
+    /// immediate transaction, so two processes cannot both spend the last
+    /// token. The level is in thousandths of a token, and refills are capped
+    /// at the burst exactly as the in-process limiter capped them.
+    /// `None` means the bucket is empty.
+    pub async fn charge_rate_bucket(
+        &self,
+        key: &str,
+        rate_per_minute: u32,
+        burst: u32,
+        now_ms: i64,
+    ) -> Result<Option<i64>, ControlError> {
+        let key = key.to_owned();
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let burst_milli = i64::from(burst) * 1_000;
+            let remaining = transaction.query_row(
+                "INSERT INTO rate_buckets(key,refilled_at_ms,tokens_milli,updated_at_ms) VALUES(?1,?2,?3,?2) ON CONFLICT(key) DO UPDATE SET tokens_milli=MIN(?3,rate_buckets.tokens_milli + (MAX(0,?2 - rate_buckets.refilled_at_ms) * ?4) / 60),refilled_at_ms=?2,updated_at_ms=?2 RETURNING tokens_milli",
+                rusqlite::params![key, now_ms, burst_milli, i64::from(rate_per_minute)],
+                |row| row.get::<_, i64>(0),
+            )?;
+            if remaining < 1_000 {
+                // The refill instant is kept: the caller waits for one token
+                // to accumulate from this instant, not from the last charge.
+                transaction.commit()?;
+                return Ok(None);
+            }
+            let remaining = transaction.query_row(
+                "UPDATE rate_buckets SET tokens_milli=tokens_milli-1000,updated_at_ms=?2 WHERE key=?1 RETURNING tokens_milli",
+                rusqlite::params![key, now_ms],
+                |row| row.get::<_, i64>(0),
+            )?;
+            transaction.commit()?;
+            Ok(Some(remaining))
+        })
+        .await
+    }
+
+    /// Take one SSE stream slot for an account, or refuse when the
+    /// installation-wide cap is reached.
+    ///
+    /// A node that dies cannot release its slots, so its rows expire instead;
+    /// expired rows are reaped before the total is read. The insert and the
+    /// increment run in one transaction, so two nodes cannot both take the
+    /// last slot.
+    pub async fn acquire_stream_lease(
+        &self,
+        account_id: &str,
+        node_id: &str,
+        max_streams: u32,
+        expires_at_ms: i64,
+        now_ms: i64,
+    ) -> Result<bool, ControlError> {
+        let account_id = account_id.to_owned();
+        let node_id = node_id.to_owned();
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            transaction.execute(
+                "DELETE FROM stream_leases WHERE expires_at_ms <= ?1",
+                [now_ms],
+            )?;
+            let taken = transaction
+                .query_row(
+                    "INSERT INTO stream_leases(account_id,node_id,count,expires_at_ms) SELECT ?1,?2,1,?3 WHERE (SELECT COALESCE(SUM(count),0) FROM stream_leases WHERE account_id=?1) < ?4 ON CONFLICT(account_id,node_id) DO UPDATE SET count=stream_leases.count+1,expires_at_ms=EXCLUDED.expires_at_ms WHERE (SELECT COALESCE(SUM(count),0) FROM stream_leases WHERE account_id=?1) < ?4 RETURNING count",
+                    rusqlite::params![account_id, node_id, expires_at_ms, i64::from(max_streams)],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?;
+
+            transaction.commit()?;
+            Ok(taken.is_some())
+        })
+        .await
+    }
+
+    /// Return one SSE stream slot. A row at zero is deleted, so the account
+    /// table does not grow with accounts that stopped streaming.
+    pub async fn release_stream_lease(
+        &self,
+        account_id: &str,
+        node_id: &str,
+    ) -> Result<(), ControlError> {
+        let account_id = account_id.to_owned();
+        let node_id = node_id.to_owned();
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            transaction.execute(
+                "UPDATE stream_leases SET count=count-1 WHERE account_id=?1 AND node_id=?2 AND count>0",
+                rusqlite::params![account_id, node_id],
+            )?;
+            transaction.execute(
+                "DELETE FROM stream_leases WHERE account_id=?1 AND node_id=?2 AND count<=0",
+                rusqlite::params![account_id, node_id],
+            )?;
+            transaction.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Renew every live lease this node holds, and reap expired ones.
+    ///
+    /// One statement per node per heartbeat rather than one per stream: the row
+    /// is the node's own, and the cap is read from the share of live rows.
+    pub async fn heartbeat_stream_leases(
+        &self,
+        node_id: &str,
+        expires_at_ms: i64,
+        now_ms: i64,
+    ) -> Result<u64, ControlError> {
+        let node_id = node_id.to_owned();
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            transaction.execute(
+                "DELETE FROM stream_leases WHERE expires_at_ms <= ?1",
+                [now_ms],
+            )?;
+            let renewed = transaction.execute(
+                "UPDATE stream_leases SET expires_at_ms=?2 WHERE node_id=?1 AND count>0",
+                rusqlite::params![node_id, expires_at_ms],
+            )?;
+            transaction.commit()?;
+            Ok(renewed as u64)
+        })
+        .await
+    }
+}
+
+/// Move the epoch forward inside a transaction, so a revocation and its epoch
+/// bump commit together or not at all.
+pub(crate) fn bump_session_epoch_in(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
+    connection.execute(
+        "UPDATE session_epoch SET epoch = epoch + 1 WHERE id = 1",
+        [],
+    )?;
+    Ok(())
 }
 
 fn account_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
@@ -1466,6 +1662,198 @@ mod tests {
                 .unwrap();
             assert_eq!(found, 1, "schema 6 should create {table}");
         }
+    }
+
+    /// One account with `count` live sessions, and the epoch they start at.
+    async fn sessions(store: &ControlStore, count: usize) {
+        let hash = password::hash_password("admin").unwrap();
+        store
+            .insert_account(&account("admin", &hash))
+            .await
+            .unwrap();
+        let now = now_ms();
+        for index in 0..count {
+            store
+                .insert_session(&Session {
+                    id: format!("session-{index}"),
+                    account_id: "id-admin".into(),
+                    token_hash: format!("hash-{index}"),
+                    created_at_ms: now + index as i64,
+                    last_seen_at_ms: now,
+                    expires_at_ms: now + 60_000,
+                    revoked_at_ms: None,
+                    user_agent: None,
+                    source_addr: None,
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_revocation_moves_the_session_epoch_once() {
+        let (store, _directory) = store().await;
+        sessions(&store, 3).await;
+        assert_eq!(store.session_epoch().await.unwrap(), 0);
+        // Revoking a session that is already revoked is not a new fact, so
+        // it does not clear every other node's cache.
+        store.revoke_session("session-0", 10).await.unwrap();
+        assert_eq!(store.session_epoch().await.unwrap(), 1);
+        store.revoke_session("session-0", 11).await.unwrap();
+        assert_eq!(store.session_epoch().await.unwrap(), 1);
+        assert_eq!(
+            store
+                .revoke_other_sessions("id-admin", Some("session-2"), 20)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.session_epoch().await.unwrap(), 2);
+        assert!(
+            store
+                .logout_session_audited("session-2", Some("id-admin"), None, 30)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.session_epoch().await.unwrap(), 3);
+        store.bump_session_epoch().await.unwrap();
+        assert_eq!(store.session_epoch().await.unwrap(), 4);
+    }
+
+    #[tokio::test]
+    async fn the_epoch_is_at_zero_on_a_fresh_control_plane() {
+        let (store, _directory) = store().await;
+        assert_eq!(store.session_epoch().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_bucket_allows_the_burst_then_refuses_and_refills() {
+        let (store, _directory) = store().await;
+        assert!(
+            store
+                .charge_rate_bucket("account:a", 60, 2, 1_000)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .charge_rate_bucket("account:a", 60, 2, 1_000)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            store
+                .charge_rate_bucket("account:a", 60, 2, 1_000)
+                .await
+                .unwrap(),
+            None
+        );
+        // Sixty requests a minute is one a second, and the burst is two.
+        assert_eq!(
+            store
+                .charge_rate_bucket("account:a", 60, 2, 1_500)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            store
+                .charge_rate_bucket("account:a", 60, 2, 2_000)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            store
+                .charge_rate_bucket("account:a", 60, 2, 2_000)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn the_stream_cap_counts_nodes_and_a_killed_nodes_lease_expires() {
+        let (store, _directory) = store().await;
+        sessions(&store, 0).await;
+        assert!(
+            store
+                .acquire_stream_lease("id-admin", "node-a", 2, 30_000, 1_000)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .acquire_stream_lease("id-admin", "node-b", 2, 60_000, 1_000)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .acquire_stream_lease("id-admin", "node-a", 2, 30_000, 1_000)
+                .await
+                .unwrap(),
+            "the third stream exceeds the installation cap of two"
+        );
+        // node-a is killed at the first instant and never heartbeats, while
+        // node-b's lease is renewed past it: at 30_001 only node-a's slot is
+        // reaped, so a third node takes the freed slot and only that one.
+        assert!(
+            store
+                .acquire_stream_lease("id-admin", "node-c", 2, 61_000, 30_001)
+                .await
+                .unwrap(),
+            "the killed node's slot expired, so a third is inside the cap"
+        );
+        assert!(
+            !store
+                .acquire_stream_lease("id-admin", "node-c", 2, 61_000, 30_001)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_heartbeat_extends_this_nodes_leases_and_reaps_expired_rows() {
+        let (store, _directory) = store().await;
+        sessions(&store, 0).await;
+        assert!(
+            store
+                .acquire_stream_lease("id-admin", "node-a", 1, 31_000, 1_000)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .heartbeat_stream_leases("node-a", 46_000, 16_000)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(
+            !store
+                .acquire_stream_lease("id-admin", "node-b", 1, 32_000, 31_500)
+                .await
+                .unwrap(),
+            "the heartbeated lease is still live"
+        );
+        // The heartbeat is missed past the lease, so the row is reaped.
+        assert_eq!(
+            store
+                .heartbeat_stream_leases("node-a", 62_000, 47_000)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(
+            store
+                .acquire_stream_lease("id-admin", "node-b", 1, 62_000, 47_000)
+                .await
+                .unwrap(),
+            "a missed heartbeat frees the slot"
+        );
     }
 
     #[tokio::test]
