@@ -63,6 +63,8 @@ mod browser;
 mod client_api_contract;
 mod coding;
 mod control_migrate;
+#[cfg(test)]
+mod cross_process;
 mod deep_research;
 mod global_providers;
 mod hosting;
@@ -83,6 +85,8 @@ mod memory_quote;
 mod memory_worker;
 mod permissions;
 mod pets;
+#[cfg(test)]
+mod pg_test_support;
 mod playbooks;
 mod plugins;
 mod query_terms;
@@ -95,6 +99,8 @@ mod sandbox;
 mod schedule;
 mod scheduled_tasks;
 mod search_worker;
+#[cfg(test)]
+mod secret_absence;
 mod session_cache;
 mod tools;
 mod web_search;

@@ -71,6 +71,9 @@ test-fixtures = []
 
 [dev-dependencies]
 tempfile = "3"
+# The cross-process and secret-absence proofs open a real Postgres control
+# plane: they create a schema, read every table, and dump it.
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres"] }
 
 [[bin]]
 name = "eggui"
