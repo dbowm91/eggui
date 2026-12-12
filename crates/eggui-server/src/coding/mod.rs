@@ -18,7 +18,7 @@
 
 mod artifacts;
 pub(crate) mod check_runner;
-mod maintenance;
+pub(crate) mod maintenance;
 mod routes;
 mod runtime_manager;
 mod supervisor;

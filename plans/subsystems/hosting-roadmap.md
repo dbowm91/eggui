@@ -225,10 +225,13 @@ before its database opens; a drained node accepts no new account. Automatic fail
 is not delivered; a lost node is restored from the last per-account backup. See
 [H012](../implementation/hosting/012-account-placement-routing-and-node-lifecycle.md).
 
-**H013 — Background worker fleet** (process topology; **active**; H012 closed 2026-12-12 and H011 closed 2026-12-12).
+**H013 — Background worker fleet** (process topology; **closed** 2026-12-12, with a [closure record](../closure/hosting/013-status.md); H012 closed 2026-12-12 and H011 closed 2026-12-12).
 A durable work queue partitioned by placement node, per-account leases, drain,
 backoff and an admin view; web nodes run no background work when `--no-workers` is set.
-Control schema 8. See
+Control schema 8. Two real workers process 100 due items exactly once, an expired
+lease is retried without a duplicated run, a worker refuses work placed on
+another node, a web node with `--no-workers` runs nothing, and readiness reports
+the queue and answers 503 once it is more than five minutes overdue. See
 [H013](../implementation/hosting/013-background-worker-fleet.md).
 
 **H014 — Attachment object storage** (blob storage; **ready**; H011 closed 2026-12-12 and ADR-0047 accepted 2026-12-12). A `BlobStore` with a local and an S3 backend, content-addressed

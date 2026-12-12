@@ -193,6 +193,23 @@ const ROUTE_POLICY_TABLE: &[RouteRule] = &[
         prefix: "/api/v1/admin/backups",
         policy: need(Permission::ServerRead),
     },
+    // H013: the durable work queue. Reading the queue and its depth is a
+    // server read; retrying or cancelling an item is a server management.
+    RouteRule {
+        method: Some("GET"),
+        prefix: "/api/v1/admin/work-items",
+        policy: need(Permission::ServerRead),
+    },
+    RouteRule {
+        method: Some("POST"),
+        prefix: "/api/v1/admin/work-items/",
+        policy: need(Permission::ServerManage),
+    },
+    RouteRule {
+        method: Some("DELETE"),
+        prefix: "/api/v1/admin/work-items/",
+        policy: need(Permission::ServerManage),
+    },
     RouteRule {
         method: Some("POST"),
         prefix: "/api/v1/admin/accounts/",

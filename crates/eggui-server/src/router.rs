@@ -1160,9 +1160,9 @@ async fn host_origin_guard(
     request: Request,
     next: Next,
 ) -> Response {
-    let peer_address =
-        peer.0
-            .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+    let peer_address = peer
+        .0
+        .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
     let effective = crate::hosting::effective_request(
         peer_address,
         request.headers(),

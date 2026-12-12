@@ -438,6 +438,24 @@ async fn purge_expired(state: &AppState) {
     }
 }
 
+/// H013: one account's Library maintenance for one claim.
+///
+/// The worker fleet claims the account's library item and calls this: the
+/// trash retention purge and the message backfill repair, which are the two
+/// things the in-process loop does for one account.
+pub(crate) async fn run_account_maintenance(state: &AppState) {
+    purge_expired(state).await;
+    if let Ok(inserted) = state.store.ensure_library_message_backfill().await
+        && inserted > 0
+    {
+        tracing::info!(
+            account_id = %state.account_id,
+            inserted,
+            "Library maintenance repaired assets"
+        );
+    }
+}
+
 pub(crate) fn spawn(state: AppState) {
     tokio::spawn(async move {
         loop {
@@ -448,16 +466,7 @@ pub(crate) fn spawn(state: AppState) {
             let next = now_ms() + MAINTENANCE_TICK.as_millis() as i64;
             for visit in state.due_visits(crate::due_work::KIND_LIBRARY).await {
                 let account = visit.state.clone();
-                purge_expired(&account).await;
-                if let Ok(inserted) = account.store.ensure_library_message_backfill().await
-                    && inserted > 0
-                {
-                    tracing::info!(
-                        account_id = %account.account_id,
-                        inserted,
-                        "Library maintenance repaired assets"
-                    );
-                }
+                run_account_maintenance(&account).await;
                 visit.finish(next).await;
             }
         }

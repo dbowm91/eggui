@@ -318,6 +318,36 @@ stopping the server, and `GET /api/v1/admin/backups` reports when each account
 was last backed up, so an operator can see what a node failure would cost today.
 One account's backup never overwrites another account's freshness record.
 
+## The worker fleet
+
+Background work leaves the HTTP process. `eggui worker --node-id <id> --kinds
+tasks,bots,memory,library,coding` claims work for the accounts placed on that
+node and serves no request; the web nodes of the same installation run `eggui
+serve --no-workers`, so an account never has two schedulers. Without the flag,
+or without a worker, a single-host install keeps today's behaviour exactly.
+
+The queue lives in the control plane (schema 8): one row per item, with the
+kind, the account, the owning node, the instant it is due and the lease that
+claims it. A worker's lease is 60 seconds, so a killed worker's item becomes
+claimable again rather than being lost, and the existing transactional run
+claim absorbs the repeat, so an occurrence never becomes two runs. Postgres
+claims with `FOR UPDATE SKIP LOCKED`, so two workers on one node never claim
+the same row.
+
+The worker takes its own shared lock on the data directory, so it may run
+beside the content node of the same host and two workers may run on one node;
+the account lease is what serialises them. It never registers the node: the
+content node owns the node row. `SIGTERM` stops the claim loop, lets the
+current item finish within ten seconds and releases its lease.
+
+Readiness reports the queue: `GET /api/v1/readyz` carries the depth by kind,
+the age of the oldest due item, the number of leased items and the heartbeat of
+the worker that serves the node. A queue whose oldest due item is more than
+five minutes overdue means work is due and nothing is claiming it, so the node
+answers 503. `GET /api/v1/admin/work-items` lists the queue and
+`GET /api/v1/admin/work-items/depth` reports its depth;
+`POST /api/v1/admin/work-items/{id}/retry` puts a failed item back on the queue
+and `DELETE /api/v1/admin/work-items/{id}` cancels a queued one.
 ## Limits, health, and readiness
 
 The login limiter allows five failed attempts per normalized username/source

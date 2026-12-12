@@ -110,11 +110,13 @@ mod scheduled_tasks;
 mod search_worker;
 #[cfg(test)]
 mod secret_absence;
-#[cfg(test)]
-mod two_node;
 mod session_cache;
 mod tools;
+#[cfg(test)]
+mod two_node;
 mod web_search;
+mod work_admin;
+mod worker_fleet;
 mod worker_gate;
 
 use schedule::ScheduleRequest;
@@ -1456,6 +1458,149 @@ async fn run_account_command(
     Ok(())
 }
 
+/// H013: how many work items one worker runs at the same time.
+const WORKER_CONCURRENCY_LIMIT: usize = 4;
+/// H013: how many due rows one projection pass claims.
+const WORKER_PROJECTION_LIMIT: usize = 256;
+
+/// H013: the background worker role.
+///
+/// A worker claims durable work for the accounts placed on its node and
+/// serves no request. It shares the node's data directory with the content
+/// node, so it takes its own shared lock rather than the content node's
+/// exclusive server lock, and it never registers the node: the content node
+/// owns the node row, and a second registration would bump the generation
+/// and invalidate the placements that are already there.
+async fn run_worker(
+    data_dir: &Path,
+    config_dir: &Path,
+    node_id: &str,
+    kinds: &[String],
+    public_config: hosting::PublicConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    ensure_private_directory(data_dir)?;
+    ensure_private_directory(config_dir)?;
+    // Two workers on one node are allowed; the account lease serialises them.
+    let _worker_lock = local_ops::worker_lock(data_dir)?;
+    let control_config = eggui_control::ControlConfig::resolve_in(data_dir, config_dir)
+        .map_err(|error| format!("the control plane could not be configured: {error}"))?;
+    let control = Arc::new(
+        ControlStore::open_configured(&control_config)
+            .await
+            .map_err(|error| format!("the control database could not be opened: {error}"))?,
+    );
+    let node = control
+        .node_by_id(node_id)
+        .await?
+        .ok_or_else(|| format!("the node {node_id:?} is not registered in the control plane"))?;
+    if !matches!(node.state.as_str(), "healthy" | "draining") {
+        return Err(format!("the node {node_id:?} is {}", node.state).into());
+    }
+    let registry = Arc::new(accounts::AccountRegistry::new(
+        control.clone(),
+        data_dir.to_path_buf(),
+    ));
+    // The base state carries the process-wide services. Every account the
+    // worker claims gets its own state from the registry, so the base
+    // account is only the one the process opens to build the state.
+    let serviceable = registry
+        .service_accounts()
+        .await
+        .map_err(|error| format!("the serviceable accounts could not be read: {error}"))?;
+    let Some(base_account) = serviceable.first() else {
+        return Err("no serviceable account could be opened for the worker".into());
+    };
+    let runtime = registry
+        .runtime(&base_account.id)
+        .await
+        .map_err(|error| format!("the account could not be opened: {error}"))?;
+    let hosted_config = hosting::PublicConfig {
+        bind: public_config.bind,
+        ..public_config.clone()
+    };
+    let mut state = AppState::for_account("127.0.0.1", &runtime, control.clone())
+        .attach_hosting(hosted_config)
+        .map_err(startup_refusal_message)?;
+    state.auth.accounts = Some(registry.clone());
+    state.role = base_account.role.clone();
+
+    // H013: a worker process runs the fleet and no in-process loop. The
+    // mode check refuses a process that would run both.
+    worker_fleet::validate_startup_mode(worker_fleet::WorkersMode::Fleet, false, &[])?;
+    let mut registry_of_kinds = worker_fleet::KindRegistry::new();
+    registry_of_kinds.register_existing_server_entrypoints(state.clone())?;
+    let fleet = Arc::new(worker_fleet::WorkerFleet::new(
+        control.clone(),
+        node_id.to_owned(),
+        kinds.to_vec(),
+        WORKER_CONCURRENCY_LIMIT,
+        registry_of_kinds,
+    )?);
+    fleet.start().await?;
+    // H013: the worker publishes its liveness under its node, so a web node
+    // that answers a probe can say whether a worker is claiming the work.
+    let heartbeat_writer = {
+        let control = control.clone();
+        let fleet = fleet.clone();
+        let node_id = node_id.to_owned();
+        tokio::spawn(async move {
+            loop {
+                let heartbeat = fleet.heartbeat().await;
+                let payload = serde_json::json!({
+                    "node_id": heartbeat.node_id,
+                    "owner_id": heartbeat.owner_id,
+                    "last_seen_at_ms": heartbeat.last_seen_at_ms,
+                    "in_flight_count": heartbeat.in_flight_count,
+                });
+                if let Ok(text) = serde_json::to_string(&payload) {
+                    if control
+                        .set_server_setting(&worker_heartbeat_setting_key(&node_id), &text)
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!("the worker heartbeat could not be recorded");
+                    }
+                }
+                // H013: the fleet announces itself on every beat, so a web
+                // node that sees a fresh announcement knows the queue is
+                // being claimed and a manual run belongs to it.
+                if control
+                    .set_server_setting(crate::scheduled_tasks::FLEET_ENABLED_SETTING, "1")
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("the worker fleet announcement could not be recorded");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        })
+    };
+    // H013: the queue is seeded from the due index, so a worker that starts
+    // on an installation whose work is already due claims it instead of
+    // waiting for the next projection.
+    let projected = worker_fleet::reconcile_due_schedules(
+        &control,
+        fleet.owner_id(),
+        kinds,
+        now_ms(),
+        WORKER_PROJECTION_LIMIT,
+    )
+    .await?;
+    tracing::info!(
+        node_id = fleet.node_id(),
+        kinds = %kinds.join(","),
+        projected,
+        "the worker fleet is claiming work"
+    );
+    shutdown_signal().await;
+    // H013: the drain stops the claim loop and gives the current item its
+    // ten seconds before the leases are released.
+    fleet.drain().await;
+    heartbeat_writer.abort();
+    tracing::info!(node_id, "the worker fleet stopped");
+    Ok(())
+}
+
 /// H012: back up one account into its own bundle.
 ///
 /// The bundle is the same artefact the move procedure carries, so a restore
@@ -1515,7 +1660,10 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     let options = parse_cli(&arguments)?;
     let data_dir = data_directory(options.data_dir.as_deref());
     let config_dir = config_directory(options.config_dir.as_deref());
-    let public_config = if matches!(&options.command, Command::Serve | Command::Doctor) {
+    let public_config = if matches!(
+        &options.command,
+        Command::Serve | Command::Doctor | Command::Worker { .. }
+    ) {
         Some(
             resolve_hosting_config(&options)
                 .map_err(|error| format!("hosting configuration: {error}"))?,
@@ -1580,6 +1728,16 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Account { action } => {
             return run_account_command(&action, &data_dir, &config_dir).await;
+        }
+        Command::Worker { node_id, kinds } => {
+            return run_worker(
+                &data_dir,
+                &config_dir,
+                &node_id,
+                &kinds,
+                public_config.expect("worker resolves hosted configuration"),
+            )
+            .await;
         }
         Command::Control { action } => {
             return match action {
@@ -1826,19 +1984,34 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     // and would never be returned, so the seeding pass runs once here, before
     // any loop can claim.
     state.seed_missing_schedules().await;
-    // H002: the workers visit every account that may serve content. The
-    // memory worker charges the bot's ledger, so it shares the workspace
-    // notifier: a memory charge refreshes the sidebar and the budget panel
-    // exactly like a run charge.
-    memory_worker::spawn(state.clone());
-    memory_worker::spawn_maintenance(state.clone());
-    scheduled_tasks::spawn(state.clone());
-    library::startup(&state).await;
-    library::spawn(state.clone());
-    // Coding M002: reconcile workspace rows and helpers once, then run the
-    // idle-stop / TTL / tombstone loop for the rest of the server's life.
-    coding::startup_workspaces(&state).await;
-    coding::spawn_maintenance(state.clone());
+    // H013: a web node may run without any background work at all. The
+    // worker fleet of the node does it instead, so an account never has two
+    // schedulers. The startup passes that belong to a kind move with it:
+    // they are that kind's work, not the web process's.
+    let workers_mode = if worker_fleet::workers_enabled(!options.no_workers) {
+        worker_fleet::WorkersMode::InProcess
+    } else {
+        worker_fleet::WorkersMode::Disabled
+    };
+    let mut spawned_loops: Vec<&str> = Vec::new();
+    if worker_fleet::in_process_loops_enabled(workers_mode) {
+        // H002: the workers visit every account that may serve content. The
+        // memory worker charges the bot's ledger, so it shares the workspace
+        // notifier: a memory charge refreshes the sidebar and the budget
+        // panel exactly like a run charge.
+        memory_worker::spawn(state.clone());
+        memory_worker::spawn_maintenance(state.clone());
+        scheduled_tasks::spawn(state.clone());
+        library::startup(&state).await;
+        library::spawn(state.clone());
+        // Coding M002: reconcile workspace rows and helpers once, then run the
+        // idle-stop / TTL / tombstone loop for the rest of the server's life.
+        coding::startup_workspaces(&state).await;
+        coding::spawn_maintenance(state.clone());
+        spawned_loops.extend(["memory", "memory-maintenance", "tasks", "library", "coding"]);
+    }
+    worker_fleet::validate_startup_mode(workers_mode, false, &spawned_loops)
+        .map_err(|error| format!("the worker mode is not consistent: {error}"))?;
     // An already installed runtime is verified and probed at boot, so a restart
     // does not silently disable coding until the owner clicks Setup. A runtime
     // that is not installed is left alone: installing may need the network.
@@ -2344,6 +2517,24 @@ fn app(state: AppState) -> Router {
         .route(
             "/api/v1/admin/backups",
             get(backup_freshness::backup_freshness),
+        )
+        // H013: the durable work queue. Reading it is a server read;
+        // retrying or cancelling an item is a server management.
+        .route(
+            worker_fleet::ADMIN_LIST_ROUTE,
+            get(work_admin::list_work_items),
+        )
+        .route(
+            worker_fleet::ADMIN_DEPTH_ROUTE,
+            get(work_admin::work_item_depth),
+        )
+        .route(
+            worker_fleet::ADMIN_RETRY_ROUTE,
+            post(work_admin::retry_work_item),
+        )
+        .route(
+            worker_fleet::ADMIN_CANCEL_ROUTE,
+            delete(work_admin::cancel_work_item),
         )
         .route(
             "/api/v1/admin/roles",
@@ -7467,6 +7658,16 @@ async fn readyz(state: AppState) -> Response {
         },
         None => None,
     };
+    // H013: the queue's depth by kind, the age of its oldest due item, the
+    // number of leased items and the heartbeat of the worker that serves
+    // this node. A queue whose oldest due item is more than five minutes
+    // overdue means work is due and nothing is claiming it, so the node is
+    // not ready.
+    let (workers, stalled) =
+        match worker_fleet::readiness(&state.auth.control, None, now_ms()).await {
+            Ok((readiness, stalled)) => (Some(worker_readiness(readiness, &state).await), stalled),
+            Err(_) => (None, false),
+        };
     let payload = hosting::readiness_payload(
         schema_version,
         account_count,
@@ -7479,11 +7680,68 @@ async fn readyz(state: AppState) -> Response {
         backend.as_str(),
         Some(control_round_trip_ms),
         node,
+        workers,
     );
-    if migration_state == hosting::MigrationState::Current {
+    if migration_state == hosting::MigrationState::Current && !stalled {
         Json(payload).into_response()
     } else {
         (StatusCode::SERVICE_UNAVAILABLE, Json(payload)).into_response()
+    }
+}
+
+/// H013: the control-plane key a worker writes its liveness under.
+const WORKER_HEARTBEAT_SETTING_PREFIX: &str = "worker_heartbeat/";
+
+/// H013: how long a worker's heartbeat stays fresh.
+pub(crate) const WORKER_HEARTBEAT_GRACE_MS: i64 = 60_000;
+
+/// H013: the key one node's worker heartbeat is stored under.
+pub(crate) fn worker_heartbeat_setting_key(node_id: &str) -> String {
+    format!("{WORKER_HEARTBEAT_SETTING_PREFIX}{node_id}")
+}
+
+/// H013: the readiness view of the durable work queue.
+///
+/// The heartbeat is read from the control plane, because the worker that
+/// claims the work is a separate process from the one that answers a probe.
+async fn worker_readiness(
+    readiness: worker_fleet::WorkerReadiness,
+    state: &AppState,
+) -> hosting::WorkerReadiness {
+    let heartbeat = match state.node_identity.as_ref() {
+        Some(identity) => state
+            .auth
+            .control
+            .server_setting(&worker_heartbeat_setting_key(&identity.node_id))
+            .await
+            .ok()
+            .flatten()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|value| {
+                Some(hosting::WorkerHeartbeatReadiness {
+                    node_id: value.get("node_id")?.as_str()?.to_owned(),
+                    owner_id: value.get("owner_id")?.as_str()?.to_owned(),
+                    last_seen_at_ms: value.get("last_seen_at_ms")?.as_i64()?,
+                    in_flight_count: value.get("in_flight_count")?.as_u64()? as usize,
+                })
+            }),
+        None => None,
+    };
+    hosting::WorkerReadiness {
+        queue_depth: readiness
+            .queue_depth
+            .into_iter()
+            .map(|depth| hosting::QueueDepthReadiness {
+                kind: depth.kind,
+                queued: depth.queued,
+                leased: depth.leased,
+                failed: depth.failed,
+                oldest_due_at_ms: depth.oldest_due_at_ms,
+            })
+            .collect(),
+        oldest_due_age_ms: readiness.oldest_due_age_ms,
+        leased_count: readiness.leased_count,
+        heartbeat,
     }
 }
 
@@ -25107,6 +25365,17 @@ enum Command {
     Account {
         action: AccountAction,
     },
+    /// H013: the background worker role.
+    ///
+    /// It claims durable work for the accounts placed on its node and serves
+    /// no request. The web nodes of the same installation run with
+    /// `--no-workers`, so no account has two schedulers.
+    Worker {
+        /// The node whose accounts this worker serves.
+        node_id: String,
+        /// The kinds of work this worker claims.
+        kinds: Vec<String>,
+    },
 }
 
 /// H012: the role this process plays in the cluster.
@@ -25192,11 +25461,13 @@ struct CliOptions {
     node_id: Option<String>,
     /// H012: the address other nodes reach this process on.
     node_endpoint: Option<String>,
+    /// H013: run the web process without any background work.
+    no_workers: bool,
 }
 
 fn print_help() {
     println!(
-        "Usage:\n  eggui serve [--config PATH] [--bind IP:PORT] [--public-url https://host[:port]] [--trust-proxy] [--widget-port PORT] [--data-dir PATH] [--config-dir PATH] [--role single|content|router] [--node-id ID] [--endpoint URL]\n  eggui doctor [--config PATH] [--bind IP:PORT] [--public-url https://host[:port]] [--trust-proxy] [--data-dir PATH] [--config-dir PATH]\n  eggui backup ARCHIVE.tar.gz [--data-dir PATH]\n  eggui backup --account ID --out BUNDLE.tar.gz [--data-dir PATH]\n  eggui restore ARCHIVE.tar.gz [--data-dir PATH]\n  eggui migrate --accounts all [--data-dir PATH] [--config-dir PATH]\n  eggui control migrate --to postgres [--dsn DSN] [--flip] [--data-dir PATH] [--config-dir PATH]\n  eggui control rollback-check [--receipt PATH] [--data-dir PATH]\n  eggui account export --account ID --out BUNDLE.tar.gz [--data-dir PATH] [--config-dir PATH]\n  eggui account import --bundle BUNDLE.tar.gz [--account ID] [--data-dir PATH] [--config-dir PATH]\n  eggui account place --account ID --node NODE [--data-dir PATH] [--config-dir PATH]\n  eggui account list [--data-dir PATH] [--config-dir PATH]\n\nThe serve role selects what the process is: single (the default) serves every account it owns, content serves only the accounts placed on this node, and router serves none of them and forwards each request to the node that owns the account. Remote binds require an HTTPS public URL and --trust-proxy; EggUI does not terminate TLS. EGGUI_BIND, EGGUI_PUBLIC_URL and EGGUI_TRUST_PROXY are overridden by CLI, which overrides the config file. The widget sandbox defaults to app port + 1 and can be set with --widget-port or EGGUI_WIDGET_PORT. CLI paths override EGGUI_DATA_DIR/EGGUI_CONFIG_DIR, which override XDG defaults."
+        "Usage:\n  eggui serve [--config PATH] [--bind IP:PORT] [--public-url https://host[:port]] [--trust-proxy] [--widget-port PORT] [--data-dir PATH] [--config-dir PATH] [--role single|content|router] [--node-id ID] [--endpoint URL] [--no-workers]\n  eggui worker --node-id ID --kinds tasks,bots,memory,library,coding [--data-dir PATH] [--config-dir PATH]\n  eggui doctor [--config PATH] [--bind IP:PORT] [--public-url https://host[:port]] [--trust-proxy] [--data-dir PATH] [--config-dir PATH]\n  eggui backup ARCHIVE.tar.gz [--data-dir PATH]\n  eggui backup --account ID --out BUNDLE.tar.gz [--data-dir PATH]\n  eggui restore ARCHIVE.tar.gz [--data-dir PATH]\n  eggui migrate --accounts all [--data-dir PATH] [--config-dir PATH]\n  eggui control migrate --to postgres [--dsn DSN] [--flip] [--data-dir PATH] [--config-dir PATH]\n  eggui control rollback-check [--receipt PATH] [--data-dir PATH]\n  eggui account export --account ID --out BUNDLE.tar.gz [--data-dir PATH] [--config-dir PATH]\n  eggui account import --bundle BUNDLE.tar.gz [--account ID] [--data-dir PATH] [--config-dir PATH]\n  eggui account place --account ID --node NODE [--data-dir PATH] [--config-dir PATH]\n  eggui account list [--data-dir PATH] [--config-dir PATH]\n\nThe serve role selects what the process is: single (the default) serves every account it owns, content serves only the accounts placed on this node, and router serves none of them and forwards each request to the node that owns the account. A worker process (`eggui worker --node-id ID --kinds ...`) claims durable background work for the accounts placed on its node and serves no request; a web node of the same installation runs `eggui serve --no-workers`, so an account never has two schedulers. Remote binds require an HTTPS public URL and --trust-proxy; EggUI does not terminate TLS. EGGUI_BIND, EGGUI_PUBLIC_URL and EGGUI_TRUST_PROXY are overridden by CLI, which overrides the config file. The widget sandbox defaults to app port + 1 and can be set with --widget-port or EGGUI_WIDGET_PORT. CLI paths override EGGUI_DATA_DIR/EGGUI_CONFIG_DIR, which override XDG defaults."
     );
 }
 
@@ -25240,6 +25511,7 @@ fn takes_config_dir(command: &Command) -> bool {
             | Command::Migrate { .. }
             | Command::Control { .. }
             | Command::Account { .. }
+            | Command::Worker { .. }
     )
 }
 
@@ -25249,6 +25521,13 @@ fn parse_cli(arguments: &[String]) -> Result<CliOptions, &'static str> {
         Some("serve") => {
             index = 1;
             Command::Serve
+        }
+        Some("worker") => {
+            index = 1;
+            Command::Worker {
+                node_id: String::new(),
+                kinds: Vec::new(),
+            }
         }
         Some("doctor") => {
             index = 1;
@@ -25333,6 +25612,7 @@ fn parse_cli(arguments: &[String]) -> Result<CliOptions, &'static str> {
         role: ServeRole::Single,
         node_id: None,
         node_endpoint: None,
+        no_workers: false,
     };
     if matches!(
         options.command,
@@ -25366,6 +25646,12 @@ fn parse_cli(arguments: &[String]) -> Result<CliOptions, &'static str> {
         index += 1;
         if flag == "--trust-proxy" && matches!(options.command, Command::Serve | Command::Doctor) {
             options.trust_proxy = true;
+            continue;
+        }
+        // H013: a web node of a clustered installation runs no background work
+        // at all; the worker fleet of the node does it instead.
+        if flag == "--no-workers" && matches!(options.command, Command::Serve) {
+            options.no_workers = true;
             continue;
         }
         if flag == "--flip" {
@@ -25426,8 +25712,32 @@ fn parse_cli(arguments: &[String]) -> Result<CliOptions, &'static str> {
             "--role" if matches!(options.command, Command::Serve) => {
                 options.role = ServeRole::parse(value)?;
             }
-            "--node-id" if matches!(options.command, Command::Serve) => {
-                options.node_id = Some(value.clone())
+            "--node-id" if matches!(options.command, Command::Serve | Command::Worker { .. }) => {
+                match &mut options.command {
+                    Command::Worker { node_id, .. } => *node_id = value.clone(),
+                    _ => options.node_id = Some(value.clone()),
+                }
+            }
+            "--kinds" if matches!(options.command, Command::Worker { .. }) => {
+                let kinds = value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|kind| !kind.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<String>>();
+                if kinds.is_empty() {
+                    return Err("worker --kinds needs at least one kind");
+                }
+                for kind in &kinds {
+                    if !worker_fleet::WORKER_KINDS.contains(&kind.as_str()) {
+                        return Err(
+                            "worker --kinds accepts tasks, bots, memory, library or coding",
+                        );
+                    }
+                }
+                if let Command::Worker { kinds: slot, .. } = &mut options.command {
+                    *slot = kinds;
+                }
             }
             "--endpoint" if matches!(options.command, Command::Serve) => {
                 options.node_endpoint = Some(value.clone())
@@ -25496,6 +25806,15 @@ fn parse_cli(arguments: &[String]) -> Result<CliOptions, &'static str> {
             _ => return Err("unknown option"),
         }
         index += 1;
+    }
+    // H013: a worker names the node it serves and at least one kind of work.
+    if let Command::Worker { node_id, kinds } = &options.command {
+        if node_id.is_empty() {
+            return Err("worker requires --node-id");
+        }
+        if kinds.is_empty() {
+            return Err("worker requires --kinds");
+        }
     }
     Ok(options)
 }
@@ -25685,6 +26004,48 @@ mod tests {
             .unwrap();
         let state = AppState::new("127.0.0.1:1", providers, store);
         (directory, state)
+    }
+
+    /// H013: readiness reports the durable work queue, and a queue whose
+    /// oldest due item is more than five minutes overdue makes the node not
+    /// ready: work is due and nothing is claiming it.
+    #[tokio::test]
+    async fn readiness_reports_the_queue_and_fails_when_it_stalls() {
+        use axum::body::to_bytes;
+        let (_directory, state) = test_state().await;
+        let response = readyz(state.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let value = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+        assert!(value["workers"]["queue_depth"].is_array());
+        assert_eq!(value["workers"]["leased_count"], 0);
+
+        let now = now_ms();
+        state
+            .auth
+            .control
+            .enqueue_work_item(&eggui_control::WorkItem {
+                id: "stalled-item".into(),
+                kind: "tasks".into(),
+                account_id: "account-1".into(),
+                node_id: "node-1".into(),
+                due_at_ms: now - 10 * 60 * 1000,
+                state: eggui_control::WorkItemState::Queued,
+                attempts: 0,
+                lease_owner: None,
+                lease_until_ms: None,
+                payload_json: None,
+                last_error: None,
+                updated_at_ms: now,
+            })
+            .await
+            .unwrap();
+        let response = readyz(state.clone()).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a queue that is more than five minutes overdue is not ready"
+        );
     }
 
     async fn begin_event_test_run(state: &AppState) -> String {

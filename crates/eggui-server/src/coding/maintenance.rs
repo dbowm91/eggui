@@ -52,6 +52,16 @@ pub fn ttl_cutoff_ms(now_ms: i64, days: u64) -> Option<i64> {
     Some(now_ms.saturating_sub((days.min(3_650) as i64).saturating_mul(DAY_MS)))
 }
 
+/// H013: one account's coding maintenance for one claim.
+///
+/// The worker fleet claims the account's coding item and calls this: the
+/// helper reaper, the idle stop and the TTL prune.
+pub(crate) async fn run_account_maintenance(state: &AppState) {
+    state.coding_workspaces.reap_exited_helpers().await;
+    run_idle(state).await;
+    run_ttl(state).await;
+}
+
 pub(crate) fn spawn(state: AppState) {
     tokio::spawn(async move {
         // H002: the tick visits every account that may serve content, and the

@@ -18,10 +18,7 @@
 //! a socket exactly as it would in an installation. The router itself is
 //! driven in process, because it holds no state that a socket would add.
 
-use std::{
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{path::PathBuf, sync::Arc};
 
 use axum::{
     Router,
@@ -109,18 +106,8 @@ impl Gate {
                 .expect("the account is inserted");
         }
 
-        let node1 = start_node(
-            control.clone(),
-            node1_dir.path().to_path_buf(),
-            "node-1",
-        )
-        .await;
-        let node2 = start_node(
-            control.clone(),
-            node2_dir.path().to_path_buf(),
-            "node-2",
-        )
-        .await;
+        let node1 = start_node(control.clone(), node1_dir.path().to_path_buf(), "node-1").await;
+        let node2 = start_node(control.clone(), node2_dir.path().to_path_buf(), "node-2").await;
 
         let now = eggui_control::now_ms();
         control
@@ -201,16 +188,10 @@ impl Gate {
             .header(header::ORIGIN, PUBLIC_ORIGIN)
             .header(header::CONTENT_TYPE, "application/json")
             .body(body.unwrap_or_default());
-        let response = request
-            .send()
-            .await
-            .expect("the node answers");
+        let response = request.send().await.expect("the node answers");
         let status = response.status();
         let headers = response.headers().clone();
-        let body = response
-            .bytes()
-            .await
-            .expect("the node's body is readable");
+        let body = response.bytes().await.expect("the node's body is readable");
         (status, headers, body.to_vec())
     }
 
@@ -279,11 +260,7 @@ fn account(id: &str, username: &str) -> Account {
 }
 
 /// Start one content node and register it in the shared control plane.
-async fn start_node(
-    control: Arc<ControlStore>,
-    data_dir: PathBuf,
-    node_id: &str,
-) -> NodeHandle {
+async fn start_node(control: Arc<ControlStore>, data_dir: PathBuf, node_id: &str) -> NodeHandle {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("the node binds a loopback port");
@@ -505,14 +482,10 @@ async fn two_content_nodes_serve_disjoint_accounts_behind_one_router() {
 
     // The bundle carries every file with its hash.
     let bundle = gate.work_dir.path().join("acct-a.bundle");
-    let exported = account_move::export_account(
-        &gate.control,
-        &gate.node1.data_dir,
-        "acct-a",
-        &bundle,
-    )
-    .await
-    .expect("the export succeeds");
+    let exported =
+        account_move::export_account(&gate.control, &gate.node1.data_dir, "acct-a", &bundle)
+            .await
+            .expect("the export succeeds");
     assert!(exported.files > 0, "the bundle carries files");
     assert!(exported.bytes > 0, "the bundle carries bytes");
     assert_eq!(exported.bundle_sha256.len(), 64);
@@ -525,14 +498,10 @@ async fn two_content_nodes_serve_disjoint_accounts_behind_one_router() {
     assert_eq!(imported.account_id, "acct-a");
 
     // The placement moves, and the generation moves with it.
-    let placement = account_move::place_account(
-        &gate.control,
-        "acct-a",
-        "node-2",
-        Some(current.generation),
-    )
-    .await
-    .expect("the account is placed on node two");
+    let placement =
+        account_move::place_account(&gate.control, "acct-a", "node-2", Some(current.generation))
+            .await
+            .expect("the account is placed on node two");
     assert_eq!(placement.node_id, "node-2");
     assert_eq!(placement.generation, current.generation + 1);
     assert!(
@@ -590,12 +559,7 @@ async fn two_content_nodes_serve_disjoint_accounts_behind_one_router() {
     );
     assert_eq!(error_code(&body), "wrong_node");
     assert!(
-        !gate
-            .node1
-            .data_dir
-            .join("accounts")
-            .join("acct-c")
-            .exists(),
+        !gate.node1.data_dir.join("accounts").join("acct-c").exists(),
         "the refused request opened the account database on the wrong node"
     );
 
@@ -634,13 +598,8 @@ async fn two_content_nodes_serve_disjoint_accounts_behind_one_router() {
     );
 
     // The node comes back, and the account is restored from the bundle.
-    std::fs::remove_dir_all(
-        gate.node2
-            .data_dir
-            .join("accounts")
-            .join("acct-a"),
-    )
-    .expect("the lost account directory is removed");
+    std::fs::remove_dir_all(gate.node2.data_dir.join("accounts").join("acct-a"))
+        .expect("the lost account directory is removed");
     let restored = account_move::import_account(&bundle, &gate.node2.data_dir, "acct-a")
         .await
         .expect("the restore verifies every hash");
@@ -657,14 +616,10 @@ async fn two_content_nodes_serve_disjoint_accounts_behind_one_router() {
         .await
         .expect("the control plane answers")
         .expect("account A is still placed");
-    let placement = account_move::place_account(
-        &gate.control,
-        "acct-a",
-        "node-2",
-        Some(placed.generation),
-    )
-    .await
-    .expect("the restored account is placed again");
+    let placement =
+        account_move::place_account(&gate.control, "acct-a", "node-2", Some(placed.generation))
+            .await
+            .expect("the restored account is placed again");
     assert_eq!(placement.node_id, "node-2");
     let (status, _, body) = gate
         .call_gateway(Method::GET, "/api/v1/conversations", &alice, None)
@@ -711,9 +666,6 @@ async fn two_content_nodes_serve_disjoint_accounts_behind_one_router() {
         .control
         .place_account("acct-d", "node-1", None, eggui_control::now_ms())
         .await;
-    assert!(
-        refused.is_err(),
-        "a drained node accepted a new account"
-    );
+    assert!(refused.is_err(), "a drained node accepted a new account");
     assert!(refused.unwrap_err().0.contains("placement_node_not_ready"));
 }

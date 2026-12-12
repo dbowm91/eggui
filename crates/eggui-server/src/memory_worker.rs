@@ -146,6 +146,31 @@ pub(crate) fn spawn_maintenance(state: AppState) {
     });
 }
 
+/// H013: one account's memory extraction work for one claim.
+///
+/// The worker fleet claims the account's memory item and calls this. It
+/// claims the account's due jobs transactionally and processes them one at a
+/// time, exactly as the in-process loop does, so an occurrence never becomes
+/// two runs.
+pub(crate) async fn run_account_work(state: &AppState) -> Result<(), String> {
+    let Ok(jobs) = state.store.due_memory_jobs(MAX_PER_ACCOUNT_JOBS).await else {
+        return Err("Memory jobs could not be read.".to_owned());
+    };
+    for job in jobs {
+        let Ok(Some(claimed)) = state.store.claim_memory_job(job.id.clone()).await else {
+            continue;
+        };
+        process_job_with(
+            &state.store,
+            &state.providers,
+            &claimed,
+            Some(state.workspace_notify.clone()),
+        )
+        .await;
+    }
+    Ok(())
+}
+
 /// One account's memory maintenance work for one pass.
 async fn maintain_account(state: &AppState, sweep: bool, recovered: &mut Vec<String>) {
     if !recovered.contains(&state.account_id) {

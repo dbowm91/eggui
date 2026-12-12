@@ -483,7 +483,10 @@ mod tests {
         // version it reports is the version this binary ships. The number
         // moves with the schema, so the assertion names the constant rather
         // than a literal that a later schema would falsify.
-        assert_eq!(store.schema_version().await.unwrap(), CONTROL_SCHEMA_VERSION);
+        assert_eq!(
+            store.schema_version().await.unwrap(),
+            CONTROL_SCHEMA_VERSION
+        );
         (directory, store)
     }
 

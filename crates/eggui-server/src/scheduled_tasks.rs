@@ -1639,7 +1639,87 @@ pub(crate) async fn delete_task(state: AppState, AxumPath(id): AxumPath<String>)
     }
 }
 
+/// H013: the control-plane setting that says the worker fleet owns the
+/// background work of this installation.
+pub(crate) const FLEET_ENABLED_SETTING: &str = "worker_fleet/enabled";
+
+/// H013: whether the background work of this installation is claimed by the
+/// worker fleet rather than by the in-process loops.
+///
+/// A single-host install has no worker, so the setting is absent and the
+/// in-process loops keep doing the work exactly as they always did.
+pub(crate) async fn fleet_enabled(state: &AppState) -> bool {
+    if state
+        .auth
+        .control
+        .server_setting(FLEET_ENABLED_SETTING)
+        .await
+        .ok()
+        .flatten()
+        .as_deref()
+        != Some("1")
+    {
+        return false;
+    }
+    // A worker that stopped answering must not strand a manual run, so the
+    // announcement only counts while the heartbeat behind it is fresh.
+    let Some(identity) = state.node_identity.as_ref() else {
+        return false;
+    };
+    let Ok(Some(text)) = state
+        .auth
+        .control
+        .server_setting(&crate::worker_heartbeat_setting_key(&identity.node_id))
+        .await
+    else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let Some(last_seen) = value
+        .get("last_seen_at_ms")
+        .and_then(serde_json::Value::as_i64)
+    else {
+        return false;
+    };
+    now_ms().saturating_sub(last_seen) <= crate::WORKER_HEARTBEAT_GRACE_MS
+}
+
 pub(crate) async fn run_task_now(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
+    // H013: when the fleet owns this installation's background work, a manual
+    // run is enqueued for the node that owns the account instead of running
+    // here. Only the owning node may open the account's store, and the
+    // worker that claims the item runs the task there.
+    if fleet_enabled(&state).await {
+        let task = state
+            .store
+            .get_scheduled_task(id.clone())
+            .await
+            .ok()
+            .flatten();
+        if let Some(task) = task
+            && task.state == "active"
+        {
+            let payload = serde_json::json!({ "run_now_task_id": task.id }).to_string();
+            let enqueued = crate::worker_fleet::enqueue_for_placed_account(
+                &state.auth.control,
+                &state.account_id,
+                crate::worker_fleet::KIND_TASKS,
+                now_ms(),
+                Some(payload),
+            )
+            .await
+            .unwrap_or(false);
+            if enqueued {
+                return (
+                    StatusCode::ACCEPTED,
+                    Json(serde_json::json!({"queued": true, "task_id": task.id})),
+                )
+                    .into_response();
+            }
+        }
+    }
     match run_now(&state, &id).await {
         Ok(run) => (StatusCode::ACCEPTED, Json(run)).into_response(),
         Err((status, code, message)) => api_error(status, code, &message),

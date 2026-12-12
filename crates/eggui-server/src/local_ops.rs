@@ -48,6 +48,20 @@ pub fn server_lock(data_dir: &Path) -> Result<File, String> {
     open_lock(&control_lock_path(data_dir, "server"))
 }
 
+/// H013: the worker lock.
+///
+/// A worker opens the account stores of the node it serves, so it shares the
+/// data directory with the content node. The content node keeps its exclusive
+/// server lock; the worker takes its own lock file and locks it shared,
+/// because two workers on one node are allowed and the account lease is what
+/// serialises them.
+pub fn worker_lock(data_dir: &Path) -> Result<File, String> {
+    let file = open_lock(&control_lock_path(data_dir, "worker"))?;
+    file.lock_shared()
+        .map_err(|_| "Could not lock worker storage.")?;
+    Ok(file)
+}
+
 pub fn lock_attachments(data_dir: &Path, shared: bool) -> Result<File, String> {
     let file = open_lock(&control_lock_path(data_dir, "attachments"))?;
     if shared {

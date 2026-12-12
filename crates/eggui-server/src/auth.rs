@@ -192,10 +192,7 @@ impl AuthState {
 ///
 /// The refusal happens before the account database is opened, so a
 /// misrouted request never opens a database it must not write to.
-fn ownership_refused(
-    refusal: &crate::node_agent::OwnershipRefusal,
-    node_id: &str,
-) -> Response {
+fn ownership_refused(refusal: &crate::node_agent::OwnershipRefusal, node_id: &str) -> Response {
     let message = match refusal {
         crate::node_agent::OwnershipRefusal::Moving => {
             "This account is moving between nodes.".to_owned()
@@ -206,9 +203,9 @@ fn ownership_refused(
         crate::node_agent::OwnershipRefusal::StaleGeneration { current } => format!(
             "This request carries a stale placement generation; node {node_id} holds generation {current}."
         ),
-        crate::node_agent::OwnershipRefusal::WrongNode { owning_node } => format!(
-            "This account is served by node {owning_node}, not by node {node_id}."
-        ),
+        crate::node_agent::OwnershipRefusal::WrongNode { owning_node } => {
+            format!("This account is served by node {owning_node}, not by node {node_id}.")
+        }
         crate::node_agent::OwnershipRefusal::NotPlaced => {
             "This account is not placed on any node.".to_owned()
         }

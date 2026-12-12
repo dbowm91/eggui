@@ -1,0 +1,882 @@
+//! H013: durable background-work claiming, account affinity, and web/worker separation.
+//!
+//! The existing loops still own most of their per-account bodies. This module
+//! supplies the queue and a typed handler registry so the owner can attach an
+//! extracted per-account entry point without guessing at the old loop semantics.
+
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
+
+use eggui_control::{
+    Account, ControlError, ControlStore, QueueDepth, SCHEDULE_KINDS, WorkItem, WorkItemFilter,
+    WorkItemState,
+};
+use serde::Serialize;
+use tokio::{
+    task::{JoinHandle, JoinSet},
+    time::timeout,
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    AppState, due_work,
+    node_agent::{OwnershipRefusal, PlacementGuard},
+};
+
+/// The due-work index's scheduled-task kind.
+pub const KIND_TASKS: &str = due_work::KIND_TASKS;
+/// Bot wake/reconciliation work.
+pub const KIND_BOTS: &str = "bots";
+/// The due-work index's memory kind.
+pub const KIND_MEMORY: &str = due_work::KIND_MEMORY;
+/// The due-work index's Library kind.
+pub const KIND_LIBRARY: &str = due_work::KIND_LIBRARY;
+/// The due-work index's coding kind.
+pub const KIND_CODING: &str = due_work::KIND_CODING;
+
+/// All kinds understood by the H013 queue projection.
+pub const WORKER_KINDS: [&str; 5] = [
+    KIND_TASKS,
+    KIND_BOTS,
+    KIND_MEMORY,
+    KIND_LIBRARY,
+    KIND_CODING,
+];
+
+/// Worker lease length; crashed work becomes claimable after this interval.
+pub const WORK_LEASE_MS: i64 = 60_000;
+/// Account leases are renewed while handlers run.
+pub const ACCOUNT_LEASE_MS: i64 = 60_000;
+/// Queue poll and account-lease renewal cadence.
+pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
+const ACCOUNT_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(15);
+/// Graceful shutdown stops claiming immediately and allows at most ten seconds
+/// for current handlers before aborting them and releasing their account leases.
+pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// A queue whose oldest due item is older than this makes readiness stalled.
+pub const STALLED_QUEUE_MS: i64 = 5 * 60 * 1_000;
+
+/// Result of running one claimed work item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkDisposition {
+    /// The occurrence is complete and will not be scheduled again by this item.
+    Complete,
+    /// Return the item to the queue and advance the H009 due instant.
+    RescheduleAt(i64),
+}
+
+type WorkFuture = Pin<Box<dyn Future<Output = Result<WorkDisposition, String>> + Send + 'static>>;
+type WorkHandler = Arc<dyn Fn(WorkItem) -> WorkFuture + Send + Sync + 'static>;
+
+/// Handler map keyed by the five stable queue kinds.
+///
+/// Registration is explicit because the current loops do not expose five
+/// independent, callable account handlers. In particular, the task tick also
+/// runs bot work, and the Library, memory, and coding maintenance bodies are
+/// inline/private. The registry deliberately does not pretend those loops are
+/// already safe to invoke as independent queue handlers.
+#[derive(Clone, Default)]
+pub struct KindRegistry {
+    handlers: HashMap<String, WorkHandler>,
+}
+
+impl KindRegistry {
+    /// Create an empty registry. A fleet refuses to start if an enabled kind
+    /// has no handler.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Map one known kind to its one-account handler.
+    pub fn register<F, Fut>(&mut self, kind: &str, handler: F) -> Result<(), String>
+    where
+        F: Fn(WorkItem) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<WorkDisposition, String>> + Send + 'static,
+    {
+        if !WORKER_KINDS.contains(&kind) {
+            return Err(format!("unknown worker kind: {kind}"));
+        }
+        if self.handlers.contains_key(kind) {
+            return Err(format!("worker handler already registered: {kind}"));
+        }
+        self.handlers.insert(
+            kind.to_owned(),
+            Arc::new(move |item| Box::pin(handler(item))),
+        );
+        Ok(())
+    }
+
+    /// Register the per-account entry points of the five shipped loops.
+    ///
+    /// Each handler opens the claimed account's runtime, runs that kind's
+    /// one-account work and answers with the disposition the queue expects.
+    /// A kind with no per-account entry point is refused by `WorkerFleet::new`
+    /// rather than silently claimed and dropped.
+    pub fn register_existing_server_entrypoints(
+        &mut self,
+        base_state: AppState,
+    ) -> Result<(), String> {
+        let base_state = Arc::new(base_state);
+        let task_base = base_state.clone();
+        self.register(KIND_TASKS, move |item| {
+            let base_state = task_base.clone();
+            async move {
+                let state = account_app_state(&base_state, &item.account_id).await?;
+                // H013: a manual run arrives as a payload naming the task;
+                // an ordinary occurrence is the account's due work.
+                if let Some(task_id) = run_now_task_id(item.payload_json.as_deref()) {
+                    if let Err((status, code, message)) =
+                        crate::scheduled_tasks::run_now(&state, &task_id).await
+                    {
+                        tracing::warn!(
+                            account_id = %item.account_id,
+                            task_id = %task_id,
+                            status = %status,
+                            code = %code,
+                            message = %message,
+                            "The queued manual run did not start"
+                        );
+                    }
+                } else {
+                    crate::scheduled_tasks::reconcile_running(&state).await;
+                    crate::scheduled_tasks::watchdog(&state).await;
+                    crate::scheduled_tasks::start_due(&state).await;
+                }
+                Ok(WorkDisposition::RescheduleAt(state.next_tasks_at().await))
+            }
+        })?;
+
+        let bot_base = base_state.clone();
+        self.register(KIND_BOTS, move |item| {
+            let base_state = bot_base.clone();
+            async move {
+                let state = account_app_state(&base_state, &item.account_id).await?;
+                crate::bots::wakes::reconcile(&state).await;
+                crate::bots::wakes::start_due(&state).await;
+                Ok(WorkDisposition::RescheduleAt(state.next_tasks_at().await))
+            }
+        })?;
+
+        let memory_base = base_state.clone();
+        self.register(KIND_MEMORY, move |item| {
+            let base_state = memory_base.clone();
+            async move {
+                let state = account_app_state(&base_state, &item.account_id).await?;
+                crate::memory_worker::run_account_work(&state).await?;
+                Ok(WorkDisposition::Complete)
+            }
+        })?;
+
+        let library_base = base_state.clone();
+        self.register(KIND_LIBRARY, move |item| {
+            let base_state = library_base.clone();
+            async move {
+                let state = account_app_state(&base_state, &item.account_id).await?;
+                crate::library::run_account_maintenance(&state).await;
+                Ok(WorkDisposition::Complete)
+            }
+        })?;
+
+        let coding_base = base_state;
+        self.register(KIND_CODING, move |item| {
+            let base_state = coding_base.clone();
+            async move {
+                let state = account_app_state(&base_state, &item.account_id).await?;
+                crate::coding::maintenance::run_account_maintenance(&state).await;
+                Ok(WorkDisposition::Complete)
+            }
+        })?;
+        Ok(())
+    }
+}
+
+/// H013: the task a queued manual run names, when the item carries one.
+fn run_now_task_id(payload_json: Option<&str>) -> Option<String> {
+    let payload = serde_json::from_str::<serde_json::Value>(payload_json?).ok()?;
+    payload.get("run_now_task_id")?.as_str().map(str::to_owned)
+}
+
+async fn account_app_state(
+    base_state: &crate::AppState,
+    account_id: &str,
+) -> Result<crate::AppState, String> {
+    let registry = base_state
+        .auth
+        .accounts
+        .clone()
+        .ok_or_else(|| "account registry is unavailable in the worker process".to_owned())?;
+    let account = base_state
+        .auth
+        .control
+        .account_by_id(account_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("account {account_id} does not exist"))?;
+    let runtime = registry
+        .runtime(account_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(base_state.for_runtime(account_id, &account.role, &runtime))
+}
+
+/// Process topology selected by the owner at startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkersMode {
+    /// Legacy single-host mode; in-process loops may spawn.
+    InProcess,
+    /// Durable queue worker role; only the fleet may do background work.
+    Fleet,
+    /// Web-only mode for serve --no-workers; no background work may spawn.
+    Disabled,
+}
+
+/// Whether legacy in-process background loops should be spawned for a CLI flag.
+pub fn workers_enabled(no_workers: bool) -> bool {
+    !no_workers
+}
+
+/// Whether the legacy process-local scheduler loops are permitted in this mode.
+pub fn in_process_loops_enabled(mode: WorkersMode) -> bool {
+    mode == WorkersMode::InProcess
+}
+
+/// Refuse an unsafe mix of web, in-process and fleet modes rather than silently
+/// running two schedulers or background work on a web-only node.
+pub fn validate_startup_mode(
+    mode: WorkersMode,
+    fleet_enabled_elsewhere: bool,
+    spawned_loops: &[&str],
+) -> Result<(), String> {
+    if mode == WorkersMode::InProcess && fleet_enabled_elsewhere {
+        return Err(
+            "in-process background loops cannot run while the worker fleet is enabled".into(),
+        );
+    }
+    if mode != WorkersMode::InProcess && !spawned_loops.is_empty() {
+        return Err(format!(
+            "background loops must not spawn in {mode:?} mode: {}",
+            spawned_loops.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+/// A worker process's liveness snapshot, suitable for readyz.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorkerHeartbeat {
+    pub node_id: String,
+    pub owner_id: String,
+    pub last_seen_at_ms: i64,
+    pub in_flight_count: usize,
+}
+
+/// One serializable queue-depth row for the readiness response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct QueueDepthView {
+    pub kind: String,
+    pub queued: i64,
+    pub leased: i64,
+    pub failed: i64,
+    pub oldest_due_at_ms: Option<i64>,
+}
+
+/// Queue and worker fields to merge into the existing readiness response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorkerReadiness {
+    pub queue_depth: Vec<QueueDepthView>,
+    pub oldest_due_age_ms: Option<i64>,
+    pub leased_count: i64,
+    pub worker_heartbeat: Option<WorkerHeartbeat>,
+}
+
+/// Build readiness fields. stalled becomes true only when queued work is
+/// more than five minutes overdue; the HTTP owner maps that to 503.
+pub async fn readiness(
+    control: &ControlStore,
+    heartbeat: Option<WorkerHeartbeat>,
+    now_ms: i64,
+) -> Result<(WorkerReadiness, bool), ControlError> {
+    let depths = control.queue_depth().await?;
+    let oldest_due_at_ms = depths
+        .iter()
+        .filter_map(|depth| depth.oldest_due_at_ms)
+        .min();
+    let oldest_due_age_ms = oldest_due_at_ms.map(|instant| now_ms.saturating_sub(instant).max(0));
+    let stalled = oldest_due_age_ms.is_some_and(|age| age > STALLED_QUEUE_MS);
+    let leased_count = depths.iter().map(|depth| depth.leased).sum();
+    Ok((
+        WorkerReadiness {
+            queue_depth: depths.into_iter().map(queue_depth_view).collect(),
+            oldest_due_age_ms,
+            leased_count,
+            worker_heartbeat: heartbeat,
+        },
+        stalled,
+    ))
+}
+
+fn queue_depth_view(depth: QueueDepth) -> QueueDepthView {
+    QueueDepthView {
+        kind: depth.kind,
+        queued: depth.queued,
+        leased: depth.leased,
+        failed: depth.failed,
+        oldest_due_at_ms: depth.oldest_due_at_ms,
+    }
+}
+
+/// Stable ID for one account's recurring H009 schedule projection.
+pub fn schedule_work_item_id(account_id: &str, kind: &str) -> String {
+    format!("schedule:{account_id}:{kind}")
+}
+
+/// Project due H009 schedule rows to work items assigned to each account's
+/// current placement. Existing queued, leased, or failed projections are left
+/// intact so re-projection cannot reset retry attempts or backoff.
+pub async fn project_due_schedules(
+    control: &ControlStore,
+    lease_owner: &str,
+    kinds: &[String],
+    now_ms: i64,
+    limit: usize,
+) -> Result<usize, ControlError> {
+    let rows = control
+        .claim_due_schedules(
+            kinds.to_vec(),
+            lease_owner.to_owned(),
+            now_ms,
+            now_ms.saturating_add(WORK_LEASE_MS),
+            limit,
+        )
+        .await?;
+    let mut projected = 0;
+    for row in rows {
+        let Some(placement) = control.placement_for(&row.account_id).await? else {
+            let _ = control
+                .release_schedule(&row.account_id, &row.kind, lease_owner, now_ms)
+                .await;
+            continue;
+        };
+        if matches!(placement.state.as_str(), "moving" | "unreachable") {
+            let _ = control
+                .release_schedule(&row.account_id, &row.kind, lease_owner, now_ms)
+                .await;
+            continue;
+        }
+
+        let id = schedule_work_item_id(&row.account_id, &row.kind);
+        let existing = control
+            .list_work_items(&WorkItemFilter {
+                node_id: Some(placement.node_id.clone()),
+                kind: Some(row.kind.clone()),
+                account_id: Some(row.account_id.clone()),
+                state: None,
+                limit: None,
+            })
+            .await?;
+        if existing.iter().any(|item| {
+            item.id == id && !matches!(item.state, WorkItemState::Done | WorkItemState::Cancelled)
+        }) {
+            continue;
+        }
+
+        control
+            .enqueue_work_item(&WorkItem {
+                id,
+                kind: row.kind,
+                account_id: row.account_id,
+                node_id: placement.node_id,
+                due_at_ms: row.next_at_ms,
+                state: WorkItemState::Queued,
+                attempts: 0,
+                lease_owner: None,
+                lease_until_ms: None,
+                payload_json: None,
+                last_error: None,
+                updated_at_ms: now_ms,
+            })
+            .await?;
+        projected += 1;
+        // Keep the schedule lease until it expires. This bounds repeat
+        // projection while the work-item upsert itself remains idempotent.
+    }
+    Ok(projected)
+}
+
+/// Startup reconciliation: seed all serviceable accounts, then project every
+/// due row in bounded batches. No account content store is opened here.
+pub async fn reconcile_due_schedules(
+    control: &ControlStore,
+    lease_owner: &str,
+    kinds: &[String],
+    now_ms: i64,
+    limit: usize,
+) -> Result<usize, ControlError> {
+    let accounts: Vec<Account> = control.accounts_to_service().await?;
+    for account in accounts {
+        control.seed_account_schedules(&account.id, now_ms).await?;
+    }
+    project_due_schedules(control, lease_owner, kinds, now_ms, limit).await
+}
+
+/// Project an immediate account operation (for example, an explicit run-now)
+/// without opening account data on the producer. false means that no usable
+/// placement exists; the caller must not run the work locally as a fallback.
+pub async fn enqueue_for_placed_account(
+    control: &ControlStore,
+    account_id: &str,
+    kind: &str,
+    due_at_ms: i64,
+    payload_json: Option<String>,
+) -> Result<bool, ControlError> {
+    let Some(placement) = control.placement_for(account_id).await? else {
+        return Ok(false);
+    };
+    if matches!(placement.state.as_str(), "moving" | "unreachable") {
+        return Ok(false);
+    }
+    let now = eggui_control::now_ms();
+    control
+        .enqueue_work_item(&WorkItem {
+            id: format!("event:{account_id}:{kind}:{due_at_ms}"),
+            kind: kind.to_owned(),
+            account_id: account_id.to_owned(),
+            node_id: placement.node_id,
+            due_at_ms,
+            state: WorkItemState::Queued,
+            attempts: 0,
+            lease_owner: None,
+            lease_until_ms: None,
+            payload_json,
+            last_error: None,
+            updated_at_ms: now,
+        })
+        .await?;
+    Ok(true)
+}
+
+/// A bounded fleet serving one placement node.
+pub struct WorkerFleet {
+    control: Arc<ControlStore>,
+    node_id: String,
+    owner_id: String,
+    enabled_kinds: Vec<String>,
+    concurrency_limit: usize,
+    handlers: HashMap<String, WorkHandler>,
+    placement: PlacementGuard,
+    shutdown: CancellationToken,
+    heartbeat: tokio::sync::RwLock<WorkerHeartbeat>,
+    task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+}
+
+impl WorkerFleet {
+    /// Build a fleet. Every enabled kind must have an explicit handler, and the
+    /// owner is unique across restarts of the same node process.
+    pub fn new(
+        control: Arc<ControlStore>,
+        node_id: impl Into<String>,
+        enabled_kinds: impl IntoIterator<Item = String>,
+        concurrency_limit: usize,
+        registry: KindRegistry,
+    ) -> Result<Self, String> {
+        let node_id = node_id.into();
+        if concurrency_limit == 0 {
+            return Err("worker concurrency limit must be at least one".into());
+        }
+        let mut kinds = Vec::new();
+        for kind in enabled_kinds {
+            if !WORKER_KINDS.contains(&kind.as_str()) {
+                return Err(format!("unknown worker kind: {kind}"));
+            }
+            if !registry.handlers.contains_key(&kind) {
+                return Err(format!("no per-account handler registered for {kind}"));
+            }
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
+        if kinds.is_empty() {
+            return Err("a worker fleet must enable at least one kind".into());
+        }
+        let owner_id = format!(
+            "{}-{}-{}",
+            node_id,
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        );
+        let placement = PlacementGuard::new(control.clone(), node_id.clone());
+        Ok(Self {
+            control,
+            node_id: node_id.clone(),
+            owner_id: owner_id.clone(),
+            enabled_kinds: kinds,
+            concurrency_limit,
+            handlers: registry.handlers,
+            placement,
+            shutdown: CancellationToken::new(),
+            heartbeat: tokio::sync::RwLock::new(WorkerHeartbeat {
+                node_id,
+                owner_id,
+                last_seen_at_ms: eggui_control::now_ms(),
+                in_flight_count: 0,
+            }),
+            task: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    /// The node this fleet serves.
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
+    /// Unique work-lease owner (node id, pid, and a random suffix).
+    pub fn owner_id(&self) -> &str {
+        &self.owner_id
+    }
+
+    /// Current heartbeat snapshot for readyz.
+    pub async fn heartbeat(&self) -> WorkerHeartbeat {
+        self.heartbeat.read().await.clone()
+    }
+
+    /// Start the single claim loop. Calling it twice is an error.
+    pub async fn start(self: &Arc<Self>) -> Result<(), String> {
+        let mut task = self.task.lock().await;
+        if task.is_some() {
+            return Err("worker fleet has already started".into());
+        }
+        let fleet = self.clone();
+        *task = Some(tokio::spawn(async move { fleet.run_loop().await }));
+        Ok(())
+    }
+
+    /// Stop claiming immediately and wait for the claim loop's ten-second
+    /// bounded drain. Active account leases are explicitly released on finish
+    /// and also released by a guard if the drain must abort a handler.
+    pub async fn drain(&self) {
+        self.shutdown.cancel();
+        let task = self.task.lock().await.take();
+        if let Some(task) = task {
+            let _ = task.await;
+        }
+    }
+
+    async fn run_loop(self: Arc<Self>) {
+        let mut tasks: JoinSet<String> = JoinSet::new();
+        let mut active_accounts = HashSet::new();
+        loop {
+            if self.shutdown.is_cancelled() {
+                break;
+            }
+            let available = self.concurrency_limit.saturating_sub(tasks.len());
+            if available > 0 {
+                let claim = tokio::select! {
+                    _ = self.shutdown.cancelled() => break,
+                    result = self.control.claim_work_items(
+                        &self.node_id,
+                        &self.owner_id,
+                        &self.enabled_kinds,
+                        available as i64,
+                        eggui_control::now_ms(),
+                        WORK_LEASE_MS,
+                    ) => result,
+                };
+                match claim {
+                    Ok(items) => {
+                        for item in items {
+                            if !active_accounts.insert(item.account_id.clone()) {
+                                let now = eggui_control::now_ms();
+                                let _ = self
+                                    .control
+                                    .reschedule_work_item(
+                                        &item.id,
+                                        &self.owner_id,
+                                        now.saturating_add(POLL_INTERVAL.as_millis() as i64),
+                                        now,
+                                    )
+                                    .await;
+                                continue;
+                            }
+                            let fleet = self.clone();
+                            tasks.spawn(async move {
+                                let account_id = item.account_id.clone();
+                                fleet.process_item(item).await;
+                                account_id
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(node_id = %self.node_id, error = %error, "Worker queue claim failed");
+                    }
+                }
+            }
+            self.update_heartbeat(tasks.len()).await;
+            tokio::select! {
+                _ = self.shutdown.cancelled() => break,
+                joined = tasks.join_next(), if !tasks.is_empty() => {
+                    if let Some(Ok(account_id)) = joined {
+                        active_accounts.remove(&account_id);
+                    }
+                }
+                _ = tokio::time::sleep(POLL_INTERVAL) => {}
+            }
+        }
+
+        let drain = async {
+            while let Some(joined) = tasks.join_next().await {
+                if let Ok(account_id) = joined {
+                    active_accounts.remove(&account_id);
+                }
+                self.update_heartbeat(tasks.len()).await;
+            }
+        };
+        if timeout(DRAIN_TIMEOUT, drain).await.is_err() {
+            tasks.abort_all();
+            while tasks.join_next().await.is_some() {}
+        }
+        self.update_heartbeat(0).await;
+    }
+
+    async fn process_item(&self, item: WorkItem) {
+        match self.placement.check(&item.account_id, None).await {
+            Ok(()) => {}
+            Err(OwnershipRefusal::WrongNode { owning_node }) => {
+                // Re-partition the stable item before any account store can be
+                // opened. This node never falls back to local execution.
+                let now = eggui_control::now_ms();
+                let mut redirected = item;
+                redirected.node_id = owning_node;
+                redirected.state = WorkItemState::Queued;
+                redirected.attempts = redirected.attempts.saturating_sub(1);
+                redirected.lease_owner = None;
+                redirected.lease_until_ms = None;
+                redirected.last_error = None;
+                redirected.updated_at_ms = now;
+                if let Err(error) = self.control.enqueue_work_item(&redirected).await {
+                    tracing::warn!(item_id = %redirected.id, error = %error, "Could not redirect work to its placement node");
+                }
+                return;
+            }
+            Err(refusal) => {
+                let now = eggui_control::now_ms();
+                let _ = self
+                    .control
+                    .reschedule_work_item(
+                        &item.id,
+                        &self.owner_id,
+                        now.saturating_add(POLL_INTERVAL.as_millis() as i64),
+                        now,
+                    )
+                    .await;
+                tracing::warn!(item_id = %item.id, refusal = ?refusal, "Worker refused unplaced or unavailable account");
+                return;
+            }
+        }
+
+        let now = eggui_control::now_ms();
+        match self
+            .control
+            .acquire_account_lease(&item.account_id, &self.owner_id, now, ACCOUNT_LEASE_MS)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = self
+                    .control
+                    .reschedule_work_item(
+                        &item.id,
+                        &self.owner_id,
+                        now.saturating_add(POLL_INTERVAL.as_millis() as i64),
+                        now,
+                    )
+                    .await;
+                return;
+            }
+            Err(error) => {
+                let _ = self
+                    .control
+                    .fail_work_item(&item.id, &self.owner_id, &error.to_string(), now)
+                    .await;
+                return;
+            }
+        }
+
+        let account_lease = AccountLeaseGuard::new(
+            self.control.clone(),
+            item.account_id.clone(),
+            self.owner_id.clone(),
+        );
+        let handler = self
+            .handlers
+            .get(&item.kind)
+            .expect("enabled kinds are validated at fleet construction")
+            .clone();
+        let mut work = Box::pin(handler(item.clone()));
+        let outcome = loop {
+            tokio::select! {
+                result = &mut work => break result,
+                _ = tokio::time::sleep(ACCOUNT_LEASE_RENEW_INTERVAL) => {
+                    match self.control.acquire_account_lease(
+                        &item.account_id,
+                        &self.owner_id,
+                        eggui_control::now_ms(),
+                        ACCOUNT_LEASE_MS,
+                    ).await {
+                        Ok(true) => {}
+                        Ok(false) => break Err("account lease was lost while work was running".into()),
+                        Err(error) => break Err(format!("account lease renewal failed: {error}")),
+                    }
+                }
+            }
+        };
+        let now = eggui_control::now_ms();
+        match outcome {
+            Ok(WorkDisposition::Complete) => {
+                if !self
+                    .control
+                    .complete_work_item(&item.id, &self.owner_id, now)
+                    .await
+                    .unwrap_or(false)
+                {
+                    tracing::warn!(item_id = %item.id, "Work completion lost its lease owner");
+                }
+            }
+            Ok(WorkDisposition::RescheduleAt(next_due_at_ms)) => {
+                if self
+                    .control
+                    .reschedule_work_item(&item.id, &self.owner_id, next_due_at_ms, now)
+                    .await
+                    .unwrap_or(false)
+                    && SCHEDULE_KINDS.contains(&item.kind.as_str())
+                    && let Err(error) = self
+                        .control
+                        .upsert_schedule(&item.account_id, &item.kind, next_due_at_ms, now)
+                        .await
+                {
+                    tracing::warn!(item_id = %item.id, error = %error, "Could not advance H009 schedule after worker run");
+                }
+            }
+            Err(error) => {
+                let _ = self
+                    .control
+                    .fail_work_item(&item.id, &self.owner_id, &error, now)
+                    .await;
+            }
+        }
+        // The existing transactional account-side task/run claim absorbs a
+        // crash or an expired queue lease, so a repeated occurrence never
+        // creates a second task run.
+        account_lease.release().await;
+    }
+
+    async fn update_heartbeat(&self, in_flight_count: usize) {
+        let mut heartbeat = self.heartbeat.write().await;
+        heartbeat.last_seen_at_ms = eggui_control::now_ms();
+        heartbeat.in_flight_count = in_flight_count;
+    }
+}
+
+struct AccountLeaseGuard {
+    control: Arc<ControlStore>,
+    account_id: String,
+    owner_id: String,
+    active: bool,
+}
+
+impl AccountLeaseGuard {
+    fn new(control: Arc<ControlStore>, account_id: String, owner_id: String) -> Self {
+        Self {
+            control,
+            account_id,
+            owner_id,
+            active: true,
+        }
+    }
+
+    async fn release(mut self) {
+        let _ = self
+            .control
+            .release_account_lease(&self.account_id, &self.owner_id)
+            .await;
+        self.active = false;
+    }
+}
+
+impl Drop for AccountLeaseGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let control = self.control.clone();
+        let account_id = self.account_id.clone();
+        let owner_id = self.owner_id.clone();
+        drop(runtime.spawn(async move {
+            let _ = control.release_account_lease(&account_id, &owner_id).await;
+        }));
+    }
+}
+
+/// List queue rows for an admin view. The HTTP owner enforces ServerRead.
+pub async fn list_items(
+    control: &ControlStore,
+    filter: &WorkItemFilter,
+) -> Result<Vec<WorkItem>, ControlError> {
+    control.list_work_items(filter).await
+}
+
+/// Reset a terminal failed item to queued state. Returns false when no failed
+/// item with this id exists.
+pub async fn retry(control: &ControlStore, item_id: &str) -> Result<bool, ControlError> {
+    let failed = control
+        .list_work_items(&WorkItemFilter {
+            node_id: None,
+            kind: None,
+            account_id: None,
+            state: Some(WorkItemState::Failed),
+            limit: None,
+        })
+        .await?;
+    let Some(mut item) = failed.into_iter().find(|item| item.id == item_id) else {
+        return Ok(false);
+    };
+    let now = eggui_control::now_ms();
+    item.state = WorkItemState::Queued;
+    item.attempts = 0;
+    item.due_at_ms = now;
+    item.lease_owner = None;
+    item.lease_until_ms = None;
+    item.last_error = None;
+    item.updated_at_ms = now;
+    control.enqueue_work_item(&item).await?;
+    Ok(true)
+}
+
+/// Cancel an item and clear its queue lease.
+pub async fn cancel(control: &ControlStore, item_id: &str) -> Result<bool, ControlError> {
+    control.cancel_work_item(item_id).await
+}
+
+/// Aggregate queue depth for the admin view.
+pub async fn queue_depth(control: &ControlStore) -> Result<Vec<QueueDepth>, ControlError> {
+    control.queue_depth().await
+}
+
+/// Admin routes the HTTP owner should wire (not mounted in this module).
+pub const ADMIN_LIST_ROUTE: &str = "/api/v1/admin/work-items";
+/// Queue depth route; requires ServerRead.
+pub const ADMIN_DEPTH_ROUTE: &str = "/api/v1/admin/work-items/depth";
+/// Retry route; requires ServerManage.
+pub const ADMIN_RETRY_ROUTE: &str = "/api/v1/admin/work-items/{id}/retry";
+/// Cancel route; requires ServerManage.
+pub const ADMIN_CANCEL_ROUTE: &str = "/api/v1/admin/work-items/{id}";
+
+#[cfg(test)]
+mod gate;

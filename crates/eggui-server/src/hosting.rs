@@ -380,6 +380,42 @@ pub struct ReadinessPayload {
     /// H012: this node's place in the cluster. It is absent on a router,
     /// which owns no account and holds no node row.
     pub node: Option<NodeReadiness>,
+    /// H013: the durable work queue's state. It is absent when the control
+    /// plane cannot answer, so an unreadable queue never fails readiness on
+    /// its own.
+    pub workers: Option<WorkerReadiness>,
+}
+
+/// H013: what the durable work queue reports at readiness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorkerReadiness {
+    /// How many items are queued, leased and failed, per kind.
+    pub queue_depth: Vec<QueueDepthReadiness>,
+    /// How old the oldest due item is, in milliseconds.
+    pub oldest_due_age_ms: Option<i64>,
+    /// How many items are leased right now.
+    pub leased_count: i64,
+    /// The worker that last reported itself alive for this node.
+    pub heartbeat: Option<WorkerHeartbeatReadiness>,
+}
+
+/// H013: one kind's queue depth.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct QueueDepthReadiness {
+    pub kind: String,
+    pub queued: i64,
+    pub leased: i64,
+    pub failed: i64,
+    pub oldest_due_at_ms: Option<i64>,
+}
+
+/// H013: the liveness of the worker that serves this node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorkerHeartbeatReadiness {
+    pub node_id: String,
+    pub owner_id: String,
+    pub last_seen_at_ms: i64,
+    pub in_flight_count: usize,
 }
 
 /// H012: what a content node reports about itself at readiness.
@@ -415,6 +451,7 @@ pub fn readiness_payload(
     control_backend: &'static str,
     control_round_trip_ms: Option<u64>,
     node: Option<NodeReadiness>,
+    workers: Option<WorkerReadiness>,
 ) -> ReadinessPayload {
     ReadinessPayload {
         control_schema_version,
@@ -424,6 +461,7 @@ pub fn readiness_payload(
         control_backend,
         control_round_trip_ms,
         node,
+        workers,
     }
 }
 
@@ -639,6 +677,7 @@ mod tests {
             "postgres",
             Some(4),
             None,
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -658,7 +697,10 @@ mod tests {
         assert_eq!(body["control_round_trip_ms"], 4);
         // H012: readiness names the node this process is, when it is one.
         assert!(body["node"].is_null());
-        assert_eq!(body.as_object().unwrap().len(), 7);
+        // H013: readiness names the work queue, when the control plane could
+        // answer it.
+        assert!(body["workers"].is_null());
+        assert_eq!(body.as_object().unwrap().len(), 8);
         assert_eq!(body["content_schema"].as_object().unwrap().len(), 3);
         let serialized = body.to_string();
         assert!(!serialized.contains("username"));
