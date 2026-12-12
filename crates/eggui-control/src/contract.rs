@@ -1,0 +1,1177 @@
+//! The backend-neutral control-plane contract checks.
+//!
+//! Both backend runners execute this exact named list, opening and closing a
+//! fresh control plane for every check.
+
+use std::{future::Future, pin::Pin};
+
+use super::*;
+
+type CheckFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+type Check = for<'a> fn(&'a ControlStore) -> CheckFuture<'a>;
+
+pub(crate) struct ContractPlane {
+    store: ControlStore,
+    close: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+}
+
+impl ContractPlane {
+    pub(crate) fn new<F>(store: ControlStore, close: F) -> Self
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        Self {
+            store,
+            close: Box::pin(close),
+        }
+    }
+}
+
+fn account(username: &str, hash: &str) -> Account {
+    let now = now_ms();
+    Account {
+        id: format!("id-{username}"),
+        username: username.to_owned(),
+        display_name: username.to_owned(),
+        password_hash: hash.to_owned(),
+        role: "admin".into(),
+        role_id: "admin".into(),
+        state: "active".into(),
+        data_root: String::new(),
+        disabled_at_ms: None,
+        must_change_password: true,
+        created_at_ms: now,
+        updated_at_ms: now,
+        last_login_at_ms: None,
+    }
+}
+
+async fn sessions(store: &ControlStore, count: usize) {
+    let hash = password::hash_password("admin").unwrap();
+    store
+        .insert_account(&account("admin", &hash))
+        .await
+        .unwrap();
+    let now = now_ms();
+    for index in 0..count {
+        store
+            .insert_session(&Session {
+                id: format!("session-{index}"),
+                account_id: "id-admin".into(),
+                token_hash: format!("hash-{index}"),
+                created_at_ms: now + index as i64,
+                last_seen_at_ms: now,
+                expires_at_ms: now + 60_000,
+                revoked_at_ms: None,
+                user_agent: None,
+                source_addr: None,
+            })
+            .await
+            .unwrap();
+    }
+}
+
+fn check_a_tick_claims_only_due_rows_and_an_expired_lease_is_reclaimable(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        store
+            .insert_account(&account("alpha", "hash"))
+            .await
+            .unwrap();
+        store
+            .insert_account(&account("beta", "hash"))
+            .await
+            .unwrap();
+        let now = now_ms();
+        // Only alpha is due; beta is parked a day out.
+        store
+            .upsert_schedule("id-alpha", "tasks", now - 1, now)
+            .await
+            .unwrap();
+        store
+            .upsert_schedule("id-beta", "tasks", now + 86_400_000, now)
+            .await
+            .unwrap();
+
+        let claimed = store
+            .claim_due_schedules(
+                vec!["tasks".to_string()],
+                "owner-a".into(),
+                now,
+                now + 60_000,
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].account_id, "id-alpha");
+
+        // A second tick cannot claim the same row while its lease is live, so the
+        // same occurrence is never claimed twice.
+        let second = store
+            .claim_due_schedules(
+                vec!["tasks".to_string()],
+                "owner-b".into(),
+                now + 1,
+                now + 60_001,
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(second.is_empty());
+
+        // After the lease expires a crashed owner's row is claimable again.
+        let expired = now + 60_001;
+        let third = store
+            .claim_due_schedules(
+                vec!["tasks".to_string()],
+                "owner-b".into(),
+                expired,
+                expired + 60_000,
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(third.len(), 1);
+        assert_eq!(third[0].account_id, "id-alpha");
+    })
+}
+
+fn check_advancing_clears_the_lease_and_a_stale_owner_cannot_advance_it(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        store
+            .insert_account(&account("alpha", "hash"))
+            .await
+            .unwrap();
+        let now = now_ms();
+        store
+            .upsert_schedule("id-alpha", "tasks", now - 1, now)
+            .await
+            .unwrap();
+        let claimed = store
+            .claim_due_schedules(
+                vec!["tasks".to_string()],
+                "owner-a".into(),
+                now,
+                now + 60_000,
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+
+        assert!(
+            store
+                .advance_schedule("id-alpha", "tasks", "owner-a", now + 3_600_000, now)
+                .await
+                .unwrap()
+        );
+        // A stale owner whose lease is gone cannot advance the row a second time.
+        assert!(
+            !store
+                .advance_schedule("id-alpha", "tasks", "owner-a", now + 7_200_000, now)
+                .await
+                .unwrap()
+        );
+
+        // The advanced row is no longer due, so the next tick claims nothing.
+        let next = store
+            .claim_due_schedules(
+                vec!["tasks".to_string()],
+                "owner-b".into(),
+                now + 1,
+                now + 60_001,
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(next.is_empty());
+    })
+}
+
+fn check_a_failed_tick_releases_its_lease_and_is_retried_immediately(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        store
+            .insert_account(&account("alpha", "hash"))
+            .await
+            .unwrap();
+        let now = now_ms();
+        store
+            .upsert_schedule("id-alpha", "tasks", now - 1, now)
+            .await
+            .unwrap();
+        store
+            .claim_due_schedules(
+                vec!["tasks".to_string()],
+                "owner-a".into(),
+                now,
+                now + 60_000,
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .release_schedule("id-alpha", "tasks", "owner-a", now)
+                .await
+                .unwrap()
+        );
+        let retried = store
+            .claim_due_schedules(
+                vec!["tasks".to_string()],
+                "owner-b".into(),
+                now + 1,
+                now + 60_001,
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(retried.len(), 1);
+    })
+}
+
+fn check_a_new_account_is_seeded_with_one_due_row_per_kind_and_reseeding_keeps_it(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        store
+            .insert_account(&account("alpha", "hash"))
+            .await
+            .unwrap();
+        let now = now_ms();
+        let kinds = SCHEDULE_KINDS
+            .iter()
+            .map(|kind| kind.to_string())
+            .collect::<Vec<_>>();
+        let all = store
+            .claim_due_schedules(kinds, "owner-a".into(), now + 1, now + 60_001, 32)
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 6);
+        for row in &all {
+            store
+                .release_schedule(&row.account_id, &row.kind, "owner-a", now)
+                .await
+                .unwrap();
+        }
+
+        // Re-seeding must not move an existing due instant, or the seeding pass
+        // would re-run work that is already scheduled.
+        store
+            .upsert_schedule("id-alpha", "tasks", now + 86_400_000, now)
+            .await
+            .unwrap();
+        store.seed_account_schedules("id-alpha", now).await.unwrap();
+        let due = store
+            .claim_due_schedules(
+                vec!["tasks".to_string()],
+                "owner-b".into(),
+                now + 1,
+                now + 60_001,
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(due.is_empty());
+    })
+}
+
+fn check_a_disabled_account_is_skipped_without_starving_the_others(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        store
+            .insert_account(&account("alpha", "hash"))
+            .await
+            .unwrap();
+        let mut disabled = account("beta", "hash");
+        disabled.state = "disabled".into();
+        disabled.disabled_at_ms = Some(now_ms());
+        store.insert_account(&disabled).await.unwrap();
+        let now = now_ms();
+        let claimed = store
+            .claim_due_schedules(
+                vec!["tasks".to_string()],
+                "owner-a".into(),
+                now + 1,
+                now + 60_001,
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].account_id, "id-alpha");
+    })
+}
+
+fn check_content_schema_counts_separate_current_lagging_and_unknown(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        store
+            .insert_account(&account("alpha", "hash"))
+            .await
+            .unwrap();
+        store
+            .insert_account(&account("beta", "hash"))
+            .await
+            .unwrap();
+        store
+            .insert_account(&account("gamma", "hash"))
+            .await
+            .unwrap();
+
+        // Nothing has been opened, so all three are unknown rather than lagging.
+        assert_eq!(
+            store.content_schema_counts(23).await.unwrap(),
+            ContentSchemaCounts {
+                current: 0,
+                lagging: 0,
+                unknown: 3
+            }
+        );
+
+        store
+            .record_content_schema("id-alpha", 23, now_ms())
+            .await
+            .unwrap();
+        store
+            .record_content_schema("id-beta", 22, now_ms())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.content_schema_counts(23).await.unwrap(),
+            ContentSchemaCounts {
+                current: 1,
+                lagging: 1,
+                unknown: 1
+            }
+        );
+
+        let lagging = store.lagging_content_accounts(23).await.unwrap();
+        assert_eq!(lagging.len(), 1);
+        assert_eq!(lagging[0].username, "beta");
+        assert_eq!(lagging[0].content_schema_version, 22);
+    })
+}
+
+fn check_a_fresh_database_has_no_accounts_and_reports_its_schema_version(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        assert_eq!(store.account_count().await.unwrap(), 0);
+        assert_eq!(
+            store.schema_version().await.unwrap(),
+            CONTROL_SCHEMA_VERSION
+        );
+    })
+}
+
+fn check_an_account_round_trips_and_is_found_by_username_and_id(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let hash = password::hash_password("admin").unwrap();
+        let mut account = account("admin", &hash);
+        account.data_root = "configured/admin-root".into();
+        store.insert_account(&account).await.unwrap();
+        assert_eq!(store.account_count().await.unwrap(), 1);
+        let found = store.account_by_username("admin").await.unwrap().unwrap();
+        assert_eq!(found.id, "id-admin");
+        assert!(found.must_change_password);
+        assert_eq!(found.role, "admin");
+        assert_eq!(found.data_root, "configured/admin-root");
+        assert_eq!(found.disabled_at_ms, None);
+        let by_id = store.account_by_id("id-admin").await.unwrap().unwrap();
+        assert_eq!(by_id.username, "admin");
+        assert!(
+            store
+                .account_by_username("missing")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    })
+}
+
+fn check_a_duplicate_username_is_refused(store: &ControlStore) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let hash = password::hash_password("admin").unwrap();
+        store
+            .insert_account(&account("admin", &hash))
+            .await
+            .unwrap();
+        let second = store.insert_account(&account("admin", &hash)).await;
+        assert!(second.is_err());
+    })
+}
+
+fn check_a_revocation_moves_the_session_epoch_once(store: &ControlStore) -> CheckFuture<'_> {
+    Box::pin(async move {
+        sessions(store, 3).await;
+        assert_eq!(store.session_epoch().await.unwrap(), 0);
+        // Revoking a session that is already revoked is not a new fact, so
+        // it does not clear every other node's cache.
+        store.revoke_session("session-0", 10).await.unwrap();
+        assert_eq!(store.session_epoch().await.unwrap(), 1);
+        store.revoke_session("session-0", 11).await.unwrap();
+        assert_eq!(store.session_epoch().await.unwrap(), 1);
+        assert_eq!(
+            store
+                .revoke_other_sessions("id-admin", Some("session-2"), 20)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.session_epoch().await.unwrap(), 2);
+        assert!(
+            store
+                .logout_session_audited("session-2", Some("id-admin"), None, 30)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.session_epoch().await.unwrap(), 3);
+        store.bump_session_epoch().await.unwrap();
+        assert_eq!(store.session_epoch().await.unwrap(), 4);
+    })
+}
+
+fn check_the_epoch_is_at_zero_on_a_fresh_control_plane(store: &ControlStore) -> CheckFuture<'_> {
+    Box::pin(async move {
+        assert_eq!(store.session_epoch().await.unwrap(), 0);
+    })
+}
+
+fn check_the_bucket_allows_the_burst_then_refuses_and_refills(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        assert!(
+            store
+                .charge_rate_bucket("account:a", 60, 2, 1_000)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .charge_rate_bucket("account:a", 60, 2, 1_000)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            store
+                .charge_rate_bucket("account:a", 60, 2, 1_000)
+                .await
+                .unwrap(),
+            None
+        );
+        // Sixty requests a minute is one a second, and the burst is two.
+        assert_eq!(
+            store
+                .charge_rate_bucket("account:a", 60, 2, 1_500)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            store
+                .charge_rate_bucket("account:a", 60, 2, 2_000)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            store
+                .charge_rate_bucket("account:a", 60, 2, 2_000)
+                .await
+                .unwrap(),
+            None
+        );
+    })
+}
+
+fn check_the_stream_cap_counts_nodes_and_a_killed_nodes_lease_expires(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        sessions(store, 0).await;
+        assert!(
+            store
+                .acquire_stream_lease("id-admin", "node-a", 2, 30_000, 1_000)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .acquire_stream_lease("id-admin", "node-b", 2, 60_000, 1_000)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .acquire_stream_lease("id-admin", "node-a", 2, 30_000, 1_000)
+                .await
+                .unwrap(),
+            "the third stream exceeds the installation cap of two"
+        );
+        // node-a is killed at the first instant and never heartbeats, while
+        // node-b's lease is renewed past it: at 30_001 only node-a's slot is
+        // reaped, so a third node takes the freed slot and only that one.
+        assert!(
+            store
+                .acquire_stream_lease("id-admin", "node-c", 2, 61_000, 30_001)
+                .await
+                .unwrap(),
+            "the killed node's slot expired, so a third is inside the cap"
+        );
+        assert!(
+            !store
+                .acquire_stream_lease("id-admin", "node-c", 2, 61_000, 30_001)
+                .await
+                .unwrap()
+        );
+    })
+}
+
+fn check_the_heartbeat_extends_this_nodes_leases_and_reaps_expired_rows(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        sessions(store, 0).await;
+        assert!(
+            store
+                .acquire_stream_lease("id-admin", "node-a", 1, 31_000, 1_000)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .heartbeat_stream_leases("node-a", 46_000, 16_000)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(
+            !store
+                .acquire_stream_lease("id-admin", "node-b", 1, 32_000, 31_500)
+                .await
+                .unwrap(),
+            "the heartbeated lease is still live"
+        );
+        // The heartbeat is missed past the lease, so the row is reaped.
+        assert_eq!(
+            store
+                .heartbeat_stream_leases("node-a", 62_000, 47_000)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(
+            store
+                .acquire_stream_lease("id-admin", "node-b", 1, 62_000, 47_000)
+                .await
+                .unwrap(),
+            "a missed heartbeat frees the slot"
+        );
+    })
+}
+
+fn check_account_roots_and_disable_state_round_trip_and_filter_service_accounts(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let hash = password::hash_password("account password").unwrap();
+        store
+            .insert_account(&account("admin", &hash))
+            .await
+            .unwrap();
+        store.insert_account(&account("user", &hash)).await.unwrap();
+
+        let initial = store.account_by_id("id-admin").await.unwrap().unwrap();
+        assert_eq!(
+            initial.data_root,
+            default_data_root(store.local_root(), "id-admin")
+        );
+        store
+            .set_data_root("id-admin", "/custom/accounts/admin")
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .account_by_username("admin")
+                .await
+                .unwrap()
+                .unwrap()
+                .data_root,
+            "/custom/accounts/admin"
+        );
+        assert!(store.set_data_root("id-admin", "").await.is_err());
+        assert!(store.set_data_root("missing", "/new/root").await.is_err());
+
+        store.set_disabled_at("id-admin", Some(123)).await.unwrap();
+        assert_eq!(
+            store
+                .account_by_id("id-admin")
+                .await
+                .unwrap()
+                .unwrap()
+                .disabled_at_ms,
+            Some(123)
+        );
+        let serviceable = store.accounts_to_service().await.unwrap();
+        assert_eq!(serviceable.len(), 1);
+        assert_eq!(serviceable[0].id, "id-user");
+
+        store.set_disabled_at("id-admin", None).await.unwrap();
+        store.set_state("id-admin", "disabled", 200).await.unwrap();
+        let disabled = store.account_by_id("id-admin").await.unwrap().unwrap();
+        assert_eq!(disabled.state, "disabled");
+        assert_eq!(disabled.disabled_at_ms, Some(200));
+        assert_eq!(store.accounts_to_service().await.unwrap().len(), 1);
+
+        store.set_state("id-admin", "active", 300).await.unwrap();
+        let active = store.account_by_id("id-admin").await.unwrap().unwrap();
+        assert_eq!(active.state, "active");
+        assert_eq!(active.disabled_at_ms, None);
+        assert_eq!(store.accounts_to_service().await.unwrap().len(), 2);
+    })
+}
+
+fn check_a_session_round_trips_by_token_hash_and_can_be_revoked(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let hash = password::hash_password("admin").unwrap();
+        store
+            .insert_account(&account("admin", &hash))
+            .await
+            .unwrap();
+        let now = now_ms();
+        let token = token::generate_session_token();
+        let session = Session {
+            id: "session-1".into(),
+            account_id: "id-admin".into(),
+            token_hash: token::hash_session_token(&token),
+            created_at_ms: now,
+            last_seen_at_ms: now,
+            expires_at_ms: now + 60_000,
+            revoked_at_ms: None,
+            user_agent: Some("test".into()),
+            source_addr: Some("127.0.0.1".into()),
+        };
+        store.insert_session(&session).await.unwrap();
+        let found = store
+            .session_by_token_hash(&session.token_hash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.id, "session-1");
+        assert_eq!(found.account_id, "id-admin");
+        assert_eq!(store.active_session_count("id-admin").await.unwrap(), 1);
+        store.revoke_session("session-1", now).await.unwrap();
+        let revoked = store
+            .session_by_token_hash(&session.token_hash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(revoked.revoked_at_ms, Some(now));
+        assert_eq!(store.active_session_count("id-admin").await.unwrap(), 0);
+    })
+}
+
+fn check_revoking_other_sessions_keeps_the_named_one(store: &ControlStore) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let hash = password::hash_password("admin").unwrap();
+        store
+            .insert_account(&account("admin", &hash))
+            .await
+            .unwrap();
+        let now = now_ms();
+        for index in 0..3 {
+            let token = token::generate_session_token();
+            store
+                .insert_session(&Session {
+                    id: format!("session-{index}"),
+                    account_id: "id-admin".into(),
+                    token_hash: token::hash_session_token(&token),
+                    created_at_ms: now + index,
+                    last_seen_at_ms: now,
+                    expires_at_ms: now + 60_000,
+                    revoked_at_ms: None,
+                    user_agent: None,
+                    source_addr: None,
+                })
+                .await
+                .unwrap();
+        }
+        let revoked = store
+            .revoke_other_sessions("id-admin", Some("session-1"), now)
+            .await
+            .unwrap();
+        assert_eq!(revoked, 2);
+        assert_eq!(store.active_session_count("id-admin").await.unwrap(), 1);
+    })
+}
+
+fn check_expired_sessions_are_removed(store: &ControlStore) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let hash = password::hash_password("admin").unwrap();
+        store
+            .insert_account(&account("admin", &hash))
+            .await
+            .unwrap();
+        let now = now_ms();
+        let token = token::generate_session_token();
+        store
+            .insert_session(&Session {
+                id: "session-old".into(),
+                account_id: "id-admin".into(),
+                token_hash: token::hash_session_token(&token),
+                created_at_ms: now,
+                last_seen_at_ms: now,
+                expires_at_ms: now - 1,
+                revoked_at_ms: None,
+                user_agent: None,
+                source_addr: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.delete_expired_sessions(now).await.unwrap(), 1);
+        assert_eq!(store.active_session_count("id-admin").await.unwrap(), 0);
+    })
+}
+
+fn check_the_oldest_sessions_are_listed_first_for_the_session_cap(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let hash = password::hash_password("admin").unwrap();
+        store
+            .insert_account(&account("admin", &hash))
+            .await
+            .unwrap();
+        let now = now_ms();
+        for index in 0..3 {
+            let token = token::generate_session_token();
+            store
+                .insert_session(&Session {
+                    id: format!("session-{index}"),
+                    account_id: "id-admin".into(),
+                    token_hash: token::hash_session_token(&token),
+                    created_at_ms: now + index,
+                    last_seen_at_ms: now,
+                    expires_at_ms: now + 60_000,
+                    revoked_at_ms: None,
+                    user_agent: None,
+                    source_addr: None,
+                })
+                .await
+                .unwrap();
+        }
+        let oldest = store.oldest_live_sessions("id-admin", 2).await.unwrap();
+        assert_eq!(oldest.len(), 2);
+        assert_eq!(oldest[0].id, "session-0");
+        assert_eq!(oldest[1].id, "session-1");
+    })
+}
+
+fn check_server_settings_round_trip(store: &ControlStore) -> CheckFuture<'_> {
+    Box::pin(async move {
+        assert_eq!(store.server_setting("public_url").await.unwrap(), None);
+        store
+            .set_server_setting("public_url", "https://eggui.example")
+            .await
+            .unwrap();
+        assert_eq!(
+            store.server_setting("public_url").await.unwrap().as_deref(),
+            Some("https://eggui.example")
+        );
+        store
+            .set_server_setting("public_url", "https://other.example")
+            .await
+            .unwrap();
+        assert_eq!(
+            store.server_setting("public_url").await.unwrap().as_deref(),
+            Some("https://other.example")
+        );
+    })
+}
+
+fn check_builtin_roles_are_seeded_with_explicit_permission_sets(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let roles = store.list_roles().await.unwrap();
+        let admin = roles.iter().find(|role| role.name == "admin").unwrap();
+        let user = roles.iter().find(|role| role.name == "user").unwrap();
+        assert!(admin.builtin);
+        assert!(admin.permissions.contains(&"accounts.read".to_owned()));
+        assert_eq!(admin.permissions.len(), 22);
+        assert!(user.builtin);
+        assert_eq!(user.permissions.len(), 10);
+        assert!(!user.permissions.contains(&"accounts.read".to_owned()));
+    })
+}
+
+fn check_the_last_enabled_admin_cannot_be_demoted_or_disabled(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        store
+            .insert_account(&account("admin", "test-hash"))
+            .await
+            .unwrap();
+        let demote = store
+            .update_account_audited("id-admin", Some("user"), None, None, None, now_ms())
+            .await;
+        assert_eq!(demote.unwrap_err().0, "last_admin");
+        let disable = store
+            .update_account_audited("id-admin", None, Some("disabled"), None, None, now_ms())
+            .await;
+        assert_eq!(disable.unwrap_err().0, "last_admin");
+        let admin = store.account_by_id("id-admin").await.unwrap().unwrap();
+        assert_eq!(
+            (admin.role.as_str(), admin.state.as_str()),
+            ("admin", "active")
+        );
+    })
+}
+
+fn check_stale_role_updates_are_rejected_without_changing_the_role(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let now = now_ms();
+        let role = Role {
+            id: "role-custom".into(),
+            name: "custom".into(),
+            builtin: false,
+            permissions: vec!["chat.use".into()],
+            created_at_ms: now,
+            updated_at_ms: now,
+            member_count: 0,
+        };
+        store.create_role(role, None, None).await.unwrap();
+        let result = store
+            .update_role(
+                "role-custom",
+                "renamed",
+                vec!["chat.use".into()],
+                now - 1,
+                now + 1,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(result.unwrap_err().0, "conflict");
+        let current = store
+            .list_roles()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|role| role.id == "role-custom")
+            .unwrap();
+        assert_eq!(current.name, "custom");
+        assert_eq!(current.updated_at_ms, now);
+    })
+}
+
+fn check_audited_admin_transitions_are_recorded_without_credentials(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let actor = account("admin", "stored-admin-hash");
+        store.insert_account(&actor).await.unwrap();
+        let mut worker = account("worker", "worker-password-hash");
+        worker.role = "user".into();
+        worker.role_id = "user".into();
+        store
+            .insert_account_audited(&worker, Some(&actor.id), Some("192.0.2.4"))
+            .await
+            .unwrap();
+        let now = now_ms();
+        let role = Role {
+            id: "role-custom".into(),
+            name: "custom".into(),
+            builtin: false,
+            permissions: vec!["chat.use".into()],
+            created_at_ms: now,
+            updated_at_ms: now,
+            member_count: 0,
+        };
+        store
+            .create_role(role, Some(&actor.id), Some("192.0.2.4"))
+            .await
+            .unwrap();
+        store
+            .update_role(
+                "role-custom",
+                "custom",
+                vec!["chat.use".into()],
+                now,
+                now + 1,
+                Some(&actor.id),
+                Some("192.0.2.4"),
+            )
+            .await
+            .unwrap();
+        store
+            .update_account_audited(
+                "id-worker",
+                Some("custom"),
+                Some("disabled"),
+                Some(&actor.id),
+                Some("192.0.2.4"),
+                now + 2,
+            )
+            .await
+            .unwrap();
+        store
+            .reset_password_audited(
+                "id-worker",
+                "replacement-password-hash",
+                Some(&actor.id),
+                Some("192.0.2.4"),
+                now + 3,
+            )
+            .await
+            .unwrap();
+        store
+            .set_server_setting_audited(
+                "registration_policy",
+                "closed",
+                Some(&actor.id),
+                Some("192.0.2.4"),
+                now + 4,
+            )
+            .await
+            .unwrap();
+        let session = Session {
+            id: "session-audit".into(),
+            account_id: actor.id.clone(),
+            token_hash: "secret-session-token-hash".into(),
+            created_at_ms: now + 5,
+            last_seen_at_ms: now + 5,
+            expires_at_ms: now + 60_000,
+            revoked_at_ms: None,
+            user_agent: Some("test-agent".into()),
+            source_addr: Some("192.0.2.4".into()),
+        };
+        store
+            .insert_session_audited(&session, Some("192.0.2.4"))
+            .await
+            .unwrap();
+        store
+            .logout_session_audited(&session.id, Some(&actor.id), Some("192.0.2.4"), now + 6)
+            .await
+            .unwrap();
+        let rows = store.list_audit(None, None, None, 500).await.unwrap();
+        let actions: Vec<_> = rows.iter().map(|row| row.action.as_str()).collect();
+        for action in [
+            "account.create",
+            "role.create",
+            "role.update",
+            "account.disable",
+            "password.reset",
+            "server.settings.write",
+            "login",
+            "logout",
+        ] {
+            assert!(
+                actions.contains(&action),
+                "missing audit action {action:?}: {actions:?}"
+            );
+        }
+        assert!(
+            rows.iter()
+                .all(|row| row.actor_account_id.as_deref() == Some(actor.id.as_str()))
+        );
+        assert!(
+            rows.iter()
+                .all(|row| row.source_addr.as_deref() == Some("192.0.2.4"))
+        );
+        for row in rows {
+            let detail = row.detail_json.unwrap_or_default();
+            assert!(!detail.contains("stored-admin-hash"));
+            assert!(!detail.contains("worker-password-hash"));
+            assert!(!detail.contains("replacement-password-hash"));
+            assert!(!detail.contains("secret-session-token-hash"));
+        }
+    })
+}
+
+fn check_a_role_with_an_unknown_permission_name_is_refused(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let now = now_ms();
+        let result = store
+            .create_role(
+                Role {
+                    id: "role-custom".into(),
+                    name: "custom".into(),
+                    builtin: false,
+                    permissions: vec!["not.a.permission".into()],
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                    member_count: 0,
+                },
+                None,
+                None,
+            )
+            .await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("unknown_permission")
+        );
+    })
+}
+
+const CHECKS: &[(&str, Check)] = &[
+    (
+        "a_tick_claims_only_due_rows_and_an_expired_lease_is_reclaimable",
+        check_a_tick_claims_only_due_rows_and_an_expired_lease_is_reclaimable,
+    ),
+    (
+        "advancing_clears_the_lease_and_a_stale_owner_cannot_advance_it",
+        check_advancing_clears_the_lease_and_a_stale_owner_cannot_advance_it,
+    ),
+    (
+        "a_failed_tick_releases_its_lease_and_is_retried_immediately",
+        check_a_failed_tick_releases_its_lease_and_is_retried_immediately,
+    ),
+    (
+        "a_new_account_is_seeded_with_one_due_row_per_kind_and_reseeding_keeps_it",
+        check_a_new_account_is_seeded_with_one_due_row_per_kind_and_reseeding_keeps_it,
+    ),
+    (
+        "a_disabled_account_is_skipped_without_starving_the_others",
+        check_a_disabled_account_is_skipped_without_starving_the_others,
+    ),
+    (
+        "content_schema_counts_separate_current_lagging_and_unknown",
+        check_content_schema_counts_separate_current_lagging_and_unknown,
+    ),
+    (
+        "a_fresh_database_has_no_accounts_and_reports_its_schema_version",
+        check_a_fresh_database_has_no_accounts_and_reports_its_schema_version,
+    ),
+    (
+        "an_account_round_trips_and_is_found_by_username_and_id",
+        check_an_account_round_trips_and_is_found_by_username_and_id,
+    ),
+    (
+        "a_duplicate_username_is_refused",
+        check_a_duplicate_username_is_refused,
+    ),
+    (
+        "a_revocation_moves_the_session_epoch_once",
+        check_a_revocation_moves_the_session_epoch_once,
+    ),
+    (
+        "the_epoch_is_at_zero_on_a_fresh_control_plane",
+        check_the_epoch_is_at_zero_on_a_fresh_control_plane,
+    ),
+    (
+        "the_bucket_allows_the_burst_then_refuses_and_refills",
+        check_the_bucket_allows_the_burst_then_refuses_and_refills,
+    ),
+    (
+        "the_stream_cap_counts_nodes_and_a_killed_nodes_lease_expires",
+        check_the_stream_cap_counts_nodes_and_a_killed_nodes_lease_expires,
+    ),
+    (
+        "the_heartbeat_extends_this_nodes_leases_and_reaps_expired_rows",
+        check_the_heartbeat_extends_this_nodes_leases_and_reaps_expired_rows,
+    ),
+    (
+        "account_roots_and_disable_state_round_trip_and_filter_service_accounts",
+        check_account_roots_and_disable_state_round_trip_and_filter_service_accounts,
+    ),
+    (
+        "a_session_round_trips_by_token_hash_and_can_be_revoked",
+        check_a_session_round_trips_by_token_hash_and_can_be_revoked,
+    ),
+    (
+        "revoking_other_sessions_keeps_the_named_one",
+        check_revoking_other_sessions_keeps_the_named_one,
+    ),
+    (
+        "expired_sessions_are_removed",
+        check_expired_sessions_are_removed,
+    ),
+    (
+        "the_oldest_sessions_are_listed_first_for_the_session_cap",
+        check_the_oldest_sessions_are_listed_first_for_the_session_cap,
+    ),
+    (
+        "server_settings_round_trip",
+        check_server_settings_round_trip,
+    ),
+    (
+        "builtin_roles_are_seeded_with_explicit_permission_sets",
+        check_builtin_roles_are_seeded_with_explicit_permission_sets,
+    ),
+    (
+        "the_last_enabled_admin_cannot_be_demoted_or_disabled",
+        check_the_last_enabled_admin_cannot_be_demoted_or_disabled,
+    ),
+    (
+        "stale_role_updates_are_rejected_without_changing_the_role",
+        check_stale_role_updates_are_rejected_without_changing_the_role,
+    ),
+    (
+        "audited_admin_transitions_are_recorded_without_credentials",
+        check_audited_admin_transitions_are_recorded_without_credentials,
+    ),
+    (
+        "a_role_with_an_unknown_permission_name_is_refused",
+        check_a_role_with_an_unknown_permission_name_is_refused,
+    ),
+];
+
+pub(crate) async fn run_suite<F, Fut>(mut open: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ContractPlane>,
+{
+    for (name, check) in CHECKS {
+        println!("running control contract check: {name}");
+        let ContractPlane { store, close } = open().await;
+        check(&store).await;
+        drop(store);
+        close.await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sqlite_runs_shared_control_contract() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_owned();
+        let mut index = 0usize;
+        run_suite(|| {
+            let path = root.join(format!("contract-{index}.sqlite3"));
+            index += 1;
+            async move {
+                let store = ControlStore::open(&path).await.unwrap();
+                ContractPlane::new(store, async move {
+                    std::fs::remove_file(path).unwrap();
+                })
+            }
+        })
+        .await;
+    }
+}

@@ -7,6 +7,11 @@
 
 use super::*;
 
+use crate::{
+    ControlStore,
+    contract::{self, ContractPlane},
+};
+
 /// The database the suite was pointed at, if any.
 pub(crate) fn configured_dsn() -> Option<String> {
     std::env::var("EGGUI_TEST_POSTGRES")
@@ -18,13 +23,34 @@ pub(crate) fn configured_dsn() -> Option<String> {
 #[derive(Debug)]
 pub(crate) struct SchemaGuard {
     pub(crate) control: PostgresControl,
-    schema: String,
+    schema: Option<String>,
+    dsn: String,
+}
+
+impl SchemaGuard {
+    /// Close the control pool and synchronously drop this test's schema.
+    pub(crate) async fn close(mut self) {
+        self.control.pool.close().await;
+        if let Some(schema) = self.schema.take() {
+            let admin = PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&self.dsn)
+                .await
+                .expect("the control test database should accept a cleanup connection");
+            drop_schema(&admin, &schema)
+                .await
+                .expect("the control test schema should be dropped");
+            admin.close().await;
+        }
+    }
 }
 
 impl Drop for SchemaGuard {
     fn drop(&mut self) {
+        let Some(schema) = self.schema.take() else {
+            return;
+        };
         let pool = self.control.pool.clone();
-        let schema = self.schema.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 if let Err(error) = drop_schema(&pool, &schema).await {
@@ -115,10 +141,33 @@ pub(crate) async fn isolated() -> Option<SchemaGuard> {
     )
     .await
     .expect("the isolated control schema should open");
-    Some(SchemaGuard { control, schema })
+    Some(SchemaGuard {
+        control,
+        schema: Some(schema),
+        dsn,
+    })
 }
 
 /// Skip a test whose database is not configured, and say so once.
 pub(crate) fn skip(reason: &str) {
     eprintln!("skipping: {reason}; set EGGUI_TEST_POSTGRES to run the Postgres half");
+}
+
+#[tokio::test]
+async fn postgres_runs_shared_control_contract() {
+    if configured_dsn().is_none() {
+        skip("shared control contract");
+        return;
+    }
+
+    contract::run_suite(|| async {
+        let guard = isolated()
+            .await
+            .expect("configured Postgres contract should open an isolated schema");
+        let store = ControlStore::postgres(guard.control.clone());
+        ContractPlane::new(store, async move {
+            guard.close().await;
+        })
+    })
+    .await;
 }
