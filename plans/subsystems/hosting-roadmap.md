@@ -27,8 +27,12 @@ secret-absence proofs pass. The owner accepted all four ADRs
 on 2026-12-12 — [ADR-0045](../adrs/ADR-0045-account-placement-routing-and-node-lifecycle.md),
 [ADR-0046](../adrs/ADR-0046-control-plane-storage.md),
 [ADR-0047](../adrs/ADR-0047-attachment-object-storage.md) and
-[ADR-0048](../adrs/ADR-0048-content-plane-high-availability-criteria.md). H012, H014 and H015 are therefore
-**ready** — H011 was their only block — and H013 stays **blocked on H012**. No capacity figure in that review is
+[ADR-0048](../adrs/ADR-0048-content-plane-high-availability-criteria.md). **H012 is closed**
+(2026-12-12, with a closure record): two real content nodes behind one router
+serve disjoint accounts, a move is quiesced and hash-verified, a request for
+the other node's account is refused before its database opens, and a drained
+node accepts no new account. H013, H014 and H015 are therefore unblocked and
+in progress. No capacity figure in that review is
 measured; H006 exists to replace it.
 
 Baseline `7c58094` plus the uncommitted Integration M019 working tree.
@@ -211,13 +215,17 @@ defect: a fresh Postgres plane seeded no builtin roles, so every account lookup 
 [H011](../implementation/hosting/011-shared-control-plane-and-distributed-limits.md) and the
 [closure record](../closure/hosting/011-status.md).
 
-**H012 — Account placement, routing and node lifecycle** (topology; **ready**; H011 closed 2026-12-12 and ADR-0045 accepted 2026-12-12). A node registry, account placement with
+**H012 — Account placement, routing and node lifecycle** (topology; **closed** 2026-12-12, with a
+[closure record](../closure/hosting/012-status.md); H011 closed 2026-12-12 and ADR-0045 accepted 2026-12-12). A node registry, account placement with
 generations, a stateless router that proxies by account, a node-side ownership check,
 quiesced account moves with hash verification, and per-account backups. Control schema
-7. Automatic failover is not delivered; a lost node is restored. See
+7. Two real content nodes behind one router serve disjoint accounts; a move carries a
+verified per-file hash manifest; a request for the other node's account is refused
+before its database opens; a drained node accepts no new account. Automatic failover
+is not delivered; a lost node is restored from the last per-account backup. See
 [H012](../implementation/hosting/012-account-placement-routing-and-node-lifecycle.md).
 
-**H013 — Background worker fleet** (process topology; **blocked on H012**; H011 closed 2026-12-12).
+**H013 — Background worker fleet** (process topology; **active**; H012 closed 2026-12-12 and H011 closed 2026-12-12).
 A durable work queue partitioned by placement node, per-account leases, drain,
 backoff and an admin view; web nodes run no background work when `--no-workers` is set.
 Control schema 8. See

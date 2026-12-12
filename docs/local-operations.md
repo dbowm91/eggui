@@ -122,6 +122,19 @@ A backup contains a consistent SQLite snapshot and the attachment files referenc
 
 A portable conversation export is not a full backup. It does not include provider keys, attachment bytes, scheduled tasks, or notifications.
 
+One account can be backed up on its own, without stopping the server:
+
+```sh
+eggui backup --account acct-b --out ./acct-b-$(date +%Y%m%d).tar.gz
+```
+
+The per-account bundle carries that account's directory and a manifest of every
+file with its SHA-256, and it records when the backup happened so the admin
+backup report can say which accounts have a recent one. In a clustered
+installation this is the bundle the move procedure uses: the same file is
+exported from the source node, transferred and imported on the target, where
+every hash is verified before anything is written.
+
 To restore, stop EggUI first:
 
 ```sh

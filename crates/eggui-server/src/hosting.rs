@@ -377,6 +377,24 @@ pub struct ReadinessPayload {
     /// The last control round trip in milliseconds, or `None` when the
     /// control plane did not answer.
     pub control_round_trip_ms: Option<u64>,
+    /// H012: this node's place in the cluster. It is absent on a router,
+    /// which owns no account and holds no node row.
+    pub node: Option<NodeReadiness>,
+}
+
+/// H012: what a content node reports about itself at readiness.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct NodeReadiness {
+    /// This node's id.
+    pub node_id: String,
+    /// The node's state: `ready`, `draining` or `unreachable`.
+    pub state: String,
+    /// How many accounts are placed on this node.
+    pub placement_count: i64,
+    /// When the node last reported itself alive, in milliseconds.
+    pub heartbeat_at_ms: i64,
+    /// The placement generation the node holds.
+    pub generation: i64,
 }
 
 pub fn migration_state_for_schema_version(version: i64) -> MigrationState {
@@ -396,6 +414,7 @@ pub fn readiness_payload(
     content_schema: ContentSchemaReadiness,
     control_backend: &'static str,
     control_round_trip_ms: Option<u64>,
+    node: Option<NodeReadiness>,
 ) -> ReadinessPayload {
     ReadinessPayload {
         control_schema_version,
@@ -404,6 +423,7 @@ pub fn readiness_payload(
         content_schema,
         control_backend,
         control_round_trip_ms,
+        node,
     }
 }
 
@@ -618,6 +638,7 @@ mod tests {
             },
             "postgres",
             Some(4),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -635,7 +656,9 @@ mod tests {
         // operator can tell which store answered without opening a shell.
         assert_eq!(body["control_backend"], "postgres");
         assert_eq!(body["control_round_trip_ms"], 4);
-        assert_eq!(body.as_object().unwrap().len(), 6);
+        // H012: readiness names the node this process is, when it is one.
+        assert!(body["node"].is_null());
+        assert_eq!(body.as_object().unwrap().len(), 7);
         assert_eq!(body["content_schema"].as_object().unwrap().len(), 3);
         let serialized = body.to_string();
         assert!(!serialized.contains("username"));

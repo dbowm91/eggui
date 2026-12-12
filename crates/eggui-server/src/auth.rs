@@ -38,6 +38,12 @@ use uuid::Uuid;
 /// The name of the session cookie.
 pub const SESSION_COOKIE: &str = "eggui_session";
 
+/// H012: the header the router forwards the placement generation in.
+///
+/// The node compares it with the generation it holds, so a router working
+/// from a stale placement is refused rather than served.
+pub const PLACEMENT_GENERATION_HEADER: &str = "x-eggui-placement-generation";
+
 /// How many failed logins one username and source address may make inside
 /// `LOGIN_FAILURE_WINDOW`.
 pub const LOGIN_FAILURE_LIMIT: usize = 5;
@@ -142,6 +148,12 @@ pub struct AuthState {
     /// H002: the open account runtimes. `None` keeps the single-account
     /// build working: the request then uses the default state.
     pub accounts: Option<Arc<crate::accounts::AccountRegistry>>,
+    /// H012: the node-side ownership check.
+    ///
+    /// It is absent in single-host mode and on a router, and present on a
+    /// content node in a cluster: there it refuses a request for an account
+    /// this node does not own, before the account database is opened.
+    pub placement: Option<Arc<crate::node_agent::PlacementGuard>>,
     /// Whether the gate refuses a request without a session.
     ///
     /// The shipped binary always enforces it. The crate's own unit-test build
@@ -170,9 +182,38 @@ impl AuthState {
             shared_limits,
             secure_cookies: secure_cookies_from_env(),
             accounts: None,
+            placement: None,
             enforce: !cfg!(test),
         }
     }
+}
+
+/// H012: the node refuses a request for an account it does not own.
+///
+/// The refusal happens before the account database is opened, so a
+/// misrouted request never opens a database it must not write to.
+fn ownership_refused(
+    refusal: &crate::node_agent::OwnershipRefusal,
+    node_id: &str,
+) -> Response {
+    let message = match refusal {
+        crate::node_agent::OwnershipRefusal::Moving => {
+            "This account is moving between nodes.".to_owned()
+        }
+        crate::node_agent::OwnershipRefusal::Unreachable => {
+            "The node that serves this account is unavailable.".to_owned()
+        }
+        crate::node_agent::OwnershipRefusal::StaleGeneration { current } => format!(
+            "This request carries a stale placement generation; node {node_id} holds generation {current}."
+        ),
+        crate::node_agent::OwnershipRefusal::WrongNode { owning_node } => format!(
+            "This account is served by node {owning_node}, not by node {node_id}."
+        ),
+        crate::node_agent::OwnershipRefusal::NotPlaced => {
+            "This account is not placed on any node.".to_owned()
+        }
+    };
+    error_response(refusal.status(), refusal.code(), &message)
 }
 
 /// The failed-login counter. It lives in memory on purpose: a restart
@@ -344,6 +385,20 @@ pub async fn require_session(
                 "forbidden",
                 "This action is not permitted for the current role.",
             );
+        }
+    }
+    // H012: the ownership check runs before the runtime is opened, so a
+    // request that reached the wrong node never opens a database it must
+    // not write to. The generation the router forwarded is checked too, so a
+    // router working from a stale placement is refused rather than served.
+    if let Some(guard) = state.placement.as_ref() {
+        let expected = request
+            .headers()
+            .get(PLACEMENT_GENERATION_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<i64>().ok());
+        if let Err(refusal) = guard.check(&account.id, expected).await {
+            return ownership_refused(&refusal, guard.node_id());
         }
     }
     // H002: the account's content runtime. A runtime that cannot be opened

@@ -24,6 +24,12 @@ owns TLS termination and certificate issuance/renewal. Configure its upstream
 address to match the app bind and keep the app port inaccessible to untrusted
 clients.
 
+`eggui serve --role single|content|router` selects what the process is: the
+default single role serves every account it owns, a content role serves only
+the accounts placed on that node, and a router role serves none of them and
+forwards each request to the node that owns the account. See [Node roles,
+placement and routing](#node-roles-placement-and-routing).
+
 ## Service units and users
 
 The examples are [systemd](../deploy/systemd/eggui.service) and
@@ -222,6 +228,96 @@ inside the systemd unit's `TimeoutStopSec=30`, so the process ends on its
 own; a request that is still draining when the supervisor's timeout expires is
 ended by the supervisor's kill.
 
+## Node roles, placement and routing
+
+One binary serves three roles. `eggui serve --role single` is the default and
+behaves as it always has: one process owns the data directory and serves every
+account it owns. `--role content` runs a content node that owns a subset of the
+accounts, and `--role router` runs a stateless router that owns none of them.
+
+~~~sh
+# A content node registers itself and then serves only the accounts placed on it.
+sudo -u eggui /usr/local/bin/eggui serve --role content \
+  --node-id n1 --endpoint http://10.0.0.11:4173 \
+  --data-dir /var/lib/eggui/data
+
+# The router holds no account data and no session table.
+sudo -u eggui /usr/local/bin/eggui serve --role router \
+  --bind 0.0.0.0:4173 --public-url https://chat.example --trust-proxy \
+  --data-dir /var/lib/eggui/data
+~~~
+
+The router resolves the session through the shared control plane and proxies the
+request to the node that owns the account. The node stays the authentication
+authority: the router resolves the account by username, and the node re-checks
+the session, the Host and Origin, and the ownership before it touches anything.
+The request carries the placement generation in `x-eggui-placement-generation`
+and the node id in `x-eggui-node-id`; a node that does not own the account, or
+that sees a stale generation, answers `409 wrong_node` and does not create the
+account. The router never serves account bytes itself and does not buffer a
+streamed response.
+
+The router applies the same Host and Origin admission the node applies, so a
+request that reached the wrong authority is refused at the front door rather
+than after it has been forwarded.
+
+Placement is a property of the control plane, not of the router. Every account
+has exactly one owning node and a monotonic placement generation. Placing an
+account is a compare-and-swap on that generation, so a retry that carries a
+stale generation is refused instead of placing the account twice. Registering a
+node increments that node's own generation, so a restarted node's old placements
+are stale by construction.
+
+### The placement admin surface
+
+| Route | Permission | What it does |
+|---|---|---|
+| `GET /api/v1/admin/nodes` | ServerRead | Every node, its state, its capacity and its heartbeat age |
+| `GET /api/v1/admin/placements` | ServerRead | Every account's node, generation and state |
+| `GET /api/v1/admin/backups` | ServerRead | The last backup time of every account |
+| `POST /api/v1/admin/nodes/{id}/state` | ServerManage | Sets a node to `ready`, `draining` or `unreachable` |
+| `POST /api/v1/admin/nodes/{id}/drain` | ServerManage | Drains a node and names the accounts an operator must move |
+| `POST /api/v1/admin/accounts/{id}/placement` | ServerManage | Places an account on a node, optionally with an expected generation |
+
+An account that cannot be placed is reported with a reason: `no_placement`,
+`account_moving`, `node_draining`, `node_unreachable` or `node_full`. A draining
+or unreachable node accepts no new account, and an unknown node is refused.
+
+### Moving an account
+
+A move is an operator procedure. The export quiesces the account first, so the
+node stops writing to it, and the bundle carries a per-file SHA-256 manifest
+that the import verifies before it writes anything:
+
+~~~sh
+# On the source node: quiesce the account and export it.
+sudo -u eggui /usr/local/bin/eggui account export --account acct-b --node n1 \
+  --out /var/tmp/acct-b.tar.gz --data-dir /var/lib/eggui/data
+
+# On the destination node: import it, then place it and release the move.
+sudo -u eggui /usr/local/bin/eggui account import --bundle /var/tmp/acct-b.tar.gz \
+  --account acct-b --data-dir /var/lib/eggui/data
+sudo -u eggui /usr/local/bin/eggui account place --account acct-b --node n2 \
+  --data-dir /var/lib/eggui/data
+~~~
+
+`account export` refuses to run without `--node`, because the export names the
+node that is being drained. While the move is in flight the placement is
+`moving` and a request for that account is answered with `503 account_moving`
+and a `Retry-After` header. `eggui account list` prints the nodes and the
+placement of every account.
+
+A drain marks the node `draining` and reports the accounts still on it; it does
+not move bytes. Moving an account's bytes from an HTTP call would risk two
+writers on one account, so the move stays an explicit operator procedure.
+
+### Per-account backups and freshness
+
+`eggui backup --account <id> --out <bundle.tar.gz>` backs up one account without
+stopping the server, and `GET /api/v1/admin/backups` reports when each account
+was last backed up, so an operator can see what a node failure would cost today.
+One account's backup never overwrites another account's freshness record.
+
 ## Limits, health, and readiness
 
 The login limiter allows five failed attempts per normalized username/source
@@ -269,9 +365,19 @@ state; H011 ports it to Postgres without changing its shape.
 
 ## Not delivered
 
-Windows service units, built-in TLS or ACME in EggUI, a messaging bridge, push
-notifications, and a multi-node cluster remain out of scope. The responsive web
-app remains the UI; no offline service worker or push service is added. This
-milestone did not verify a systemd boot, a launchd boot, a real TLS proxy host,
-or a public-URL browser login/SSE run; those require external deployment hosts
-and a reachable public URL.
+Windows service units, built-in TLS or ACME in EggUI, a messaging bridge and
+push notifications remain out of scope. The responsive web app remains the UI;
+no offline service worker or push service is added.
+
+A multi-node cluster is delivered as a placement and routing model, not as
+automatic failover. Nothing watches for a lost node and moves its accounts by
+itself: recovery is the operator procedure above, and its cost is the backup
+interval, because the bytes come from the last backup. The router trust token
+that one plan work package named was not implemented. A request that reaches a
+node directly is not weaker than one that reaches the router, because the node
+applies the same Host, Origin and session admission the router applies, but the
+router's address should still be reachable only by the nodes.
+
+This milestone did not verify a systemd boot, a launchd boot, a real TLS proxy
+host, or a public-URL browser login/SSE run; those require external deployment
+hosts and a reachable public URL.

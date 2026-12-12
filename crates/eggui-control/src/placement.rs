@@ -348,9 +348,9 @@ impl SqliteControl {
             // A draining or unreachable node keeps the accounts it already
             // owns but accepts no new one, so a placement that would hand it
             // another account is refused here rather than at the router.
-            if !current
+            if current
                 .as_ref()
-                .is_some_and(|placement| placement.node_id == node_id)
+                .is_none_or(|placement| placement.node_id != node_id)
             {
                 let node_state: Option<String> = {
                     let mut statement =

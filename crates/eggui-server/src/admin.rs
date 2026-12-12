@@ -708,7 +708,10 @@ fn account_dto(a: &Account, open_runtime: bool) -> client_dto::AdminAccount {
         open_runtime,
     }
 }
-fn refuse_permission(context: &auth::AccountContext, permission: &str) -> Option<Response> {
+pub(crate) fn refuse_permission(
+    context: &auth::AccountContext,
+    permission: &str,
+) -> Option<Response> {
     if context.has_permission(permission) {
         None
     } else {
@@ -726,13 +729,13 @@ fn valid_username(username: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
-fn bad_request(code: &str, message: &str) -> Response {
+pub(crate) fn bad_request(code: &str, message: &str) -> Response {
     api_error(StatusCode::BAD_REQUEST, code, message)
 }
-fn not_found(code: &str, message: &str) -> Response {
+pub(crate) fn not_found(code: &str, message: &str) -> Response {
     api_error(StatusCode::NOT_FOUND, code, message)
 }
-fn control_failure(error: &eggui_control::ControlError) -> Response {
+pub(crate) fn control_failure(error: &eggui_control::ControlError) -> Response {
     let (status, code, message) = match error.0.as_str() {
         "unknown_permission" => (
             StatusCode::BAD_REQUEST,

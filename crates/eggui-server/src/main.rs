@@ -52,10 +52,16 @@ use tracing_subscriber::EnvFilter;
 
 use uuid::Uuid;
 
+mod account_move;
 mod accounts;
 mod admin;
 mod agents;
 mod auth;
+mod backup_freshness;
+// H014: the blob store is a library surface. Its public API is reached by
+// the upload and read paths and by the migration, the doctor and the backup,
+// so it is public rather than crate-private.
+pub mod blob;
 mod bots;
 mod bounded_generation;
 mod browser;
@@ -83,10 +89,12 @@ mod memory;
 mod memory_eval;
 mod memory_quote;
 mod memory_worker;
+mod node_agent;
 mod permissions;
 mod pets;
 #[cfg(test)]
 mod pg_test_support;
+mod placement_admin;
 mod playbooks;
 mod plugins;
 mod query_terms;
@@ -95,12 +103,15 @@ mod rate_limit;
 mod remote_assets;
 mod research_audit;
 mod research_paper;
+mod router;
 mod sandbox;
 mod schedule;
 mod scheduled_tasks;
 mod search_worker;
 #[cfg(test)]
 mod secret_absence;
+#[cfg(test)]
+mod two_node;
 mod session_cache;
 mod tools;
 mod web_search;
@@ -757,6 +768,9 @@ struct AppState {
     auth: auth::AuthState,
     #[cfg(feature = "test-fixtures")]
     test_stream_release: Arc<Notify>,
+    /// H012: this process's place in the cluster, when it has one.
+    /// It is absent in the unit-test build and on a router.
+    node_identity: Option<node_agent::NodeIdentity>,
     #[cfg(feature = "test-fixtures")]
     test_stream_cancelled: Arc<Notify>,
     #[cfg(feature = "test-fixtures")]
@@ -1021,6 +1035,7 @@ impl AppState {
             plugins: plugins::PluginHost::disabled(),
             mcp: mcp::McpHost::disabled(),
             csp: plugins::app_csp(None, None).into(),
+            node_identity: None,
             event_notify: Arc::new(Notify::new()),
             workspace_notify: Arc::new(Notify::new()),
             activity_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1252,6 +1267,239 @@ async fn migrate_accounts(
     Ok(())
 }
 
+/// H012: serve the public endpoint as a stateless router.
+///
+/// The router resolves the session against the shared control plane, reads
+/// the placement of the account the session names, and forwards the request
+/// to the node that owns that account. It opens no account database, so a
+/// router crash is invisible to the content nodes and a second router may
+/// run beside it.
+async fn run_router(
+    options: &CliOptions,
+    data_dir: &Path,
+    config_dir: &Path,
+    public_config: hosting::PublicConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    hosting::validate_startup(&public_config, false).map_err(startup_refusal_message)?;
+    ensure_private_directory(data_dir)?;
+    ensure_private_directory(config_dir)?;
+    let control_config = eggui_control::ControlConfig::resolve_in(data_dir, config_dir)
+        .map_err(|error| format!("the control plane could not be configured: {error}"))?;
+    let control = Arc::new(
+        ControlStore::open_configured(&control_config)
+            .await
+            .map_err(|error| format!("the control database could not be opened: {error}"))?,
+    );
+    let configured_rate_limits = rate_limit::load_settings(&control)
+        .await
+        .map_err(|error| format!("server rate-limit settings could not be loaded: {error}"))?;
+    let sessions = Arc::new(session_cache::SessionCache::new(control.clone()));
+    let hosted_config = Arc::new(public_config.clone());
+    let allowlist = Arc::new(
+        hosting::HostOriginAllowlist::from_config(&hosted_config)
+            .map_err(startup_refusal_message)?,
+    );
+    let limiter = rate_limit::RateLimiter::new();
+    limiter.set_limits(configured_rate_limits);
+    let limits = Arc::new(rate_limit::SharedLimits::new(
+        control.as_ref().clone(),
+        "router",
+        limiter,
+    ));
+    limits.spawn_lease_heartbeat();
+    let app = router::router(router::RouterState::new(
+        control.clone(),
+        sessions,
+        hosted_config,
+        allowlist,
+        limits,
+    ));
+    let addr = public_config.bind;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let bound = listener.local_addr()?;
+    let runtime = RuntimeConfig::builder()
+        .bind(bound)
+        .max_request_body_bytes(ATTACHMENT_REQUEST_LIMIT as u64)
+        .max_headers(64)
+        .max_header_bytes(16 * 1024)
+        .build()?;
+    let server = Server::builder()
+        .runtime(runtime)
+        .from_listener(listener)
+        .build()?;
+    let handle = server
+        .start_with_service(TowerToEggserve::with_policy(
+            AxumService(app),
+            RequestBodyPolicy::Stream {
+                max_bytes: ATTACHMENT_REQUEST_LIMIT as u64,
+            },
+        ))
+        .await?;
+    tracing::info!(%bound, role = options.role.as_str(), "EggUI router listening");
+    shutdown_signal().await;
+    handle.shutdown();
+    handle.wait().await;
+    Ok(())
+}
+
+/// H012: the account-level operations an operator can run.
+async fn run_account_command(
+    action: &AccountAction,
+    data_dir: &Path,
+    config_dir: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let control_config = eggui_control::ControlConfig::resolve_in(data_dir, config_dir)
+        .map_err(|error| format!("the control plane could not be configured: {error}"))?;
+    let control = ControlStore::open_configured(&control_config).await?;
+    match action {
+        AccountAction::Export { account, out, node } => {
+            if account.is_empty() {
+                return Err("account export requires --account".into());
+            }
+            if node.is_empty() {
+                return Err("account export requires --node".into());
+            }
+            // H012: the export is the first step of a move, so the account is
+            // quiesced before its bytes are read. The placement goes to
+            // "moving" and the router answers 503 account_moving from here
+            // until the account is placed again, so no new run starts against
+            // bytes that are in flight.
+            let current = control
+                .placement_for(account)
+                .await?
+                .ok_or("the account is not placed on a node")?;
+            if current.node_id == *node {
+                return Err("the account is already on that node".into());
+            }
+            if !control
+                .begin_move(account, &current.node_id, node, now_ms())
+                .await?
+            {
+                return Err("the account could not be quiesced".into());
+            }
+            println!(
+                "ok  {} is quiesced for the move from {} to {}",
+                account, current.node_id, node
+            );
+            let report = account_move::export_account(&control, data_dir, account, out).await?;
+            println!(
+                "ok  exported {} at generation {} ({} files, {} bytes)",
+                report.account_id, report.generation, report.files, report.bytes
+            );
+            println!("ok  bundle sha256 {}", report.bundle_sha256);
+        }
+        AccountAction::Import { bundle, account } => {
+            let expected = account
+                .as_deref()
+                .filter(|value| !value.is_empty())
+                .ok_or("account import requires --account")?;
+            let report = account_move::import_account(bundle, data_dir, expected).await?;
+            println!(
+                "ok  imported {} ({} files verified, content schema v{})",
+                report.account_id, report.files, report.content_schema_version
+            );
+        }
+        AccountAction::Place { account, node } => {
+            if account.is_empty() {
+                return Err("account place requires --account".into());
+            }
+            if node.is_empty() {
+                return Err("account place requires --node".into());
+            }
+            // The placement the operator read is the generation the write is
+            // checked against, so a change since that read refuses the write
+            // instead of moving the account a second time.
+            let current = control.placement_for(account).await?;
+            let expected = current.as_ref().map(|placement| placement.generation);
+            let placement = account_move::place_account(&control, account, node, expected).await?;
+            // The move is verified once every hash in the bundle matched and
+            // the account is on its new node. The placement goes back to
+            // "ready" with it, so the router serves the account again.
+            if control.complete_move(account, now_ms()).await? {
+                println!("ok  the move of {} is verified", account);
+            }
+            println!(
+                "ok  {} is placed on {} at generation {}",
+                placement.account_id, placement.node_id, placement.generation
+            );
+        }
+        AccountAction::List => {
+            let nodes = control.list_nodes().await?;
+            if nodes.is_empty() {
+                println!("no node is registered in the control plane");
+            }
+            for node in nodes {
+                println!(
+                    "node  {}  {}  {}  generation {}  runtimes {}/{}  streams {}/{}",
+                    node.node_id,
+                    node.state,
+                    node.endpoint,
+                    node.generation,
+                    node.open_runtimes,
+                    node.capacity_runtimes,
+                    node.active_streams,
+                    node.capacity_streams,
+                );
+            }
+            let placements = control.list_placements().await?;
+            if placements.is_empty() {
+                println!("no account is placed");
+            }
+            for placement in placements {
+                println!(
+                    "account  {}  {}  {}  generation {}",
+                    placement.account_id, placement.node_id, placement.state, placement.generation,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// H012: back up one account into its own bundle.
+///
+/// The bundle is the same artefact the move procedure carries, so a restore
+/// from it is the same verification an import performs.
+async fn backup_one_account(
+    data_dir: &Path,
+    config_dir: &Path,
+    archive: &Path,
+    account: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let control_config = eggui_control::ControlConfig::resolve_in(data_dir, config_dir)
+        .map_err(|error| format!("the control plane could not be configured: {error}"))?;
+    let control = ControlStore::open_configured(&control_config).await?;
+    let report = account_move::export_account(&control, data_dir, account, archive).await?;
+    // H012: a bundle that was written is the account's restore point, so
+    // the administrator's freshness report moves forward.
+    backup_freshness::record_backup(&control, &report.account_id, now_ms()).await?;
+    println!(
+        "ok  backed up {} at generation {} ({} files, {} bytes) into {}",
+        report.account_id,
+        report.generation,
+        report.files,
+        report.bytes,
+        archive.display()
+    );
+    Ok(())
+}
+
+/// H012: record the whole-installation backup as every account's restore
+/// point.
+async fn record_installation_backup(
+    data_dir: &Path,
+    config_dir: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let control_config = eggui_control::ControlConfig::resolve_in(data_dir, config_dir)
+        .map_err(|error| format!("the control plane could not be configured: {error}"))?;
+    let control = ControlStore::open_configured(&control_config).await?;
+    let now = now_ms();
+    for account in control.list_accounts().await? {
+        backup_freshness::record_backup(&control, &account.id, now).await?;
+    }
+    Ok(())
+}
+
 async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
@@ -1299,8 +1547,18 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
             )
             .map_err(Into::into);
         }
-        Command::Backup { archive } => {
-            return local_ops::backup(&data_dir, &archive).map_err(Into::into);
+        Command::Backup { archive, account } => {
+            // H012: a per-account backup is one account's bundle, so it is
+            // the same artefact the move procedure carries.
+            if let Some(account) = account {
+                return backup_one_account(&data_dir, &config_dir, &archive, &account).await;
+            }
+            local_ops::backup(&data_dir, &archive)
+                .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+            // A whole-installation backup covers every account, so every
+            // account's restore point moves forward.
+            record_installation_backup(&data_dir, &config_dir).await?;
+            return Ok(());
         }
         Command::Restore { archive } => {
             let rollback = local_ops::restore(&archive, &data_dir)?;
@@ -1320,6 +1578,9 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
             }
             return migrate_accounts(&data_dir, &config_dir).await;
         }
+        Command::Account { action } => {
+            return run_account_command(&action, &data_dir, &config_dir).await;
+        }
         Command::Control { action } => {
             return match action {
                 ControlAction::MigrateToPostgres { dsn, flip } => {
@@ -1337,7 +1598,20 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
             }
             .map_err(Into::into);
         }
-        Command::Serve => {}
+        Command::Serve => {
+            // H012: a router serves none of the content. It forwards each
+            // request to the node that owns the account, so it never opens an
+            // account database.
+            if options.role == ServeRole::Router {
+                return run_router(
+                    &options,
+                    &data_dir,
+                    &config_dir,
+                    public_config.expect("serve resolves hosted configuration"),
+                )
+                .await;
+            }
+        }
     }
     let public_config = public_config.expect("serve resolves hosted configuration");
     let addr = public_config.bind;
@@ -1419,6 +1693,52 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     drop(_attachment_lock);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
+    // H012: this process's place in the cluster. The node registers itself in
+    // the shared control plane, and its heartbeat is what tells a router the
+    // node is still there.
+    let node_id = options
+        .node_id
+        .clone()
+        .unwrap_or_else(|| "local".to_string());
+    let node_endpoint = options
+        .node_endpoint
+        .clone()
+        .unwrap_or_else(|| format!("http://{bound}"));
+    let identity =
+        node_agent::NodeIdentity::new(node_id.clone(), node_endpoint, env!("CARGO_PKG_VERSION"));
+    let node = node_agent::NodeAgent::new(
+        control.clone(),
+        identity.clone(),
+        Arc::new(node_agent::NoCapacity),
+        accounts::registry::MAX_OPEN_ACCOUNTS as i64,
+        configured_rate_limits.max_sse_streams_per_account as i64,
+    );
+    let node_generation = node
+        .register()
+        .await
+        .map_err(|error| format!("the node could not be registered: {error}"))?;
+    tracing::info!(
+        node_id = %node_id,
+        generation = node_generation,
+        role = options.role.as_str(),
+        "the node registered in the control plane"
+    );
+    // The heartbeat is what tells a router the node is still there. It runs
+    // until the process stops.
+    let node_shutdown = tokio_util::sync::CancellationToken::new();
+    let heartbeat = node.spawn_heartbeat(node_shutdown.clone());
+    // Single-host mode is the degenerate case of the topology: every account
+    // this installation owns is placed on this node, so the router's answer
+    // for every account is this process.
+    if options.role == ServeRole::Single {
+        for account in control.list_accounts().await? {
+            if control.placement_for(&account.id).await?.is_none() {
+                control
+                    .place_account(&account.id, &node_id, None, now_ms())
+                    .await?;
+            }
+        }
+    }
     // `SocketAddr` Display brackets IPv6, so the Host header and Origin checks
     // agree with a browser for both `127.0.0.1` and `[::1]` binds.
     let allowed_host: Arc<str> = bound.to_string().into();
@@ -1478,6 +1798,17 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     // so a killed node is the only way one can be left behind.
     state.auth.shared_limits.spawn_lease_heartbeat();
     state.auth.accounts = Some(registry.clone());
+    state.node_identity = Some(node.identity().clone());
+    // H012: a content node in a cluster refuses a request for an account it
+    // does not own, and it refuses it before the account database is opened.
+    // Single-host mode keeps serving every account it owns, so the guard
+    // stays absent there.
+    if options.role == ServeRole::Content {
+        state.auth.placement = Some(Arc::new(node_agent::PlacementGuard::new(
+            control.clone(),
+            node_id.clone(),
+        )));
+    }
     // H004: a crash between a global provider's metadata write and its
     // private catalog write leaves a pending journal. It is replayed here,
     // before any request is served, so the pair is never half-written.
@@ -1554,6 +1885,13 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         ))
         .await?;
     shutdown_signal().await;
+    // H012: the node stops accepting new accounts before it stops serving
+    // the ones it owns. The router sees the drain and stops placing.
+    if let Err(error) = node.drain().await {
+        tracing::warn!(error = %error, "the node could not be marked as draining");
+    }
+    node_shutdown.cancel();
+    let _ = heartbeat.await;
     // Stop accepting first, then settle/cancel helpers while the server drains.
     handle.shutdown();
     // H005: an in-flight run is a detached task, so the process would
@@ -1981,6 +2319,31 @@ fn app(state: AppState) -> Router {
         .route(
             "/api/v1/admin/accounts/{id}/sessions",
             delete(admin::revoke_account_sessions),
+        )
+        // H012: the placement API. It reads the node registry and the
+        // placement table and never opens an account database.
+        .route("/api/v1/admin/nodes", get(placement_admin::list_nodes))
+        .route(
+            "/api/v1/admin/nodes/{id}/state",
+            post(placement_admin::set_node_state),
+        )
+        .route(
+            "/api/v1/admin/nodes/{id}/drain",
+            post(placement_admin::drain_node),
+        )
+        .route(
+            "/api/v1/admin/placements",
+            get(placement_admin::list_placements),
+        )
+        .route(
+            "/api/v1/admin/accounts/{id}/placement",
+            post(placement_admin::move_account),
+        )
+        // H012: the backup freshness report. It says which accounts have a
+        // recent bundle and which would be lost by a node failure today.
+        .route(
+            "/api/v1/admin/backups",
+            get(backup_freshness::backup_freshness),
         )
         .route(
             "/api/v1/admin/roles",
@@ -7079,6 +7442,31 @@ async fn readyz(state: AppState) -> Response {
             lagging: 0,
             unknown: account_count,
         });
+    // H012: a content node reports its own place in the cluster: which
+    // node it is, how many accounts it owns and when it last reported alive.
+    // A router owns no account, so it reports no node.
+    let node = match state.node_identity.as_ref() {
+        Some(identity) => match state.auth.control.node_by_id(&identity.node_id).await {
+            Ok(Some(node)) => {
+                let placement_count = state
+                    .auth
+                    .control
+                    .placements_by_node(&identity.node_id)
+                    .await
+                    .map(|placements| placements.len() as i64)
+                    .unwrap_or(0);
+                Some(hosting::NodeReadiness {
+                    node_id: node.node_id,
+                    state: node.state,
+                    placement_count,
+                    heartbeat_at_ms: node.heartbeat_at_ms,
+                    generation: node.generation,
+                })
+            }
+            _ => None,
+        },
+        None => None,
+    };
     let payload = hosting::readiness_payload(
         schema_version,
         account_count,
@@ -7090,6 +7478,7 @@ async fn readyz(state: AppState) -> Response {
         },
         backend.as_str(),
         Some(control_round_trip_ms),
+        node,
     );
     if migration_state == hosting::MigrationState::Current {
         Json(payload).into_response()
@@ -24700,6 +25089,8 @@ enum Command {
     Doctor,
     Backup {
         archive: PathBuf,
+        /// H012: the one account to back up, when the operator names one.
+        account: Option<String>,
     },
     Restore {
         archive: PathBuf,
@@ -24712,6 +25103,70 @@ enum Command {
     Control {
         action: ControlAction,
     },
+    /// H012: the account-level operations of a clustered install.
+    Account {
+        action: AccountAction,
+    },
+}
+
+/// H012: the role this process plays in the cluster.
+///
+/// The default is a single process that serves every account it owns, which
+/// is the shape the shipped installation has always had. A content node
+/// serves only the accounts placed on it, and a router serves none of them:
+/// it forwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServeRole {
+    /// One process serves the content and answers for every account it owns.
+    Single,
+    /// A content node: it owns accounts and refuses the ones it does not.
+    Content,
+    /// A stateless router: it resolves the session and forwards by account.
+    Router,
+}
+
+impl ServeRole {
+    /// The role a flag names.
+    fn parse(value: &str) -> Result<Self, &'static str> {
+        match value {
+            "single" => Ok(Self::Single),
+            "content" => Ok(Self::Content),
+            "router" => Ok(Self::Router),
+            _ => Err("--role accepts single, content or router"),
+        }
+    }
+
+    /// The role's name, for the log and the readiness answer.
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Content => "content",
+            Self::Router => "router",
+        }
+    }
+}
+
+/// H012: the account-level operations an operator can run.
+enum AccountAction {
+    /// Export one account into a bundle with a hash manifest.
+    ///
+    /// The target node is named because the export is the first step of a
+    /// move: the account is quiesced before its bytes are read, so the
+    /// bundle is a consistent snapshot rather than a torn one.
+    Export {
+        account: String,
+        out: PathBuf,
+        node: String,
+    },
+    /// Import one bundle and verify every hash before writing anything.
+    Import {
+        bundle: PathBuf,
+        account: Option<String>,
+    },
+    /// Place one account on a node.
+    Place { account: String, node: String },
+    /// List the nodes and the placement of every account.
+    List,
 }
 
 /// The control-plane operations an operator can run.
@@ -24731,11 +25186,17 @@ struct CliOptions {
     widget_port: Option<String>,
     data_dir: Option<PathBuf>,
     config_dir: Option<PathBuf>,
+    /// H012: the role this process plays.
+    role: ServeRole,
+    /// H012: the node id this process claims in the shared control plane.
+    node_id: Option<String>,
+    /// H012: the address other nodes reach this process on.
+    node_endpoint: Option<String>,
 }
 
 fn print_help() {
     println!(
-        "Usage:\n  eggui serve [--config PATH] [--bind IP:PORT] [--public-url https://host[:port]] [--trust-proxy] [--widget-port PORT] [--data-dir PATH] [--config-dir PATH]\n  eggui doctor [--config PATH] [--bind IP:PORT] [--public-url https://host[:port]] [--trust-proxy] [--data-dir PATH] [--config-dir PATH]\n  eggui backup ARCHIVE.tar.gz [--data-dir PATH]\n  eggui restore ARCHIVE.tar.gz [--data-dir PATH]\n  eggui migrate --accounts all [--data-dir PATH] [--config-dir PATH]\n  eggui control migrate --to postgres [--dsn DSN] [--flip] [--data-dir PATH] [--config-dir PATH]\n  eggui control rollback-check [--receipt PATH] [--data-dir PATH]\n\nRemote binds require an HTTPS public URL and --trust-proxy; EggUI does not terminate TLS. EGGUI_BIND, EGGUI_PUBLIC_URL and EGGUI_TRUST_PROXY are overridden by CLI, which overrides the config file. The widget sandbox defaults to app port + 1 and can be set with --widget-port or EGGUI_WIDGET_PORT. CLI paths override EGGUI_DATA_DIR/EGGUI_CONFIG_DIR, which override XDG defaults."
+        "Usage:\n  eggui serve [--config PATH] [--bind IP:PORT] [--public-url https://host[:port]] [--trust-proxy] [--widget-port PORT] [--data-dir PATH] [--config-dir PATH] [--role single|content|router] [--node-id ID] [--endpoint URL]\n  eggui doctor [--config PATH] [--bind IP:PORT] [--public-url https://host[:port]] [--trust-proxy] [--data-dir PATH] [--config-dir PATH]\n  eggui backup ARCHIVE.tar.gz [--data-dir PATH]\n  eggui backup --account ID --out BUNDLE.tar.gz [--data-dir PATH]\n  eggui restore ARCHIVE.tar.gz [--data-dir PATH]\n  eggui migrate --accounts all [--data-dir PATH] [--config-dir PATH]\n  eggui control migrate --to postgres [--dsn DSN] [--flip] [--data-dir PATH] [--config-dir PATH]\n  eggui control rollback-check [--receipt PATH] [--data-dir PATH]\n  eggui account export --account ID --out BUNDLE.tar.gz [--data-dir PATH] [--config-dir PATH]\n  eggui account import --bundle BUNDLE.tar.gz [--account ID] [--data-dir PATH] [--config-dir PATH]\n  eggui account place --account ID --node NODE [--data-dir PATH] [--config-dir PATH]\n  eggui account list [--data-dir PATH] [--config-dir PATH]\n\nThe serve role selects what the process is: single (the default) serves every account it owns, content serves only the accounts placed on this node, and router serves none of them and forwards each request to the node that owns the account. Remote binds require an HTTPS public URL and --trust-proxy; EggUI does not terminate TLS. EGGUI_BIND, EGGUI_PUBLIC_URL and EGGUI_TRUST_PROXY are overridden by CLI, which overrides the config file. The widget sandbox defaults to app port + 1 and can be set with --widget-port or EGGUI_WIDGET_PORT. CLI paths override EGGUI_DATA_DIR/EGGUI_CONFIG_DIR, which override XDG defaults."
     );
 }
 
@@ -24774,7 +25235,11 @@ fn config_directory(override_path: Option<&Path>) -> PathBuf {
 fn takes_config_dir(command: &Command) -> bool {
     matches!(
         command,
-        Command::Serve | Command::Doctor | Command::Migrate { .. } | Command::Control { .. }
+        Command::Serve
+            | Command::Doctor
+            | Command::Migrate { .. }
+            | Command::Control { .. }
+            | Command::Account { .. }
     )
 }
 
@@ -24793,6 +25258,7 @@ fn parse_cli(arguments: &[String]) -> Result<CliOptions, &'static str> {
             index = 1;
             Command::Backup {
                 archive: PathBuf::new(),
+                account: None,
             }
         }
         Some("restore") => {
@@ -24820,9 +25286,37 @@ fn parse_cli(arguments: &[String]) -> Result<CliOptions, &'static str> {
                 _ => return Err("control expects `migrate` or `rollback-check`"),
             }
         }
+        Some("account") => {
+            index = 2;
+            match arguments.get(1).map(String::as_str) {
+                Some("export") => Command::Account {
+                    action: AccountAction::Export {
+                        account: String::new(),
+                        out: PathBuf::new(),
+                        node: String::new(),
+                    },
+                },
+                Some("import") => Command::Account {
+                    action: AccountAction::Import {
+                        bundle: PathBuf::new(),
+                        account: None,
+                    },
+                },
+                Some("place") => Command::Account {
+                    action: AccountAction::Place {
+                        account: String::new(),
+                        node: String::new(),
+                    },
+                },
+                Some("list") => Command::Account {
+                    action: AccountAction::List,
+                },
+                _ => return Err("account expects `export`, `import`, `place` or `list`"),
+            }
+        }
         Some(value) if !value.starts_with('-') => {
             return Err(
-                "expected `serve`, `doctor`, `backup`, `restore`, `migrate`, `control`, or `--help`",
+                "expected `serve`, `doctor`, `backup`, `restore`, `migrate`, `control`, `account`, or `--help`",
             );
         }
         _ => Command::Serve,
@@ -24836,24 +25330,36 @@ fn parse_cli(arguments: &[String]) -> Result<CliOptions, &'static str> {
         widget_port: None,
         data_dir: None,
         config_dir: None,
+        role: ServeRole::Single,
+        node_id: None,
+        node_endpoint: None,
     };
     if matches!(
         options.command,
         Command::Backup { .. } | Command::Restore { .. }
     ) {
-        let value = arguments
-            .get(index)
-            .ok_or("backup and restore require an archive path")?;
-        if value.starts_with('-') {
-            return Err("backup and restore require an archive path");
+        // A per-account backup names its bundle with --out, so the archive
+        // path is optional in that case.
+        let per_account = matches!(options.command, Command::Backup { .. })
+            && arguments.iter().any(|value| value == "--account");
+        if !per_account {
+            let value = arguments
+                .get(index)
+                .ok_or("backup and restore require an archive path")?;
+            if value.starts_with('-') {
+                return Err("backup and restore require an archive path");
+            }
+            let archive = PathBuf::from(value);
+            options.command = if matches!(options.command, Command::Backup { .. }) {
+                Command::Backup {
+                    archive,
+                    account: None,
+                }
+            } else {
+                Command::Restore { archive }
+            };
+            index += 1;
         }
-        let archive = PathBuf::from(value);
-        options.command = if matches!(options.command, Command::Backup { .. }) {
-            Command::Backup { archive }
-        } else {
-            Command::Restore { archive }
-        };
-        index += 1;
     }
     while index < arguments.len() {
         let flag = arguments[index].as_str();
@@ -24915,6 +25421,72 @@ fn parse_cli(arguments: &[String]) -> Result<CliOptions, &'static str> {
                     receipt.replace(PathBuf::from(value));
                 } else {
                     return Err("--receipt belongs to control rollback-check");
+                }
+            }
+            "--role" if matches!(options.command, Command::Serve) => {
+                options.role = ServeRole::parse(value)?;
+            }
+            "--node-id" if matches!(options.command, Command::Serve) => {
+                options.node_id = Some(value.clone())
+            }
+            "--endpoint" if matches!(options.command, Command::Serve) => {
+                options.node_endpoint = Some(value.clone())
+            }
+            "--account"
+                if matches!(
+                    options.command,
+                    Command::Backup { .. } | Command::Account { .. }
+                ) =>
+            {
+                let account = value.clone();
+                match &mut options.command {
+                    Command::Backup { account: slot, .. } => *slot = Some(account),
+                    Command::Account { action } => match action {
+                        AccountAction::Export { account: slot, .. } => *slot = account,
+                        AccountAction::Import { account: slot, .. } => *slot = Some(account),
+                        AccountAction::Place { account: slot, .. } => *slot = account,
+                        AccountAction::List => {
+                            return Err("--account belongs to account export, import or place");
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            "--out"
+                if matches!(
+                    options.command,
+                    Command::Backup { .. } | Command::Account { .. }
+                ) =>
+            {
+                let out = PathBuf::from(value);
+                match &mut options.command {
+                    Command::Backup { archive, .. } => *archive = out,
+                    Command::Account { action } => match action {
+                        AccountAction::Export { out: slot, .. } => *slot = out,
+                        _ => return Err("--out belongs to account export"),
+                    },
+                    _ => {}
+                }
+            }
+            "--bundle" if matches!(options.command, Command::Account { .. }) => {
+                let bundle = PathBuf::from(value);
+                match &mut options.command {
+                    Command::Account { action } => match action {
+                        AccountAction::Import { bundle: slot, .. } => *slot = bundle,
+                        _ => return Err("--bundle belongs to account import"),
+                    },
+                    _ => {}
+                }
+            }
+            "--node" if matches!(options.command, Command::Account { .. }) => {
+                let node = value.clone();
+                match &mut options.command {
+                    Command::Account { action } => match action {
+                        AccountAction::Place { node: slot, .. } => *slot = node,
+                        AccountAction::Export { node: slot, .. } => *slot = node,
+                        _ => return Err("--node belongs to account export or place"),
+                    },
+                    _ => {}
                 }
             }
             "--data-dir" => options.data_dir = Some(PathBuf::from(value)),
@@ -33173,7 +33745,7 @@ Body text.
         ])
         .unwrap();
         assert!(
-            matches!(backup.command, Command::Backup { archive } if archive == PathBuf::from("safe.tar.gz"))
+            matches!(backup.command, Command::Backup { archive, .. } if archive == PathBuf::from("safe.tar.gz"))
         );
         assert_eq!(backup.data_dir, Some(PathBuf::from("./private")));
         let restore = parse_cli(&["restore".into(), "safe.tar.gz".into()]).unwrap();

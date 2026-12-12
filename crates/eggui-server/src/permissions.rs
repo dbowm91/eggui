@@ -171,6 +171,33 @@ const ROUTE_POLICY_TABLE: &[RouteRule] = &[
         prefix: "/api/v1/admin/quotas/",
         policy: need(Permission::ProvidersGlobalWrite),
     },
+    // H012: the placement surface. Reading the topology is a server
+    // read; changing it is a server management.
+    RouteRule {
+        method: Some("GET"),
+        prefix: "/api/v1/admin/nodes",
+        policy: need(Permission::ServerRead),
+    },
+    RouteRule {
+        method: Some("POST"),
+        prefix: "/api/v1/admin/nodes/",
+        policy: need(Permission::ServerManage),
+    },
+    RouteRule {
+        method: Some("GET"),
+        prefix: "/api/v1/admin/placements",
+        policy: need(Permission::ServerRead),
+    },
+    RouteRule {
+        method: Some("GET"),
+        prefix: "/api/v1/admin/backups",
+        policy: need(Permission::ServerRead),
+    },
+    RouteRule {
+        method: Some("POST"),
+        prefix: "/api/v1/admin/accounts/",
+        policy: need(Permission::ServerManage),
+    },
     RouteRule {
         method: Some("GET"),
         prefix: "/api/v1/admin/accounts",
