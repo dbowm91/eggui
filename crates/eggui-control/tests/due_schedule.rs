@@ -128,6 +128,9 @@ async fn one_due_row_among_two_hundred_accounts_is_the_only_one_claimed() {
             .await
             .unwrap();
     }
+    // The number the closure record quotes: one indexed query over 200 accounts,
+    // most of them parked, returns exactly the due row.
+    let started = std::time::Instant::now();
     let due = store
         .claim_due_schedules(
             vec!["tasks".into()],
@@ -138,6 +141,12 @@ async fn one_due_row_among_two_hundred_accounts_is_the_only_one_claimed() {
         )
         .await
         .unwrap();
+    let elapsed = started.elapsed();
+    eprintln!(
+        "due query over 200 accounts: {} row(s) in {:.3} ms",
+        due.len(),
+        elapsed.as_secs_f64() * 1000.0
+    );
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].account_id, "id-bulk000");
 

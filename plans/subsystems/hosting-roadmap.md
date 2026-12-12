@@ -18,8 +18,8 @@ than claimed as green.
 
 A scale line H006–H015 was planned on 2026-12-11 from the
 [capacity review](../research/2026-12-11-multi-tenant-capacity-and-scaling.md):
-H006–H010 cover measurement and the single-node hot paths. H006, H007, H008 and H010 are
-**conditionally closed** (2026-12-11) with closure records; H009 is **ready**;
+H006–H010 cover measurement and the single-node hot paths. H006, H007, H008, H009 and
+H010 are **conditionally closed** (2026-12-11 and 2026-12-12) with closure records;
 H011–H015 are **blocked** on the ADRs named in their plans (control storage,
 placement, object storage and content-plane HA). All four are now **drafted and
 proposed**, not accepted: [ADR-0045](../adrs/ADR-0045-account-placement-routing-and-node-lifecycle.md),
@@ -137,8 +137,8 @@ Hard: H001 and H002 closed. See
 [H005](../implementation/hosting/005-hosted-daemon-and-remote-access.md) and the
 [closure record](../closure/hosting/005-status.md).
 
-**H006 — Capacity instrumentation and the load harness** (observability; **ready**,
-2026-12-11). A bounded metric registry with a closed label set and an administrator-only
+**H006 — Capacity instrumentation and the load harness** (observability;
+**conditionally closed**, 2026-12-11). A bounded metric registry with a closed label set and an administrator-only
 Prometheus text route; a load harness with an embedded mock provider and four scenarios
 (idle, stream, replay, CRUD); and the baseline report every later plan is judged against.
 No schema, no external dependency. See
@@ -169,10 +169,16 @@ See [H008](../implementation/hosting/008-event-journal-coalescing-and-batched-re
 and the [closure record](../closure/hosting/008-status.md).
 
 **H009 — Due-work scheduling and account schema inventory** (scheduling and upgrades;
-**ready**). Control schema 5: an `account_schedule` index with leases, so a worker tick
-costs the work that is due rather than the number of accounts; per-account content-schema
-visibility in `readyz`, `doctor` and a migration sweeper. See
-[H009](../implementation/hosting/009-due-work-scheduling-and-account-schema-inventory.md).
+**conditionally closed**, 2026-12-12). Control schema 5: an `account_schedule` index with
+leases, so a worker tick costs the work that is due rather than the number of accounts.
+The five ticking loops read it, producers pull a row forward when a task, a wake or an
+extraction is created, and a seeding pass keeps an account that predates the index from
+being stranded. Content-schema visibility reaches `readyz`, `doctor` and
+`eggui migrate --accounts all`. The due query returns **one row among 200 accounts in
+0.66–0.71 ms**, so a tick opens one runtime, but the end-to-end tick duration was **not
+measured**, so no later plan may quote one. See
+[H009](../implementation/hosting/009-due-work-scheduling-and-account-schema-inventory.md)
+and the [closure record](../closure/hosting/009-status.md).
 
 **H010 — Static asset delivery** (web delivery; **conditionally closed**, 2026-12-11).
 Delivered immutable caching for hashed assets, revalidation for the entry document, gzip

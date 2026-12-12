@@ -153,12 +153,32 @@ and `Retry-After`. Editable bounds are 1–60000 requests/minute, bursts
 1–10000, and 1–128 streams.
 
 GET /api/v1/healthz remains a minimal public liveness endpoint. Public
-GET /api/v1/readyz reports control schema version, aggregate account count, and
-migration state without account details. `eggui doctor` checks hosted bind and
+GET /api/v1/readyz reports control schema version, aggregate account count,
+migration state, and content-schema counts (current, lagging, unknown) without
+account details. A count of accounts whose content database has not been opened
+since an upgrade is not a failure: `eggui migrate --accounts all` opens every
+account, runs its migrations and updates the inventory, and `eggui doctor` names
+the lagging accounts. `eggui doctor` checks hosted bind and
 public-URL consistency, proxy trust, bootstrap-password state, control schema
 and account count, data/config directory permissions, server-lock availability,
 disk headroom, and the existing open-runtime/descriptor bound, alongside its
 local storage and provider checks. Doctor output names remedies for failures.
+
+## Due-work index
+
+Control schema 5 adds `account_schedule`: one row per account and worker kind,
+holding the next instant at which that account has work and an expiring lease. The
+five ticking worker loops — scheduled tasks, library maintenance, memory extraction,
+memory maintenance and coding maintenance — ask it which accounts are due before
+opening a runtime, so a tick costs the work that is due rather than the number of
+accounts on the host. A row is claimed under a 60-second lease, so a second loop or a
+second process waits for the lease instead of running the same account twice; the
+lease is what H013's worker fleet will rely on. Producers pull a row forward when a
+task, a bot wake or an extraction job is created. A loop never advances a row by more
+than 60 seconds of safety slack, so a producer the binary does not know about costs a
+minute of latency rather than a lost occurrence. The table lives in the control
+database, because content is per account and the control plane is the only shared
+state; H011 ports it to Postgres without changing its shape.
 
 ## Not delivered
 
