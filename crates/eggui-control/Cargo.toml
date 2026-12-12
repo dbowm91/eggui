@@ -13,6 +13,7 @@ rusqlite = { version = "0.37", features = ["bundled", "functions"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres"] }
 tokio.workspace = true
 uuid = { version = "1", features = ["v4"] }
 

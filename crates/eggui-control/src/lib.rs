@@ -6,8 +6,10 @@
 //! backup never carries credentials and a control-plane change never has to
 //! migrate 91 content tables.
 
+pub mod config;
 pub mod password;
 pub mod provider_access;
+pub use config::{ControlBackend, ControlConfig};
 mod role_audit;
 pub mod token;
 
@@ -17,7 +19,7 @@ use rusqlite::{Connection, OptionalExtension};
 use tokio::task;
 
 /// The control schema version this binary understands.
-pub const CONTROL_SCHEMA_VERSION: i64 = 5;
+pub const CONTROL_SCHEMA_VERSION: i64 = 6;
 
 /// The maximum number of live sessions one account may hold.
 pub const MAX_SESSIONS_PER_ACCOUNT: usize = 10;
@@ -1019,6 +1021,11 @@ fn initialize_for_version(path: &Path, supported_version: i64) -> Result<(), Con
                 .execute_batch(include_str!("../migrations/0005_control.sql"))
                 .map_err(|error| ControlError(format!("Control migration failed: {error}")))?;
         }
+        if version < 6 && supported_version >= 6 {
+            transaction
+                .execute_batch(include_str!("../migrations/0006_control.sql"))
+                .map_err(|error| ControlError(format!("Control migration failed: {error}")))?;
+        }
         transaction.commit().map_err(|error| {
             ControlError(format!("Cannot commit the control migration: {error}"))
         })?;
@@ -1436,6 +1443,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn schema_six_creates_the_epoch_lease_and_bucket_tables() {
+        let (store, _directory) = store().await;
+        let connection = Connection::open(store.path()).unwrap();
+        let epoch: i64 = connection
+            .query_row("SELECT epoch FROM session_epoch WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(epoch, 0, "a fresh control plane starts at epoch zero");
+        for table in ["stream_leases", "rate_buckets"] {
+            let found: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    [table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, 1, "schema 6 should create {table}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_newer_control_database_is_refused() {
         let (store, directory) = store().await;
         drop(store);
@@ -1447,8 +1476,8 @@ mod tests {
         drop(connection);
         let refused = ControlStore::open(path).await.unwrap_err();
         assert!(refused.to_string().contains("newer"));
-        assert!(refused.to_string().contains("schema version 6"));
-        assert!(refused.to_string().contains("supports up to 5"));
+        assert!(refused.to_string().contains("schema version 7"));
+        assert!(refused.to_string().contains("supports up to 6"));
     }
 
     #[tokio::test]
@@ -1503,7 +1532,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, CONTROL_SCHEMA_VERSION);
         let sessions: i64 = connection
             .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
             .unwrap();
@@ -1764,12 +1793,12 @@ mod tests {
     }
 
     #[test]
-    fn schema_five_is_refused_by_a_version_two_binary() {
+    fn schema_six_is_refused_by_a_version_two_binary() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("control.sqlite3");
         let _store = ControlStore::open_sync(path.clone()).unwrap();
         let refused = initialize_for_version(&path, 2).unwrap_err();
-        assert!(refused.to_string().contains("schema version 5"));
+        assert!(refused.to_string().contains("schema version 6"));
         assert!(refused.to_string().contains("supports up to 2"));
     }
 

@@ -479,7 +479,7 @@ mod tests {
             .insert_account(&account("account-b", "user", "user", 1))
             .await
             .unwrap();
-        assert_eq!(CONTROL_SCHEMA_VERSION, 5);
+        assert_eq!(CONTROL_SCHEMA_VERSION, 6);
         (directory, store)
     }
 
@@ -641,14 +641,14 @@ mod tests {
     }
 
     #[test]
-    fn schema_five_has_provider_tables_and_keeps_builtin_role_permissions() {
+    fn schema_six_has_provider_tables_and_keeps_builtin_role_permissions() {
         let directory = tempfile::tempdir().unwrap();
         let store = ControlStore::open_sync(directory.path().join("control.sqlite3")).unwrap();
         let connection = rusqlite::Connection::open(store.path()).unwrap();
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, CONTROL_SCHEMA_VERSION);
         for table in ["global_providers", "provider_grants", "account_quotas"] {
             let exists: bool = connection
                 .query_row(
