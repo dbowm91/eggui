@@ -1199,6 +1199,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// updated for each one. It prints the schema version before and after per
 /// account, by username, and never reads conversation content.
 async fn migrate_accounts(data_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    // The sweep opens every account database, so it must not run beside a
+    // server that owns the same directory. It takes the lock serve takes, so a
+    // live server means refuse rather than race.
+    std::fs::create_dir_all(data_dir)?;
+    let data_lock = local_ops::server_lock(data_dir)
+        .map_err(|_| "data_dir_in_use: the data directory could not be locked.")?;
+    data_lock.try_lock_exclusive().map_err(
+        |_| "data_dir_in_use: stop the server before running eggui migrate --accounts all.",
+    )?;
     let control = Arc::new(ControlStore::open(data_dir.join("control.sqlite3")).await?);
     let registry = accounts::AccountRegistry::new(control.clone(), data_dir.to_path_buf());
     let accounts = control.list_accounts().await?;
@@ -15965,6 +15974,9 @@ async fn handle_schedule_task(
     match created {
         Ok(task) => {
             tools.task_created = true;
+            // H009: the model scheduled a task from inside a run, so the due
+            // index has to learn the occurrence like any other producer.
+            state.reschedule_tasks().await;
             let local_next = schedule::format_local(
                 schedule_state.next_run_at_ms.unwrap_or_default(),
                 &task.timezone,

@@ -1233,6 +1233,9 @@ pub(crate) async fn schedule_page_refresh(
             .await;
     }
     state.workspace_notify.notify_waiters();
+    // H009: a page-refresh schedule is a task schedule, so the loop must see the
+    // occurrence. The create-then-run path is already covered by run_now.
+    state.reschedule_tasks().await;
     (
         StatusCode::CREATED,
         Json(eggui_core::client_api_dtos::PageScheduleResult { task_id }),
