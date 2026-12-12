@@ -1,8 +1,7 @@
 # H011 — Shared control plane and distributed limits
 
-Status: **blocked on H009 closure** (2026-12-12). ADR-0046 was accepted by owner
-decision, so the storage decision is made, but this plan's second hard dependency, H009
-closed unconditionally, is not met
+Status: **ready** (2026-12-12). Both hard dependencies are met: ADR-0046 was accepted
+by owner decision, and H009 closed on 2026-12-12 with a measured tick
 ([closure record](../../closure/hosting/009-status.md)). Planning only; no code, schema
 or deployment change is implemented. Baseline `a8d7a8d`.
 

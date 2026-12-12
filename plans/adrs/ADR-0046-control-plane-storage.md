@@ -2,9 +2,9 @@
 
 Status: **accepted**, 2026-12-12 by owner decision. It is the control-storage
 decision [H011](../implementation/hosting/011-shared-control-plane-and-distributed-limits.md)
-needed. H011 stays blocked on H009's unconditional closure
-([closure record](../closure/hosting/009-status.md)), so acceptance removes the ADR
-blocker, not the milestone's;
+needed. Acceptance removed the ADR blocker rather than the milestone's, and the
+milestone's second dependency is now met as well: H009 closed on 2026-12-12
+([closure record](../closure/hosting/009-status.md)), so H011 is **ready**.
 [ADR-0045](ADR-0045-account-placement-routing-and-node-lifecycle.md) depends on it.
 
 Related: [ADR-0043](ADR-0043-tenant-isolation-control-plane-and-per-account-data.md)

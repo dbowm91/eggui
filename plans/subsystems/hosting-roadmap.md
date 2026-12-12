@@ -18,15 +18,17 @@ than claimed as green.
 
 A scale line H006–H015 was planned on 2026-12-11 from the
 [capacity review](../research/2026-12-11-multi-tenant-capacity-and-scaling.md):
-H006–H010 cover measurement and the single-node hot paths. H006, H007, H008, H009 and
-H010 are **conditionally closed** (2026-12-11 and 2026-12-12) with closure records;
-H011–H015 remain **blocked**, but no longer on their ADRs: the owner accepted all four
+H006–H010 cover measurement and the single-node hot paths. H006, H007, H008 and H010 are
+**conditionally closed** (2026-12-11 and 2026-12-12) with closure records, and **H009 is
+closed** (2026-12-12): a tick over 200 accounts opens one runtime in 1.30 ms against
+1.67 ms at one account. H011 is therefore **ready**; H012–H015 remain **blocked**, but
+not on their ADRs: the owner accepted all four
 on 2026-12-12 — [ADR-0045](../adrs/ADR-0045-account-placement-routing-and-node-lifecycle.md),
 [ADR-0046](../adrs/ADR-0046-control-plane-storage.md),
 [ADR-0047](../adrs/ADR-0047-attachment-object-storage.md) and
 [ADR-0048](../adrs/ADR-0048-content-plane-high-availability-criteria.md). What remains
-is the dependency chain: H011 also needs H009 closed unconditionally, and H012–H015 sit
-behind H011. No capacity figure in that review is measured; H006 exists to replace it.
+is the dependency chain: H012–H015 sit behind H011. No capacity figure in that review is
+measured; H006 exists to replace it.
 
 Baseline `7c58094` plus the uncommitted Integration M019 working tree.
 
@@ -168,14 +170,18 @@ See [H008](../implementation/hosting/008-event-journal-coalescing-and-batched-re
 and the [closure record](../closure/hosting/008-status.md).
 
 **H009 — Due-work scheduling and account schema inventory** (scheduling and upgrades;
-**conditionally closed**, 2026-12-12). Control schema 5: an `account_schedule` index with
+**closed**, 2026-12-12). Control schema 5: an `account_schedule` index with
 leases, so a worker tick costs the work that is due rather than the number of accounts.
 The five ticking loops read it, producers pull a row forward when a task, a wake or an
 extraction is created, and a seeding pass keeps an account that predates the index from
 being stranded. Content-schema visibility reaches `readyz`, `doctor` and
 `eggui migrate --accounts all`. The due query returns **one row among 200 accounts in
-0.66–0.71 ms**, so a tick opens one runtime, but the end-to-end tick duration was **not
-measured**, so no later plan may quote one. See
+0.66–0.71 ms**, and a tick over those accounts opens **one** runtime in **1.30 ms** warm
+against **1.67 ms** for one account, inside the plan's 20% bound. Closing the record
+found and fixed four defects: the admin account-create route left a new account with no
+schedule row, the tick re-read every account to resolve a claim it had already made, the
+due counter counted visits rather than due rows, and the content-schema write repeated on
+every open. See
 [H009](../implementation/hosting/009-due-work-scheduling-and-account-schema-inventory.md)
 and the [closure record](../closure/hosting/009-status.md).
 
@@ -194,7 +200,7 @@ See
 [closure record](../closure/hosting/010-status.md).
 
 **H011 — Shared control plane and distributed limits** (control-plane storage;
-**blocked on H009's unconditional closure; ADR-0046 accepted 2026-12-12**). A Postgres control store behind the
+**ready**; H009 closed 2026-12-12 and ADR-0046 accepted 2026-12-12). A Postgres control store behind the
 existing contract, a session cache with a 30-second revocation bound, shared token
 buckets and SSE leases. Control schema 6. The SQLite single-host backend remains. See
 [H011](../implementation/hosting/011-shared-control-plane-and-distributed-limits.md).
@@ -205,8 +211,8 @@ quiesced account moves with hash verification, and per-account backups. Control 
 7. Automatic failover is not delivered; a lost node is restored. See
 [H012](../implementation/hosting/012-account-placement-routing-and-node-lifecycle.md).
 
-**H013 — Background worker fleet** (process topology; **blocked on H009, H011 and
-H012**). A durable work queue partitioned by placement node, per-account leases, drain,
+**H013 — Background worker fleet** (process topology; **blocked on H011 and H012**).
+A durable work queue partitioned by placement node, per-account leases, drain,
 backoff and an admin view; web nodes run no background work when `--no-workers` is set.
 Control schema 8. See
 [H013](../implementation/hosting/013-background-worker-fleet.md).
