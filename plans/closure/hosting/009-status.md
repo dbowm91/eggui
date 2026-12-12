@@ -4,9 +4,10 @@ Status: **closed** (2026-12-12). The schedule index, its leases, the five worker
 loops, the producers, the seeding pass and the schema inventory are implemented
 and covered by passing tests, the sweeper and `doctor` were verified end to end
 on a scratch data directory, and the tick itself is measured. A tick over 200
-accounts holding one due row opens **one** runtime and takes **1.30 ms** against
-**1.67 ms** for a one-account tick, and the cold tick that opens the account is
-within 3% of the one-account cold tick. Four defects found while closing this
+accounts holding one due row opens **one** runtime and takes **1.13–1.14 ms**
+against **1.07 ms** for a one-account tick, 6–7% above it and inside the plan's
+20% bound, and the cold tick that opens the account is 264–272 ms against
+261–284 ms. Four defects found while closing this
 record are fixed: the admin account-create route left a new account without
 schedule rows, the tick re-read every account to resolve a claim it had already
 made, the due counter counted visits rather than due rows, and the content-schema
@@ -54,20 +55,21 @@ semantics change.
 
 | Run | Cold tick | Warm tick, median of 20 | Runtimes open |
 |---|---|---|---|
-| 1 account | 286.6 ms | 1.67 ms | 1 |
-| 200 accounts | 277.9 ms | 1.30 ms | 1 |
+| 1 account | 261–284 ms | 1.07 ms | 1 |
+| 200 accounts | 264–272 ms | 1.13–1.14 ms | 1 |
 
-The cold tick is dominated by the one account's first open, which runs its 71
-content migrations, and both fixtures pay it once. The warm tick is the steady
-state of a hosted process, where the registry keeps the runtime open, and it is
-the tick where the account count could still show: it does not. The ratio is
-**0.78x** and the cold ratio is **0.97x**, both inside the 20% bound. The test
-asserts the open count and not the clock, because the suite already carries one
-load-sensitive p95 guard and a timing assertion would add a second.
+Each row is three runs on an idle machine. The cold tick is dominated by the
+one account's first open, which runs its 71 content migrations, and both fixtures
+pay it once, so their ranges overlap. The warm tick is the steady state of a
+hosted process, where the registry keeps the runtime open, and it is the tick
+where the account count could still show: it does, by **6–7%**, a ratio of
+**1.06–1.07x** against the plan's 20% bound. The test asserts the open count and
+not the clock, because the suite already carries one load-sensitive p95 guard and
+a timing assertion would add a second.
 
 | Plan | Status and evidence |
 |---|---|
-| 2. No due occurrence is lost or claimed twice; an expired lease is reclaimable in a test | **met.** `one_due_row_among_two_hundred_accounts_is_the_only_one_claimed` asserts that a second owner sees nothing while the lease stands and that an explicit release makes the row claimable again. `a_disabled_account_is_skipped_and_an_unopenable_one_is_advanced_past` adds the two failure shapes on one batch: a disabled account is never claimed, and an account whose data root is a regular file cannot be opened, so the tick advances its row by the safety window instead of releasing it and does not retry it on the next tick. The control suite covers lease expiry and the 60 s bound. |
+| 2. No due occurrence is lost or claimed twice; an expired lease is reclaimable in a test | **met.** `one_due_row_among_two_hundred_accounts_is_the_only_one_claimed` asserts that a second owner sees nothing while the lease stands and that an explicit release makes the row claimable again. `a_disabled_account_is_skipped_and_an_unopenable_one_is_advanced_past` adds the two failure shapes on one batch: a disabled account is never claimed, and an account whose data root is a regular file cannot be opened, so the tick advances its row by the safety window instead of releasing it and does not retry it on the next tick. The control suite covers lease expiry and the 60 s bound. One branch is **not** covered by a test: the one that skips an account disabled or removed between the claim and the open. Both queries carry the same active-and-not-disabled filter, so the branch needs a write to land between two statements of one tick; a sleep-based race would be flaky, and the branch is the same advance-and-continue path the unopenable account exercises. |
 | 3. Every existing scheduled-task and bot test passes unchanged | **met.** `scheduled` 20 passed and `bots` 217 passed, 3 ignored, with no existing test edited. |
 | 4. `readyz` reports content-schema lag counts; `doctor` names lagging accounts; the sweeper brings a deliberately old account to the current version | **met, verified end to end.** On a scratch data directory an account recorded at v70 was migrated to v71 by `eggui migrate --accounts all`, its data root was created, the inventory moved to 71, and `eggui doctor` printed `content schema lags this binary on 1 account(s): verify@example.test (v70); remedy: run eggui migrate --accounts all`. The on-disk check independently read v71, which shows the two surfaces are distinct: the database was current while the inventory was stale. `readyz` is covered by `readiness_contains_only_version_aggregate_count_and_migration_state`, which pins the fourth field to three counts. |
 | 5. The seeding pass is resumable and logs its progress without naming conversation content | **met at 50 accounts.** `the_seeding_pass_converges_at_scale_and_resumes_after_an_interruption` creates 50 accounts, then removes every `account_schedule` row through a second connection, which is the state an installation restored from before schema 5 is in. The pass writes all 300 rows; it then removes the rows of 17 accounts, which is what a pass that stopped early leaves behind, and the next start finishes those 17 and leaves the other 33 alone. Both runs end with `accounts_without_schedule` empty for all six kinds and a claim that returns a full 32-row batch. The log line carries a count and a literal kind and no identifier, and the pass issues no per-account read it did not have to: `accounts_without_schedule` is one query per kind. |
@@ -147,8 +149,9 @@ load-sensitive p95 guard and a timing assertion would add a second.
 ## Measured, and not measured
 
 Measured: the due query returns one row among 200 accounts in 0.66–0.71 ms; a
-tick at 200 accounts opens one runtime in 1.30 ms warm and 277.9 ms cold, against
-1.67 ms and 286.6 ms at one account; lease contention, release and advance; the
+tick at 200 accounts opens one runtime in 1.13–1.14 ms warm and 264–272 ms cold,
+against 1.07 ms and 261–284 ms at one account, three runs each; lease contention,
+release and advance; the
 seeding pass over 50 accounts including an interrupted run; the sweeper and
 `doctor` against a real control database and a real account root.
 
