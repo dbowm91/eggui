@@ -227,6 +227,32 @@ impl PostgresControl {
         .as_ref()
         .map(placement_from_row);
 
+        // A draining or unreachable node keeps the accounts it already
+        // owns but accepts no new one, so a placement that would hand it
+        // another account is refused here rather than at the router.
+        if !current
+            .as_ref()
+            .is_some_and(|placement| placement.node_id == node_id)
+        {
+            let node_state: Option<String> =
+                sqlx::query_scalar("SELECT state FROM nodes WHERE node_id=$1")
+                    .bind(node_id)
+                    .fetch_optional(&mut *transaction)
+                    .await?;
+            match node_state.as_deref() {
+                None => {
+                    return Err(ControlError(format!(
+                        "placement_node_unknown: no node {node_id} is registered"
+                    )));
+                }
+                Some(state) if state != crate::placement::NODE_STATE_READY => {
+                    return Err(ControlError(format!(
+                        "placement_node_not_ready: node {node_id} is {state} and accepts no new accounts"
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
         let placement = match (&current, expected_generation) {
             (None, _) => {
                 sqlx::query(

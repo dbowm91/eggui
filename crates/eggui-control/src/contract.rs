@@ -1157,6 +1157,10 @@ const CHECKS: &[(&str, Check)] = &[
         "a_verified_move_is_recorded_with_its_instant",
         check_a_verified_move_is_recorded_with_its_instant,
     ),
+    (
+        "a_draining_node_accepts_no_new_account_and_an_unknown_node_is_refused",
+        check_a_draining_node_accepts_no_new_account_and_an_unknown_node_is_refused,
+    ),
 ];
 
 pub(crate) async fn run_suite<F, Fut>(mut open: F)
@@ -1248,6 +1252,8 @@ fn check_an_account_is_placed_on_a_node_and_read_back(store: &ControlStore) -> C
             .insert_account(&account("beta", "hash"))
             .await
             .unwrap();
+        store.register_node(&node("node-a", 1)).await.unwrap();
+        store.register_node(&node("node-b", 1)).await.unwrap();
 
         let placement = store
             .place_account("id-alpha", "node-a", None, now)
@@ -1289,6 +1295,10 @@ fn check_a_stale_generation_is_refused_and_leaves_the_placement_alone(
             .insert_account(&account("alpha", "hash"))
             .await
             .unwrap();
+        store.register_node(&node("node-a", 1)).await.unwrap();
+        store.register_node(&node("node-b", 1)).await.unwrap();
+        store.register_node(&node("node-c", 1)).await.unwrap();
+        store.register_node(&node("node-d", 1)).await.unwrap();
         store
             .place_account("id-alpha", "node-a", None, now)
             .await
@@ -1335,6 +1345,8 @@ fn check_a_move_marks_the_placement_moving_and_an_abort_leaves_it_on_the_source(
             .insert_account(&account("alpha", "hash"))
             .await
             .unwrap();
+        store.register_node(&node("node-a", 1)).await.unwrap();
+        store.register_node(&node("node-b", 1)).await.unwrap();
         store
             .place_account("id-alpha", "node-a", None, now)
             .await
@@ -1367,6 +1379,58 @@ fn check_a_move_marks_the_placement_moving_and_an_abort_leaves_it_on_the_source(
     })
 }
 
+fn check_a_draining_node_accepts_no_new_account_and_an_unknown_node_is_refused(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let now = now_ms();
+        store
+            .insert_account(&account("alpha", "hash"))
+            .await
+            .unwrap();
+        store
+            .insert_account(&account("beta", "hash"))
+            .await
+            .unwrap();
+        store.register_node(&node("node-a", 1)).await.unwrap();
+        store.register_node(&node("node-b", 1)).await.unwrap();
+        store
+            .place_account("id-alpha", "node-a", None, now)
+            .await
+            .unwrap();
+
+        // An unregistered node cannot be given an account at all.
+        let unknown = store.place_account("id-beta", "node-z", None, now).await;
+        assert!(unknown.is_err());
+        assert!(unknown.unwrap_err().0.contains("placement_node_unknown"));
+
+        // A draining node keeps the accounts it owns but accepts no new one.
+        assert!(
+            store
+                .set_node_state("node-a", "draining", now)
+                .await
+                .unwrap()
+        );
+        let refused = store.place_account("id-beta", "node-a", None, now).await;
+        assert!(refused.is_err());
+        assert!(refused.unwrap_err().0.contains("placement_node_not_ready"));
+
+        // The account the draining node already owns stays there.
+        let kept = store
+            .place_account("id-alpha", "node-a", Some(1), now)
+            .await
+            .unwrap();
+        assert_eq!(kept.node_id, "node-a");
+
+        // A ready node still takes an account.
+        let accepted = store
+            .place_account("id-beta", "node-b", None, now)
+            .await
+            .unwrap();
+        assert_eq!(accepted.node_id, "node-b");
+    })
+}
+
 fn check_a_verified_move_is_recorded_with_its_instant(store: &ControlStore) -> CheckFuture<'_> {
     Box::pin(async move {
         let now = now_ms();
@@ -1374,6 +1438,8 @@ fn check_a_verified_move_is_recorded_with_its_instant(store: &ControlStore) -> C
             .insert_account(&account("alpha", "hash"))
             .await
             .unwrap();
+        store.register_node(&node("node-a", 1)).await.unwrap();
+        store.register_node(&node("node-b", 1)).await.unwrap();
         store
             .place_account("id-alpha", "node-a", None, now)
             .await

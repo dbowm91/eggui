@@ -345,6 +345,34 @@ impl SqliteControl {
                     .query_row(rusqlite::params![account_id], placement_from_row)
                     .optional()?
             };
+            // A draining or unreachable node keeps the accounts it already
+            // owns but accepts no new one, so a placement that would hand it
+            // another account is refused here rather than at the router.
+            if !current
+                .as_ref()
+                .is_some_and(|placement| placement.node_id == node_id)
+            {
+                let node_state: Option<String> = {
+                    let mut statement =
+                        transaction.prepare("SELECT state FROM nodes WHERE node_id=?1")?;
+                    statement
+                        .query_row(rusqlite::params![node_id], |row| row.get::<_, String>(0))
+                        .optional()?
+                };
+                match node_state.as_deref() {
+                    None => {
+                        return Err(ControlError(format!(
+                            "placement_node_unknown: no node {node_id} is registered"
+                        )));
+                    }
+                    Some(state) if state != crate::placement::NODE_STATE_READY => {
+                        return Err(ControlError(format!(
+                            "placement_node_not_ready: node {node_id} is {state} and accepts no new accounts"
+                        )));
+                    }
+                    Some(_) => {}
+                }
+            }
             let placement = match (&current, expected_generation) {
                 (None, _) => {
                     transaction.execute(
