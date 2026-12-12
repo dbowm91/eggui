@@ -112,7 +112,7 @@ suite can pass while the backends differ, and a shared suite cannot.
 |---|---|
 | `cargo test -p eggui-control --lib` | **56 passed, 0 failed** |
 | `EGGUI_TEST_POSTGRES=postgres://localhost/eggui_test cargo test -p eggui-control --lib -- --test-threads=1` | **56 passed, 0 failed** |
-| `EGGUI_TEST_POSTGRES=postgres://localhost/eggui_test cargo test -p eggui-server --bin eggui -- --test-threads=4` | **1338 passed, 0 failed, 10 ignored** (340.6 s) |
+| `EGGUI_TEST_POSTGRES=postgres://localhost/eggui_test cargo test -p eggui-server --bin eggui -- --test-threads=4` | **1338 passed, 0 failed, 10 ignored** (340.6 s, and 407.8 s on a second run against the committed tree) |
 | `cargo fmt --all -- --check` | clean |
 | `cargo clippy --workspace --all-targets -- -D warnings` | clean |
 
