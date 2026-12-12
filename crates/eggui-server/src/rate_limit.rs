@@ -1,7 +1,10 @@
-//! In-memory account, source-address, and SSE-stream budgets.
+//! Account, source-address, and SSE-stream budgets.
 //!
-//! State is process-local and resets on restart, suitable for one server
-//! process. Maps have a hard entry cap and evict idle entries.
+//! The installation's budgets live in the control plane: a token bucket per
+//! account and per source address, and one stream lease per account and node.
+//! A node without a control plane (the unit-test build) keeps the process
+//! limiter, which is also the fallback while the control plane is
+//! unreachable, so an outage does not become an open door.
 
 use std::{
     collections::HashMap,
@@ -377,6 +380,208 @@ impl RateLimiter {
     }
 }
 
+/// The lifetime of one SSE lease, and the interval at which a node renews
+/// every lease it holds.
+///
+/// A node that is killed cannot release its slots, so the lease expires
+/// instead: the cap is wrong for at most this long, and three beats fit
+/// inside it so two lost heartbeats still do not drop a live stream.
+pub const SSE_LEASE_MS: i64 = 30_000;
+pub const SSE_HEARTBEAT_SECONDS: u64 = 15;
+
+/// The process's node identity, which keys the SSE leases it holds.
+///
+/// It is generated once per process: a restart is a different holder of the
+/// same account's streams, and its predecessor's leases expire rather than
+/// being released by a process that no longer exists.
+pub fn process_node_id() -> &'static str {
+    static NODE_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NODE_ID
+        .get_or_init(|| uuid::Uuid::new_v4().to_string())
+        .as_str()
+}
+
+/// The time one token takes to accumulate at a configured refill rate.
+fn retry_after_for_rate(requests_per_minute: u32) -> u64 {
+    let refill_ms = 60_000 / u64::from(requests_per_minute.max(1));
+    retry_after_seconds(Duration::from_millis(refill_ms))
+}
+
+/// The installation's budgets, with the process limiter as the fallback.
+///
+/// Both paths are deliberate: a request charges the shared bucket when the
+/// control plane answers, and the process bucket when it does not, so a
+/// control-plane outage does not lift the account's budget. The shared
+/// bucket is the authority under normal operation, and the fallback is
+/// per-node protection during an outage, which is weaker across nodes but
+/// never absent.
+#[derive(Clone)]
+pub struct SharedLimits {
+    inner: Arc<SharedInner>,
+}
+
+struct SharedInner {
+    control: ControlStore,
+    node_id: String,
+    fallback: RateLimiter,
+}
+
+impl SharedLimits {
+    /// Build the shared limiter over one control plane and one node.
+    pub fn new(control: ControlStore, node_id: impl Into<String>, fallback: RateLimiter) -> Self {
+        Self {
+            inner: Arc::new(SharedInner {
+                control,
+                node_id: node_id.into(),
+                fallback,
+            }),
+        }
+    }
+
+    /// Charge one API request to the installation's account bucket.
+    pub async fn check_account_request(&self, account_id: &str) -> Result<(), RateLimitRefusal> {
+        let limits = self.inner.fallback.limits();
+        let key = format!("account:{account_id}");
+        match self
+            .inner
+            .control
+            .charge_rate_bucket(
+                &key,
+                limits.account_requests_per_minute,
+                limits.account_burst,
+                eggui_control::now_ms(),
+            )
+            .await
+        {
+            Ok(Some(_remaining)) => Ok(()),
+            Ok(None) => Err(RateLimitRefusal {
+                retry_after_seconds: retry_after_for_rate(limits.account_requests_per_minute),
+            }),
+            Err(_) => self.inner.fallback.check_account_request(account_id),
+        }
+    }
+
+    /// Charge one API request to the installation's source-address bucket.
+    pub async fn check_address_request(&self, address: IpAddr) -> Result<(), RateLimitRefusal> {
+        let limits = self.inner.fallback.limits();
+        let key = format!("address:{address}");
+        match self
+            .inner
+            .control
+            .charge_rate_bucket(
+                &key,
+                limits.address_requests_per_minute,
+                limits.address_burst,
+                eggui_control::now_ms(),
+            )
+            .await
+        {
+            Ok(Some(_remaining)) => Ok(()),
+            Ok(None) => Err(RateLimitRefusal {
+                retry_after_seconds: retry_after_for_rate(limits.address_requests_per_minute),
+            }),
+            Err(_) => self.inner.fallback.check_address_request(address),
+        }
+    }
+
+    /// Take one SSE stream slot from the installation's account cap.
+    ///
+    /// A lease is held for thirty seconds and renewed by the node's
+    /// heartbeat. A node that cannot reach the control plane falls back to
+    /// the process cap, so a stream still opens while the installation
+    /// cannot be read; the next heartbeat makes the lease real again.
+    pub async fn acquire_sse_stream(
+        &self,
+        account_id: &str,
+    ) -> Result<SharedSsePermit, RateLimitRefusal> {
+        let limits = self.inner.fallback.limits();
+        let now_ms = eggui_control::now_ms();
+        let max_streams = u32::try_from(limits.max_sse_streams_per_account).unwrap_or(u32::MAX);
+        match self
+            .inner
+            .control
+            .acquire_stream_lease(
+                account_id,
+                &self.inner.node_id,
+                max_streams,
+                now_ms + SSE_LEASE_MS,
+                now_ms,
+            )
+            .await
+        {
+            Ok(true) => Ok(SharedSsePermit::Lease(SseLeasePermit {
+                control: self.inner.control.clone(),
+                node_id: self.inner.node_id.clone(),
+                account_id: account_id.to_owned(),
+            })),
+            Ok(false) => Err(RateLimitRefusal {
+                retry_after_seconds: 1,
+            }),
+            Err(_) => self
+                .inner
+                .fallback
+                .acquire_sse_stream(account_id)
+                .map(SharedSsePermit::Local),
+        }
+    }
+
+    /// Renew this node's leases and reap expired ones, every fifteen
+    /// seconds for the life of the process.
+    ///
+    /// One statement per beat rather than one per stream: the row belongs
+    /// to this node, and the account's cap is the share of live rows.
+    pub fn spawn_lease_heartbeat(&self) {
+        let inner = Arc::clone(&self.inner);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(SSE_HEARTBEAT_SECONDS));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                let now_ms = eggui_control::now_ms();
+                let _ = inner
+                    .control
+                    .heartbeat_stream_leases(&inner.node_id, now_ms + SSE_LEASE_MS, now_ms)
+                    .await;
+            }
+        });
+    }
+}
+
+/// One SSE stream slot: a shared lease, or the process fallback's permit.
+///
+/// The permit is held for its `Drop` and never read: releasing the slot is
+/// the whole value, so the fields are not dead code to remove.
+#[allow(dead_code)]
+pub enum SharedSsePermit {
+    Lease(SseLeasePermit),
+    Local(SseStreamPermit),
+}
+
+/// A shared SSE lease, released on drop or by expiry after a crash.
+pub struct SseLeasePermit {
+    control: ControlStore,
+    node_id: String,
+    account_id: String,
+}
+
+impl Drop for SseLeasePermit {
+    fn drop(&mut self) {
+        // Releasing is one database write, and a drop cannot await. It runs
+        // on the runtime the stream ran on; when that runtime is shutting
+        // down the row expires instead, which is the path a killed node
+        // already takes.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let control = self.control.clone();
+        let node_id = self.node_id.clone();
+        let account_id = self.account_id.clone();
+        handle.spawn(async move {
+            let _ = control.release_stream_lease(&account_id, &node_id).await;
+        });
+    }
+}
+
 /// RAII slot for a live SSE response; dropping it releases the account slot.
 pub struct SseStreamPermit {
     inner: Arc<Inner>,
@@ -601,6 +806,63 @@ mod tests {
     fn retry_after_rounds_up_subsecond_waits() {
         assert_eq!(retry_after_seconds(Duration::from_millis(1)), 1);
         assert_eq!(retry_after_seconds(Duration::from_secs(2)), 2);
+    }
+
+    fn shared_limits_for(control: ControlStore, limits: Limits) -> SharedLimits {
+        let fallback = RateLimiter::new();
+        fallback.set_limits(limits);
+        SharedLimits::new(control, "node-a", fallback)
+    }
+
+    #[tokio::test]
+    async fn two_nodes_share_one_bucket_and_one_stream_cap() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("control.sqlite3");
+        let node_a_control = ControlStore::open_sync(path.clone()).unwrap();
+        let node_b_control = ControlStore::open_sync(path).unwrap();
+        node_a_control
+            .insert_account(&eggui_control::Account {
+                id: "account-a".into(),
+                username: "account-a".into(),
+                display_name: "Account A".into(),
+                password_hash: "unused-test-hash".into(),
+                role: "admin".into(),
+                role_id: "admin".into(),
+                state: "active".into(),
+                data_root: String::new(),
+                disabled_at_ms: None,
+                must_change_password: false,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                last_login_at_ms: None,
+            })
+            .await
+            .unwrap();
+        let limits = Limits {
+            account_requests_per_minute: 60,
+            account_burst: 2,
+            address_requests_per_minute: 60,
+            address_burst: 2,
+            max_sse_streams_per_account: 1,
+        };
+        let node_a = shared_limits_for(node_a_control, limits);
+        let node_b = shared_limits_for(node_b_control, limits);
+        assert!(node_a.check_account_request("account-a").await.is_ok());
+        assert!(node_a.check_account_request("account-a").await.is_ok());
+        assert!(
+            node_b.check_account_request("account-a").await.is_err(),
+            "the second node must not get a second burst"
+        );
+        // The stream cap is the installation's too: one live stream on one
+        // node excludes a stream on the other.
+        let permit = node_a.acquire_sse_stream("account-a").await.unwrap();
+        assert!(node_b.acquire_sse_stream("account-a").await.is_err());
+        drop(permit);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            node_b.acquire_sse_stream("account-a").await.is_ok(),
+            "the released slot is reusable on the other node"
+        );
     }
 
     #[tokio::test]

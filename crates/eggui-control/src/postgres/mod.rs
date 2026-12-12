@@ -21,10 +21,12 @@ use crate::{AuditEntry, ControlError, config::ControlConfig};
 
 mod accounts;
 mod limits;
+mod migrate;
 mod providers;
 mod roles_audit;
 mod schedule;
 mod sessions;
+pub use migrate::{CutoverReport, TableFingerprint, cutover_to_postgres};
 
 /// The advisory lock key that serialises first-time schema creation.
 ///

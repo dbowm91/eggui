@@ -127,8 +127,13 @@ pub struct AuthState {
     pub control: Arc<ControlStore>,
     /// The failed-login counter.
     pub limiter: Arc<LoginLimiter>,
+    /// The node-local cache of control-plane session rows.
+    pub sessions: Arc<crate::session_cache::SessionCache>,
     /// Process-wide API and SSE budgets shared with request admission.
     pub rate_limiter: crate::rate_limit::RateLimiter,
+    /// The installation's API and SSE budgets, with the process limiter as
+    /// the fallback while the control plane is unreachable.
+    pub shared_limits: crate::rate_limit::SharedLimits,
     /// The cookie carries the Secure flag only when the owner says the
     /// session really is encrypted in transit. A reverse proxy that
     /// terminates TLS sets it; the server itself never guesses from a
@@ -150,10 +155,19 @@ pub struct AuthState {
 impl AuthState {
     /// Build the auth state around a control store.
     pub fn new(control: Arc<ControlStore>) -> Self {
+        let sessions = Arc::new(crate::session_cache::SessionCache::new(control.clone()));
+        let rate_limiter = crate::rate_limit::RateLimiter::new();
+        let shared_limits = crate::rate_limit::SharedLimits::new(
+            control.as_ref().clone(),
+            crate::rate_limit::process_node_id(),
+            rate_limiter.clone(),
+        );
         Self {
             control,
+            sessions,
             limiter: Arc::new(LoginLimiter::new()),
-            rate_limiter: crate::rate_limit::RateLimiter::new(),
+            rate_limiter,
+            shared_limits,
             secure_cookies: secure_cookies_from_env(),
             accounts: None,
             enforce: !cfg!(test),
@@ -274,7 +288,7 @@ pub async fn require_session(
         return unauthenticated("A valid session is required.");
     };
     let hash = token::hash_session_token(&raw_token);
-    let session = match state.control.session_by_token_hash(&hash).await {
+    let session = match state.sessions.lookup(&hash).await {
         Ok(Some(session)) => session,
         Ok(None) => return unauthenticated("A valid session is required."),
         Err(error) => return control_failure(&error),
@@ -297,7 +311,7 @@ pub async fn require_session(
     if account.state != "active" {
         return account_disabled("This account is disabled.");
     }
-    if let Err(refusal) = state.rate_limiter.check_account_request(&account.id) {
+    if let Err(refusal) = state.shared_limits.check_account_request(&account.id).await {
         return rate_limited(Duration::from_secs(refusal.retry_after_seconds));
     }
     if !matches!(
@@ -429,7 +443,10 @@ pub async fn logout(
                 )
                 .await
             {
-                Ok(value) => revoked = value,
+                Ok(value) => {
+                    state.sessions.invalidate(&hash);
+                    revoked = value;
+                }
                 Err(error) => return control_failure(&error),
             }
         }
@@ -501,6 +518,10 @@ pub async fn change_password(
         .await
     {
         return control_failure(&error);
+    }
+    if let Some(raw_token) = read_session_token(&headers) {
+        let session_hash = token::hash_session_token(&raw_token);
+        state.sessions.invalidate(&session_hash);
     }
     // The change rotates the session token: every session of the account goes.
     let updated = Account {

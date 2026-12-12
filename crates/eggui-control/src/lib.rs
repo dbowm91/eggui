@@ -9,7 +9,7 @@
 pub mod config;
 pub mod password;
 mod postgres;
-pub use postgres::PostgresControl;
+pub use postgres::{CutoverReport, PostgresControl, TableFingerprint, cutover_to_postgres};
 pub mod provider_access;
 pub use config::{ControlBackend, ControlConfig};
 mod backend;

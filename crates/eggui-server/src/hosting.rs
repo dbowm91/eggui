@@ -372,6 +372,11 @@ pub struct ReadinessPayload {
     pub account_count: i64,
     pub migration_state: MigrationState,
     pub content_schema: ContentSchemaReadiness,
+    /// Which control backend this node serves from: `sqlite` or `postgres`.
+    pub control_backend: &'static str,
+    /// The last control round trip in milliseconds, or `None` when the
+    /// control plane did not answer.
+    pub control_round_trip_ms: Option<u64>,
 }
 
 pub fn migration_state_for_schema_version(version: i64) -> MigrationState {
@@ -389,12 +394,16 @@ pub fn readiness_payload(
     account_count: i64,
     migration_state: MigrationState,
     content_schema: ContentSchemaReadiness,
+    control_backend: &'static str,
+    control_round_trip_ms: Option<u64>,
 ) -> ReadinessPayload {
     ReadinessPayload {
         control_schema_version,
         account_count,
         migration_state,
         content_schema,
+        control_backend,
+        control_round_trip_ms,
     }
 }
 
@@ -597,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn readiness_contains_only_version_aggregate_count_and_migration_state() {
+    fn readiness_contains_counts_the_backend_and_no_account_identifiers() {
         let body = serde_json::to_value(readiness_payload(
             eggui_control::CONTROL_SCHEMA_VERSION,
             3,
@@ -607,6 +616,8 @@ mod tests {
                 lagging: 1,
                 unknown: 0,
             },
+            "postgres",
+            Some(4),
         ))
         .unwrap();
         assert_eq!(
@@ -620,7 +631,11 @@ mod tests {
         assert_eq!(body["content_schema"]["current"], 2);
         assert_eq!(body["content_schema"]["lagging"], 1);
         assert_eq!(body["content_schema"]["unknown"], 0);
-        assert_eq!(body.as_object().unwrap().len(), 4);
+        // H011: readiness names the backend and its last round trip, so an
+        // operator can tell which store answered without opening a shell.
+        assert_eq!(body["control_backend"], "postgres");
+        assert_eq!(body["control_round_trip_ms"], 4);
+        assert_eq!(body.as_object().unwrap().len(), 6);
         assert_eq!(body["content_schema"].as_object().unwrap().len(), 3);
         let serialized = body.to_string();
         assert!(!serialized.contains("username"));

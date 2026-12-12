@@ -15,7 +15,10 @@
 //! two places, which is exactly the split-brain state the roadmap's invariants
 //! forbid.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use crate::ControlError;
 
@@ -66,6 +69,8 @@ impl ControlConfig {
     pub const PASSWORD_ENV: &'static str = "EGGUI_CONTROL_PASSWORD";
     /// The DSN file name used when `DSN_FILE_ENV` is absent.
     pub const DEFAULT_DSN_FILE: &'static str = "control.dsn";
+    /// The optional private file that supplies backend and DSN together.
+    pub const CONTROL_ENV_FILE: &'static str = "control.env";
 
     /// A single-host SQLite configuration rooted at a data directory.
     pub fn sqlite(local_root: impl Into<PathBuf>) -> Self {
@@ -91,9 +96,13 @@ impl ControlConfig {
         }
     }
 
-    /// Resolve the configuration from the process environment.
+    /// Resolve configuration when local and config files share one directory.
     pub fn resolve(local_root: &Path) -> Result<Self, ControlError> {
-        let config_dir = local_root;
+        Self::resolve_in(local_root, local_root)
+    }
+
+    /// Resolve configuration when local data and operator config are separate.
+    pub fn resolve_in(local_root: &Path, config_dir: &Path) -> Result<Self, ControlError> {
         Self::resolve_with(local_root, config_dir, |key| std::env::var(key).ok())
     }
 
@@ -110,7 +119,9 @@ impl ControlConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let backend = match lookup(Self::BACKEND_ENV).as_deref().map(str::trim) {
+        let file_values = read_control_env_file(&config_dir.join(Self::CONTROL_ENV_FILE))?;
+        let value = |key: &str| lookup(key).or_else(|| file_values.get(key).cloned());
+        let backend = match value(Self::BACKEND_ENV).as_deref().map(str::trim) {
             None | Some("") | Some("sqlite") => ControlBackend::Sqlite,
             Some("postgres") => ControlBackend::Postgres,
             Some(other) => {
@@ -126,7 +137,7 @@ impl ControlConfig {
             // backend setting is the decision.
             return Ok(Self::sqlite(local_root));
         }
-        let dsn = match lookup(Self::DSN_ENV)
+        let dsn = match value(Self::DSN_ENV)
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
         {
@@ -168,10 +179,81 @@ impl std::fmt::Debug for ControlConfig {
     }
 }
 
+/// Read optional backend and DSN values from the private operator file.
+fn read_control_env_file(path: &Path) -> Result<BTreeMap<String, String>, ControlError> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BTreeMap::new());
+        }
+        Err(error) => {
+            return Err(ControlError(format!(
+                "control_env_unreadable: cannot read {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    if !metadata.is_file() {
+        return Err(ControlError(format!(
+            "control_env_unreadable: {} is not a file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o044 != 0 {
+            return Err(ControlError(format!(
+                "control_env_permissions: {} is mode {mode:04o} and must not be readable by group or world; remedy: chmod 600 {}",
+                path.display(),
+                path.display()
+            )));
+        }
+    }
+    let contents = std::fs::read_to_string(path).map_err(|error| {
+        ControlError(format!(
+            "control_env_unreadable: cannot read {}: {error}",
+            path.display()
+        ))
+    })?;
+    let mut values = BTreeMap::new();
+    for (line_number, line) in contents.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(ControlError(format!(
+                "control_env_invalid: {} line {} must be KEY=value",
+                path.display(),
+                line_number + 1
+            )));
+        };
+        let key = key.trim();
+        if key != ControlConfig::BACKEND_ENV && key != ControlConfig::DSN_ENV {
+            return Err(ControlError(format!(
+                "control_env_unknown_key: {} contains unsupported key {key:?}",
+                path.display()
+            )));
+        }
+        if values
+            .insert(key.to_owned(), value.trim().to_owned())
+            .is_some()
+        {
+            return Err(ControlError(format!(
+                "control_env_invalid: {} repeats key {key:?}",
+                path.display()
+            )));
+        }
+    }
+    Ok(values)
+}
+
 /// Whether a connection string carries a password of its own.
 ///
 /// Both spellings an operator might paste are refused: a URL with
-/// `user:secret@host`, and a keyword string with `password=`.
+/// user:secret@host, and a keyword string with password=.
 fn carries_password(dsn: &str) -> bool {
     let authority = match dsn.find("://") {
         Some(scheme_end) => {
@@ -379,5 +461,80 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("control_dsn_unreadable"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_env_file_supplies_backend_and_dsn() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(ControlConfig::CONTROL_ENV_FILE);
+        std::fs::write(
+            &path,
+            "EGGUI_CONTROL_BACKEND=postgres\nEGGUI_CONTROL_DSN=postgres://eggui@localhost/control\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let config =
+            ControlConfig::resolve_with(directory.path(), directory.path(), lookup(&[])).unwrap();
+        assert_eq!(config.backend, ControlBackend::Postgres);
+        assert_eq!(
+            config.dsn.as_deref(),
+            Some("postgres://eggui@localhost/control")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_group_readable_control_env_file_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(ControlConfig::CONTROL_ENV_FILE);
+        std::fs::write(&path, "EGGUI_CONTROL_BACKEND=postgres\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let error = ControlConfig::resolve_with(directory.path(), directory.path(), lookup(&[]))
+            .unwrap_err();
+        assert!(error.to_string().contains("control_env_permissions"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn environment_values_override_control_env_file_values() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(ControlConfig::CONTROL_ENV_FILE);
+        std::fs::write(
+            &path,
+            "EGGUI_CONTROL_BACKEND=postgres\nEGGUI_CONTROL_DSN=postgres://eggui@localhost/file\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let config = ControlConfig::resolve_with(
+            directory.path(),
+            directory.path(),
+            lookup(&[(
+                ControlConfig::DSN_ENV,
+                "postgres://eggui@localhost/environment",
+            )]),
+        )
+        .unwrap();
+        assert_eq!(config.backend, ControlBackend::Postgres);
+        assert_eq!(
+            config.dsn.as_deref(),
+            Some("postgres://eggui@localhost/environment")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_env_file_refuses_unknown_keys() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(ControlConfig::CONTROL_ENV_FILE);
+        std::fs::write(&path, "EGGUI_CONTROL_PASSWORD=not-allowed\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let error = ControlConfig::resolve_with(directory.path(), directory.path(), lookup(&[]))
+            .unwrap_err();
+        assert!(error.to_string().contains("control_env_unknown_key"));
     }
 }

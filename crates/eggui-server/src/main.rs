@@ -62,6 +62,7 @@ mod browser;
 #[cfg(test)]
 mod client_api_contract;
 mod coding;
+mod control_migrate;
 mod deep_research;
 mod global_providers;
 mod hosting;
@@ -94,6 +95,7 @@ mod sandbox;
 mod schedule;
 mod scheduled_tasks;
 mod search_worker;
+mod session_cache;
 mod tools;
 mod web_search;
 mod worker_gate;
@@ -1192,7 +1194,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// loop has opened yet is migrated here, and the control plane's inventory is
 /// updated for each one. It prints the schema version before and after per
 /// account, by username, and never reads conversation content.
-async fn migrate_accounts(data_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+async fn migrate_accounts(
+    data_dir: &Path,
+    config_dir: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
     // The sweep opens every account database, so it must not run beside a
     // server that owns the same directory. It takes the lock serve takes, so a
     // live server means refuse rather than race.
@@ -1204,7 +1209,7 @@ async fn migrate_accounts(data_dir: &Path) -> Result<(), Box<dyn std::error::Err
     )?;
     // The backend is configuration, not a control row: the control database
     // cannot hold the setting that names itself.
-    let control_config = eggui_control::ControlConfig::resolve(data_dir)
+    let control_config = eggui_control::ControlConfig::resolve_in(data_dir, config_dir)
         .map_err(|error| format!("the control plane could not be configured: {error}"))?;
     let control = Arc::new(ControlStore::open_configured(&control_config).await?);
     let registry = accounts::AccountRegistry::new(control.clone(), data_dir.to_path_buf());
@@ -1266,6 +1271,17 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     };
     match options.command {
         Command::Doctor => {
+            // The backend is configuration, not a control row, so the doctor
+            // resolves it before it reads either store.
+            let control_config = eggui_control::ControlConfig::resolve_in(&data_dir, &config_dir)
+                .map_err(|error| {
+                format!("the control plane could not be configured: {error}")
+            })?;
+            let control = if control_config.backend == eggui_control::ControlBackend::Postgres {
+                local_ops::probe_shared_control(&control_config).await
+            } else {
+                local_ops::DoctorControl::Sqlite
+            };
             return local_ops::doctor_with_hosting(
                 &data_dir,
                 &config_dir,
@@ -1273,6 +1289,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
                 public_config
                     .as_ref()
                     .expect("doctor resolves hosted configuration"),
+                control,
             )
             .map_err(Into::into);
         }
@@ -1295,7 +1312,24 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
             if !accounts {
                 return Err("migrate requires --accounts all".into());
             }
-            return migrate_accounts(&data_dir).await;
+            return migrate_accounts(&data_dir, &config_dir).await;
+        }
+        Command::Control { action } => {
+            return match action {
+                ControlAction::MigrateToPostgres { dsn, flip } => {
+                    control_migrate::migrate_to_postgres(
+                        &data_dir,
+                        &config_dir,
+                        dsn.as_deref(),
+                        flip,
+                    )
+                    .await
+                }
+                ControlAction::RollbackCheck { receipt } => {
+                    control_migrate::rollback_check(&data_dir, &config_dir, receipt.as_deref())
+                }
+            }
+            .map_err(Into::into);
         }
         Command::Serve => {}
     }
@@ -1312,7 +1346,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     let _attachment_lock = local_ops::lock_attachments_async(&data_dir, false).await?;
     // H002: the control plane opens before the content database, because
     // the account names the data root that holds the content.
-    let control_config = eggui_control::ControlConfig::resolve(&data_dir)
+    let control_config = eggui_control::ControlConfig::resolve_in(&data_dir, &config_dir)
         .map_err(|error| format!("the control plane could not be configured: {error}"))?;
     let control = Arc::new(
         ControlStore::open_configured(&control_config)
@@ -1434,6 +1468,9 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         state.role = account.role;
     }
     state.auth.rate_limiter.set_limits(configured_rate_limits);
+    // H011: the shared SSE leases are renewed for the life of the process,
+    // so a killed node is the only way one can be left behind.
+    state.auth.shared_limits.spawn_lease_heartbeat();
     state.auth.accounts = Some(registry.clone());
     // H004: a crash between a global provider's metadata write and its
     // private catalog write leaves a pending journal. It is replayed here,
@@ -6996,6 +7033,11 @@ async fn health() -> Json<HealthResponse> {
 }
 
 async fn readyz(state: AppState) -> Response {
+    // H011: the backend and the round trip are readiness facts. The round trip
+    // is the account-count read, which is the first control read a probe
+    // makes and therefore the one a miss would have shown.
+    let backend = state.auth.control.backend();
+    let started = std::time::Instant::now();
     let account_count = match state.auth.control.account_count().await {
         Ok(account_count) => account_count,
         Err(_) => {
@@ -7006,6 +7048,7 @@ async fn readyz(state: AppState) -> Response {
             );
         }
     };
+    let control_round_trip_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let schema_version = match state.auth.control.schema_version().await {
         Ok(version) => version,
         Err(_) => {
@@ -7039,6 +7082,8 @@ async fn readyz(state: AppState) -> Response {
             lagging: counts.lagging,
             unknown: counts.unknown,
         },
+        backend.as_str(),
+        Some(control_round_trip_ms),
     );
     if migration_state == hosting::MigrationState::Current {
         Json(payload).into_response()
@@ -23753,8 +23798,9 @@ async fn run_events(
     }
     let permit = match state
         .auth
-        .rate_limiter
+        .shared_limits
         .acquire_sse_stream(&state.account_id)
+        .await
     {
         Ok(permit) => permit,
         Err(refusal) => return rate_limit_response(refusal),
@@ -24086,8 +24132,9 @@ async fn admission(state: AppState, mut request: Request, next: Next) -> Respons
     };
     if let Err(refusal) = state
         .auth
-        .rate_limiter
+        .shared_limits
         .check_address_request(effective.client_addr)
+        .await
     {
         return with_security_headers_for_scheme(
             &state,
@@ -24655,6 +24702,18 @@ enum Command {
     Migrate {
         accounts: bool,
     },
+    /// H011: move the control plane, or verify a rollback file.
+    Control {
+        action: ControlAction,
+    },
+}
+
+/// The control-plane operations an operator can run.
+enum ControlAction {
+    /// Copy the SQLite control plane into Postgres.
+    MigrateToPostgres { dsn: Option<String>, flip: bool },
+    /// Verify the retained SQLite file still matches its receipt.
+    RollbackCheck { receipt: Option<PathBuf> },
 }
 
 struct CliOptions {
@@ -24670,7 +24729,7 @@ struct CliOptions {
 
 fn print_help() {
     println!(
-        "Usage:\n  eggui serve [--config PATH] [--bind IP:PORT] [--public-url https://host[:port]] [--trust-proxy] [--widget-port PORT] [--data-dir PATH] [--config-dir PATH]\n  eggui doctor [--config PATH] [--bind IP:PORT] [--public-url https://host[:port]] [--trust-proxy] [--data-dir PATH] [--config-dir PATH]\n  eggui backup ARCHIVE.tar.gz [--data-dir PATH]\n  eggui restore ARCHIVE.tar.gz [--data-dir PATH]\n  eggui migrate --accounts all [--data-dir PATH]\n\nRemote binds require an HTTPS public URL and --trust-proxy; EggUI does not terminate TLS. EGGUI_BIND, EGGUI_PUBLIC_URL and EGGUI_TRUST_PROXY are overridden by CLI, which overrides the config file. The widget sandbox defaults to app port + 1 and can be set with --widget-port or EGGUI_WIDGET_PORT. CLI paths override EGGUI_DATA_DIR/EGGUI_CONFIG_DIR, which override XDG defaults."
+        "Usage:\n  eggui serve [--config PATH] [--bind IP:PORT] [--public-url https://host[:port]] [--trust-proxy] [--widget-port PORT] [--data-dir PATH] [--config-dir PATH]\n  eggui doctor [--config PATH] [--bind IP:PORT] [--public-url https://host[:port]] [--trust-proxy] [--data-dir PATH] [--config-dir PATH]\n  eggui backup ARCHIVE.tar.gz [--data-dir PATH]\n  eggui restore ARCHIVE.tar.gz [--data-dir PATH]\n  eggui migrate --accounts all [--data-dir PATH] [--config-dir PATH]\n  eggui control migrate --to postgres [--dsn DSN] [--flip] [--data-dir PATH] [--config-dir PATH]\n  eggui control rollback-check [--receipt PATH] [--data-dir PATH]\n\nRemote binds require an HTTPS public URL and --trust-proxy; EggUI does not terminate TLS. EGGUI_BIND, EGGUI_PUBLIC_URL and EGGUI_TRUST_PROXY are overridden by CLI, which overrides the config file. The widget sandbox defaults to app port + 1 and can be set with --widget-port or EGGUI_WIDGET_PORT. CLI paths override EGGUI_DATA_DIR/EGGUI_CONFIG_DIR, which override XDG defaults."
     );
 }
 
@@ -24704,6 +24763,15 @@ fn config_directory(override_path: Option<&Path>) -> PathBuf {
         })
 }
 
+/// Whether this command reads the operator config directory, which holds
+/// `control.env`, the DSN file and the provider journal locks.
+fn takes_config_dir(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Serve | Command::Doctor | Command::Migrate { .. } | Command::Control { .. }
+    )
+}
+
 fn parse_cli(arguments: &[String]) -> Result<CliOptions, &'static str> {
     let mut index = 0;
     let command = match arguments.first().map(String::as_str) {
@@ -24731,8 +24799,25 @@ fn parse_cli(arguments: &[String]) -> Result<CliOptions, &'static str> {
             index = 1;
             Command::Migrate { accounts: false }
         }
+        Some("control") => {
+            index = 2;
+            match arguments.get(1).map(String::as_str) {
+                Some("migrate") => Command::Control {
+                    action: ControlAction::MigrateToPostgres {
+                        dsn: None,
+                        flip: false,
+                    },
+                },
+                Some("rollback-check") => Command::Control {
+                    action: ControlAction::RollbackCheck { receipt: None },
+                },
+                _ => return Err("control expects `migrate` or `rollback-check`"),
+            }
+        }
         Some(value) if !value.starts_with('-') => {
-            return Err("expected `serve`, `doctor`, `backup`, `restore`, `migrate`, or `--help`");
+            return Err(
+                "expected `serve`, `doctor`, `backup`, `restore`, `migrate`, `control`, or `--help`",
+            );
         }
         _ => Command::Serve,
     };
@@ -24771,6 +24856,16 @@ fn parse_cli(arguments: &[String]) -> Result<CliOptions, &'static str> {
             options.trust_proxy = true;
             continue;
         }
+        if flag == "--flip" {
+            if let Command::Control {
+                action: ControlAction::MigrateToPostgres { flip, .. },
+            } = &mut options.command
+            {
+                *flip = true;
+                continue;
+            }
+            return Err("--flip belongs to control migrate");
+        }
         let value = arguments.get(index).ok_or("option needs a value")?;
         match flag {
             "--config" if matches!(options.command, Command::Serve | Command::Doctor) => {
@@ -24787,12 +24882,37 @@ fn parse_cli(arguments: &[String]) -> Result<CliOptions, &'static str> {
             }
             "--accounts" if matches!(options.command, Command::Migrate { .. }) => {
                 if value != "all" {
-                    return Err("migrate --accounts accepts only §all§");
+                    return Err("migrate --accounts accepts only `all`");
                 }
                 options.command = Command::Migrate { accounts: true };
             }
+            "--to" if matches!(options.command, Command::Control { .. }) => {
+                if value != "postgres" {
+                    return Err("control migrate --to accepts only `postgres`");
+                }
+            }
+            "--dsn" if matches!(options.command, Command::Control { .. }) => {
+                if let Command::Control {
+                    action: ControlAction::MigrateToPostgres { dsn, .. },
+                } = &mut options.command
+                {
+                    dsn.replace(value.clone());
+                } else {
+                    return Err("--dsn belongs to control migrate");
+                }
+            }
+            "--receipt" if matches!(options.command, Command::Control { .. }) => {
+                if let Command::Control {
+                    action: ControlAction::RollbackCheck { receipt },
+                } = &mut options.command
+                {
+                    receipt.replace(PathBuf::from(value));
+                } else {
+                    return Err("--receipt belongs to control rollback-check");
+                }
+            }
             "--data-dir" => options.data_dir = Some(PathBuf::from(value)),
-            "--config-dir" if matches!(options.command, Command::Serve | Command::Doctor) => {
+            "--config-dir" if takes_config_dir(&options.command) => {
                 options.config_dir = Some(PathBuf::from(value))
             }
             _ => return Err("unknown option"),
@@ -33077,6 +33197,46 @@ Body text.
             Command::Migrate { accounts: false }
         ));
         assert!(parse_cli(&["migrate".into(), "--accounts".into(), "one".into()]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_the_control_cutover_and_rollback_commands() {
+        let parsed = parse_cli(&[
+            "control".into(),
+            "migrate".into(),
+            "--to".into(),
+            "postgres".into(),
+            "--dsn".into(),
+            "postgres://eggui@localhost/control".into(),
+            "--flip".into(),
+            "--data-dir".into(),
+            "./private".into(),
+            "--config-dir".into(),
+            "./config".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.data_dir, Some(PathBuf::from("./private")));
+        assert_eq!(parsed.config_dir, Some(PathBuf::from("./config")));
+        assert!(matches!(
+            parsed.command,
+            Command::Control {
+                action: ControlAction::MigrateToPostgres {
+                    flip: true,
+                    dsn: Some(dsn),
+                },
+            } if dsn == "postgres://eggui@localhost/control"
+        ));
+        assert!(
+            parse_cli(&[
+                "control".into(),
+                "migrate".into(),
+                "--to".into(),
+                "sqlite".into()
+            ])
+            .is_err()
+        );
+        assert!(parse_cli(&["control".into(), "migrate".into(), "--flip".into()]).is_ok());
+        assert!(parse_cli(&["control".into()]).is_err());
     }
 
     #[tokio::test]

@@ -118,34 +118,47 @@ pub(crate) async fn claim_global_token_quota(
     provider_id: &str,
 ) -> Result<GlobalTokenQuotaClaim, TokenQuotaRefusal> {
     let limit = account_token_quota(state).await?;
-    let guard = if limit.is_some() {
-        let guard = state.global_token_quota_lock.clone().lock_owned().await;
-        let Some(limit) = limit else { unreachable!() };
-        let used = state
-            .store
-            .global_provider_tokens_since(utc_day_start_ms(now_ms()))
-            .await
-            .map_err(|_| TokenQuotaRefusal::Unavailable)?
-            .ok_or(TokenQuotaRefusal::Unavailable)?;
-        if used >= limit {
-            return Err(TokenQuotaRefusal::Exceeded);
-        }
-        Some(guard)
-    } else {
-        None
-    };
     let id = Uuid::new_v4().to_string();
-    state
+    let Some(limit) = limit else {
+        // No cap is a claim too: the durable row is what makes the day's
+        // usage visible if the account is given a budget later.
+        state
+            .store
+            .begin_global_provider_usage_claim(
+                id.clone(),
+                run_id.to_owned(),
+                provider_id.to_owned(),
+                now_ms(),
+            )
+            .await
+            .map_err(|_| TokenQuotaRefusal::Unavailable)?;
+        return Ok(GlobalTokenQuotaClaim { id, _guard: None });
+    };
+    // The guard keeps one node's claims serial, so a second request waits
+    // for the first's usage instead of receiving a refusal; the store's
+    // conditional insert keeps two nodes from both passing the same total.
+    let guard = state.global_token_quota_lock.clone().lock_owned().await;
+    let now = now_ms();
+    let claim = state
         .store
-        .begin_global_provider_usage_claim(
+        .claim_global_provider_usage(
             id.clone(),
             run_id.to_owned(),
             provider_id.to_owned(),
-            now_ms(),
+            now,
+            utc_day_start_ms(now),
+            limit,
         )
         .await
         .map_err(|_| TokenQuotaRefusal::Unavailable)?;
-    Ok(GlobalTokenQuotaClaim { id, _guard: guard })
+    match claim {
+        eggui_store::GlobalProviderClaim::Claimed => Ok(GlobalTokenQuotaClaim {
+            id,
+            _guard: Some(guard),
+        }),
+        eggui_store::GlobalProviderClaim::Exhausted => Err(TokenQuotaRefusal::Exceeded),
+        eggui_store::GlobalProviderClaim::Unavailable => Err(TokenQuotaRefusal::Unavailable),
+    }
 }
 
 pub(crate) async fn discard_unstarted_global_token_claim(

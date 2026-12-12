@@ -290,20 +290,101 @@ pub fn backup(data_dir: &Path, archive_path: &Path) -> Result<(), String> {
     result
 }
 
-fn doctor_control_accounts(data_dir: &Path, failures: &mut Vec<String>, reports: &mut Vec<String>) {
+/// Which control plane the doctor read, and what it listed.
+///
+/// The two are told apart because the retained SQLite file is the rollback
+/// target after a cutover: reading it as the live plane would report the
+/// installation's old state as current.
+pub enum DoctorControl {
+    /// The local SQLite file is the live plane and is read in place.
+    Sqlite,
+    /// A shared plane listed these accounts before the doctor ran.
+    Shared(BTreeSet<String>),
+    /// A shared plane was configured but could not be read, with the
+    /// failures that stopped it; keeping them here means an unreachable
+    /// plane cannot be reported as a healthy install.
+    Unreachable(Vec<String>),
+}
+
+/// Probe a shared control plane for the doctor.
+///
+/// The doctor is a separate process, so it opens the plane it is configured
+/// for. Failures travel back in the variant, so the local checks still run
+/// and the operator sees every problem in one pass.
+pub async fn probe_shared_control(config: &eggui_control::ControlConfig) -> DoctorControl {
+    let started = std::time::Instant::now();
+    let control = match eggui_control::ControlStore::open_configured(config).await {
+        Ok(control) => control,
+        Err(error) => {
+            return DoctorControl::Unreachable(vec![format!(
+                "control backend postgres could not be opened ({error}); remedy: check {} and the database",
+                eggui_control::ControlConfig::DSN_ENV
+            )]);
+        }
+    };
+    let round_trip_ms = started.elapsed().as_millis();
+    println!(
+        "ok  control backend: postgres; connect, migrate and schema read in {round_trip_ms} ms"
+    );
+    match control.schema_version().await {
+        Ok(version) if version > eggui_control::CONTROL_SCHEMA_VERSION => {
+            DoctorControl::Unreachable(vec![format!(
+                "control schema version v{version} is newer than this binary (supports v{}); remedy: run a binary that supports this control schema.",
+                eggui_control::CONTROL_SCHEMA_VERSION
+            )])
+        }
+        Ok(version) => {
+            println!(
+                "ok  control schema version v{version}; binary supports v{}",
+                eggui_control::CONTROL_SCHEMA_VERSION
+            );
+            match control.list_accounts().await {
+                Ok(accounts) => {
+                    let ids = accounts
+                        .into_iter()
+                        .map(|account| account.id)
+                        .collect::<BTreeSet<_>>();
+                    println!("ok  control account count: {}", ids.len());
+                    DoctorControl::Shared(ids)
+                }
+                Err(error) => DoctorControl::Unreachable(vec![format!(
+                    "control account count could not be read ({error}); remedy: check the control database permissions."
+                )]),
+            }
+        }
+        Err(error) => DoctorControl::Unreachable(vec![format!(
+            "control schema version could not be read ({error}); remedy: check the control database permissions."
+        )]),
+    }
+}
+
+fn doctor_control_accounts(
+    data_dir: &Path,
+    control: DoctorControl,
+    failures: &mut Vec<String>,
+    reports: &mut Vec<String>,
+) {
     let control_path = data_dir.join("control.sqlite3");
-    let mut accounts = BTreeSet::new();
-    if !control_path.exists() {
-        failures.push(
+    let inventory_known = !matches!(control, DoctorControl::Unreachable(_));
+    let mut accounts = match &control {
+        DoctorControl::Shared(accounts) => accounts.clone(),
+        DoctorControl::Sqlite | DoctorControl::Unreachable(_) => BTreeSet::new(),
+    };
+    if let DoctorControl::Unreachable(problems) = &control {
+        failures.extend(problems.iter().cloned());
+    }
+    if matches!(control, DoctorControl::Sqlite) {
+        if !control_path.exists() {
+            failures.push(
             "control schema version unavailable: control.sqlite3 is missing; remedy: restore the control database or complete account provisioning.".into(),
         );
-    } else if let Err(error) = require_regular_file(&control_path, "Control database") {
-        failures.push(format!(
+        } else if let Err(error) = require_regular_file(&control_path, "Control database") {
+            failures.push(format!(
             "control schema version unavailable: {error}; remedy: restore a regular control.sqlite3."
         ));
-    } else {
-        check_private_file(&control_path, failures);
-        match Connection::open_with_flags(&control_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        } else {
+            check_private_file(&control_path, failures);
+            match Connection::open_with_flags(&control_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         {
             Ok(connection) => {
                 let mut read_accounts = true;
@@ -400,6 +481,7 @@ fn doctor_control_accounts(data_dir: &Path, failures: &mut Vec<String>, reports:
                 "control database could not be opened; remedy: restore a readable control.sqlite3."
                     .into(),
             ),
+        }
         }
     }
 
@@ -518,6 +600,11 @@ fn doctor_control_accounts(data_dir: &Path, failures: &mut Vec<String>, reports:
                 "account {id} failed to open: database is unreadable; remedy: restore its content database."
             )),
         }
+    }
+    if !inventory_known {
+        // A plane that could not be read lists nothing, and comparing would
+        // report every local root as an orphan: the comparison is skipped.
+        accounts.extend(disk_roots.iter().cloned());
     }
     for id in disk_roots.difference(&accounts) {
         failures.push(format!(
@@ -1025,7 +1112,13 @@ pub fn doctor(data_dir: &Path, config_dir: &Path, bundled_assets: bool) -> Resul
         public_url: None,
         trust_proxy: None,
     };
-    doctor_with_hosting(data_dir, config_dir, bundled_assets, &config)
+    doctor_with_hosting(
+        data_dir,
+        config_dir,
+        bundled_assets,
+        &config,
+        DoctorControl::Sqlite,
+    )
 }
 
 pub fn doctor_with_hosting(
@@ -1033,6 +1126,7 @@ pub fn doctor_with_hosting(
     config_dir: &Path,
     bundled_assets: bool,
     hosting: &crate::hosting::PublicConfig,
+    control: DoctorControl,
 ) -> Result<(), String> {
     let mut failures = Vec::new();
     let mut reports = Vec::new();
@@ -1043,8 +1137,12 @@ pub fn doctor_with_hosting(
     } else {
         failures.push("compiled web assets are missing from this binary".into());
     }
-    if data_dir.join("control.sqlite3").exists() || data_dir.join("accounts").exists() {
-        doctor_control_accounts(data_dir, &mut failures, &mut reports);
+    let shared_control = matches!(control, DoctorControl::Shared(_));
+    if shared_control
+        || data_dir.join("control.sqlite3").exists()
+        || data_dir.join("accounts").exists()
+    {
+        doctor_control_accounts(data_dir, control, &mut failures, &mut reports);
     } else {
         let database = data_dir.join("eggui.sqlite3");
         if database.exists() {
@@ -3177,7 +3275,7 @@ api_key = "sk-backup-secret"
 
         let mut failures = Vec::new();
         let mut reports = Vec::new();
-        doctor_control_accounts(&data, &mut failures, &mut reports);
+        doctor_control_accounts(&data, DoctorControl::Sqlite, &mut failures, &mut reports);
 
         assert!(
             reports

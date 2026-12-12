@@ -144,6 +144,23 @@ fn bounded_resolver_domains(value: &str) -> String {
     hosts.join(",")
 }
 
+/// The outcome of a global-provider quota claim.
+///
+/// The claim is the point where the day's token budget is decided, so the
+/// caller needs to tell a spent budget from a budget it cannot read safely:
+/// the first is a 403 for this account, the second is a 503.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlobalProviderClaim {
+    /// The claim was inserted: this request may reach the provider.
+    Claimed,
+    /// The day's reported usage has reached the limit.
+    Exhausted,
+    /// A claim in the day is pending, unknown or partial, so the total is
+    /// not known safely and the request is refused rather than counted as
+    /// free.
+    Unavailable,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreError(pub String);
 
@@ -15610,6 +15627,69 @@ impl Store {
         }).await
     }
 
+    /// Reserve a global-provider call with the day's budget checked in the
+    /// same statement that inserts the claim.
+    ///
+    /// One immediate transaction holds the check and the insert, so two
+    /// requests cannot both pass the same total. The total counts reported
+    /// usage only; a claim that is pending, unknown or partial makes the
+    /// budget unavailable rather than spending it as zero, which is what a
+    /// crash between the claim and its usage event leaves behind.
+    pub async fn claim_global_provider_usage(
+        &self,
+        id: String,
+        run_id: String,
+        provider_id: String,
+        started_at_ms: i64,
+        day_start_ms: i64,
+        limit: i64,
+    ) -> Result<GlobalProviderClaim, StoreError> {
+        if id.trim().is_empty()
+            || id.len() > 128
+            || run_id.trim().is_empty()
+            || run_id.len() > 128
+            || provider_id.trim().is_empty()
+            || provider_id.len() > 128
+        {
+            return Err(StoreError("Invalid global provider usage claim.".into()));
+        }
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let run_exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1)",
+                [&run_id],
+                |row| row.get(0),
+            )?;
+            if !run_exists {
+                return Err(StoreError("Generation run was not found.".into()));
+            }
+            let inserted = transaction.execute(
+                "INSERT INTO global_provider_usage_claims(id,run_id,provider_id,started_at_ms,status)\n                 SELECT ?1,?2,?3,?4,'pending'\n                 WHERE NOT EXISTS(\n                   SELECT 1 FROM global_provider_usage_claims c\n                   LEFT JOIN global_provider_usage_events e ON e.claim_id=c.id\n                   WHERE c.started_at_ms>=?5\n                     AND (c.status<>'reported' OR e.sequence IS NULL\n                          OR e.input_tokens IS NULL OR e.output_tokens IS NULL)\n                 )\n                 AND (SELECT COALESCE(SUM(e.input_tokens+e.output_tokens),0)\n                      FROM global_provider_usage_claims c\n                      JOIN global_provider_usage_events e ON e.claim_id=c.id\n                      WHERE c.started_at_ms>=?5) < ?6",
+                params![id, run_id, provider_id, started_at_ms, day_start_ms, limit],
+            )?;
+            if inserted == 1 {
+                commit_timed(transaction)?;
+                return Ok(GlobalProviderClaim::Claimed);
+            }
+            // The refusal is diagnosed in the same transaction, so the
+            // answer describes the state the insert saw rather than a later
+            // one.
+            let pending: bool = transaction.query_row(
+                "SELECT EXISTS(\n                   SELECT 1 FROM global_provider_usage_claims c\n                   LEFT JOIN global_provider_usage_events e ON e.claim_id=c.id\n                   WHERE c.started_at_ms>=?1\n                     AND (c.status<>'reported' OR e.sequence IS NULL\n                          OR e.input_tokens IS NULL OR e.output_tokens IS NULL))",
+                [day_start_ms],
+                |row| row.get(0),
+            )?;
+            let outcome = if pending {
+                GlobalProviderClaim::Unavailable
+            } else {
+                GlobalProviderClaim::Exhausted
+            };
+            commit_timed(transaction)?;
+            Ok(outcome)
+        })
+        .await
+    }
+
     /// Remove a claim only when the provider backend rejected the request
     /// synchronously, before returning a stream that could reach upstream.
     pub async fn discard_global_provider_usage_claim(
@@ -22369,6 +22449,103 @@ mod tests {
             store.global_provider_tokens_since(3_000).await.unwrap(),
             Some(0)
         );
+    }
+
+    #[tokio::test]
+    async fn global_provider_claims_check_the_day_and_insert_in_one_statement() {
+        let (directory, store) = new_store().await;
+        let database_path = store.path().to_path_buf();
+        // The second handle opens before the run starts: opening a store
+        // recovers a run that is still in flight, and this test is about the
+        // claim, not about recovery.
+        let other = Store::open(database_path).await.unwrap();
+        let conversation = store.create_conversation().await.unwrap();
+        let started = begin(&store, &conversation.id).await;
+        let day_start_ms = 1_000;
+        let limit = 5;
+        let claim = |id: &str, now: i64| {
+            store.claim_global_provider_usage(
+                id.into(),
+                started.run.id.clone(),
+                "provider-global".into(),
+                now,
+                day_start_ms,
+                limit,
+            )
+        };
+        assert_eq!(
+            claim("claim-a", 1_000).await.unwrap(),
+            GlobalProviderClaim::Claimed
+        );
+        // A pending claim is unknown usage, not zero: a second claim is
+        // refused rather than counted as free.
+        assert_eq!(
+            claim("claim-b", 1_001).await.unwrap(),
+            GlobalProviderClaim::Unavailable
+        );
+        // The gate is the installation's, not the process's: a second
+        // handle on the same database sees the pending claim too.
+        assert_eq!(
+            other
+                .claim_global_provider_usage(
+                    "claim-other".into(),
+                    started.run.id.clone(),
+                    "provider-global".into(),
+                    1_002,
+                    day_start_ms,
+                    limit,
+                )
+                .await
+                .unwrap(),
+            GlobalProviderClaim::Unavailable
+        );
+        drop(other);
+        store
+            .append_global_provider_usage_event(
+                event(
+                    &started.run.id,
+                    1,
+                    GenerationEventKind::Usage {
+                        input_tokens: Some(3),
+                        output_tokens: Some(1),
+                    },
+                ),
+                "claim-a".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            claim("claim-c", 1_003).await.unwrap(),
+            GlobalProviderClaim::Claimed
+        );
+        store
+            .append_global_provider_usage_event(
+                event(
+                    &started.run.id,
+                    2,
+                    GenerationEventKind::Usage {
+                        input_tokens: Some(1),
+                        output_tokens: Some(1),
+                    },
+                ),
+                "claim-c".into(),
+            )
+            .await
+            .unwrap();
+        // Four tokens then two more is six, past the limit of five, so the
+        // next claim is refused rather than counted free.
+        assert_eq!(
+            claim("claim-d", 1_004).await.unwrap(),
+            GlobalProviderClaim::Exhausted
+        );
+        assert_eq!(
+            store
+                .global_provider_tokens_since(day_start_ms)
+                .await
+                .unwrap(),
+            Some(6)
+        );
+        drop(directory);
     }
 
     #[tokio::test]
