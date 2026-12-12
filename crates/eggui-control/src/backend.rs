@@ -1,0 +1,938 @@
+//! The control-plane store: one contract over two backends.
+//!
+//! ADR-0046 decision 1 makes the backend a choice. A self-hosted installation
+//! keeps one SQLite file per host and needs no database server; a multi-node
+//! installation shares one Postgres database so every node authenticates the
+//! same account and enforces the same limits. Both backends implement the same
+//! contract, so every caller is written against `ControlStore` and never learns
+//! which backend it reached.
+//!
+//! The inner type is an enum rather than a trait object on purpose: the
+//! contract is fixed when the crate is compiled, and dynamic dispatch would buy
+//! an allocation and nothing else.
+
+use std::path::{Path, PathBuf};
+
+use crate::{
+    Account, AuditEntry, ContentSchemaCounts, ControlBackend, ControlError, DueSchedule,
+    LaggingContentAccount, Role, Session, SqliteControl,
+    config::ControlConfig,
+    postgres::PostgresControl,
+    provider_access::{AccountQuota, GlobalProvider, ProviderAccessRefusal, ProviderGrant},
+};
+
+/// The control-plane store on whichever backend this node is configured for.
+#[derive(Debug, Clone)]
+pub struct ControlStore {
+    inner: Inner,
+}
+
+#[derive(Debug, Clone)]
+enum Inner {
+    Sqlite(SqliteControl),
+    Postgres(PostgresControl),
+}
+
+impl ControlStore {
+    /// Open the backend the configuration names.
+    pub async fn open_configured(config: &ControlConfig) -> Result<Self, ControlError> {
+        match config.backend {
+            ControlBackend::Sqlite => Self::open(config.local_root.join("control.sqlite3")).await,
+            ControlBackend::Postgres => Ok(Self::postgres(PostgresControl::connect(config).await?)),
+        }
+    }
+
+    /// Wrap a SQLite control database, creating and migrating it if needed.
+    ///
+    /// This is the shipped single-host path, so it stays the constructor a
+    /// caller reaches for when it has a data directory and no configuration.
+    pub async fn open(path: impl Into<PathBuf>) -> Result<Self, ControlError> {
+        Ok(Self::sqlite(SqliteControl::open(path).await?))
+    }
+
+    /// Wrap a SQLite control database from a synchronous context.
+    pub fn open_sync(path: impl Into<PathBuf>) -> Result<Self, ControlError> {
+        Ok(Self::sqlite(SqliteControl::open_sync(path)?))
+    }
+
+    /// Wrap an already-open SQLite backend.
+    pub fn sqlite(control: SqliteControl) -> Self {
+        Self {
+            inner: Inner::Sqlite(control),
+        }
+    }
+
+    /// Wrap an already-connected Postgres backend.
+    pub fn postgres(control: PostgresControl) -> Self {
+        Self {
+            inner: Inner::Postgres(control),
+        }
+    }
+
+    /// Which backend this store is on, for `readyz` and `doctor`.
+    pub fn backend(&self) -> ControlBackend {
+        match &self.inner {
+            Inner::Sqlite(_) => ControlBackend::Sqlite,
+            Inner::Postgres(_) => ControlBackend::Postgres,
+        }
+    }
+
+    /// The control database file, on the backend that has one.
+    ///
+    /// A Postgres control plane has no file, so this is `None` rather than a
+    /// misleading path. Node-local files that must exist on both backends are
+    /// under `local_root`.
+    pub fn path(&self) -> Option<&Path> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => Some(sqlite.path()),
+            Inner::Postgres(_) => None,
+        }
+    }
+
+    /// The directory holding this node's local control files.
+    ///
+    /// Provider journals and their locks stay beside the node even when the
+    /// control plane itself is shared, so this is the data directory on both
+    /// backends.
+    pub fn local_root(&self) -> &Path {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite
+                .path()
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new(".")),
+            Inner::Postgres(postgres) => postgres.local_root(),
+        }
+    }
+
+    /// The control schema version this store is at.
+    pub async fn schema_version(&self) -> Result<i64, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.schema_version().await,
+            Inner::Postgres(postgres) => postgres.schema_version().await,
+        }
+    }
+
+    pub async fn account_count(&self) -> Result<i64, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.account_count().await,
+            Inner::Postgres(postgres) => postgres.account_count().await,
+        }
+    }
+    pub async fn accounts_after(
+        &self,
+        after_id: Option<String>,
+        limit: usize,
+    ) -> Result<Vec<Account>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.accounts_after(after_id, limit).await,
+            Inner::Postgres(postgres) => postgres.accounts_after(after_id, limit).await,
+        }
+    }
+    pub async fn content_schema_of(&self, account_id: &str) -> Result<Option<i64>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.content_schema_of(account_id).await,
+            Inner::Postgres(postgres) => postgres.content_schema_of(account_id).await,
+        }
+    }
+    pub async fn record_content_schema(
+        &self,
+        account_id: &str,
+        version: i64,
+        checked_at_ms: i64,
+    ) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .record_content_schema(account_id, version, checked_at_ms)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .record_content_schema(account_id, version, checked_at_ms)
+                    .await
+            }
+        }
+    }
+    pub async fn content_schema_counts(
+        &self,
+        current: i64,
+    ) -> Result<ContentSchemaCounts, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.content_schema_counts(current).await,
+            Inner::Postgres(postgres) => postgres.content_schema_counts(current).await,
+        }
+    }
+    pub async fn lagging_content_accounts(
+        &self,
+        current: i64,
+    ) -> Result<Vec<LaggingContentAccount>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.lagging_content_accounts(current).await,
+            Inner::Postgres(postgres) => postgres.lagging_content_accounts(current).await,
+        }
+    }
+    pub async fn seed_account_schedules(
+        &self,
+        account_id: &str,
+        now_ms: i64,
+    ) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.seed_account_schedules(account_id, now_ms).await,
+            Inner::Postgres(postgres) => postgres.seed_account_schedules(account_id, now_ms).await,
+        }
+    }
+    pub async fn accounts_without_schedule(&self, kind: &str) -> Result<Vec<String>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.accounts_without_schedule(kind).await,
+            Inner::Postgres(postgres) => postgres.accounts_without_schedule(kind).await,
+        }
+    }
+    pub async fn upsert_schedule(
+        &self,
+        account_id: &str,
+        kind: &str,
+        next_at_ms: i64,
+        updated_at_ms: i64,
+    ) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .upsert_schedule(account_id, kind, next_at_ms, updated_at_ms)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .upsert_schedule(account_id, kind, next_at_ms, updated_at_ms)
+                    .await
+            }
+        }
+    }
+    pub async fn claim_due_schedules(
+        &self,
+        kinds: Vec<String>,
+        owner: String,
+        now_ms: i64,
+        lease_until_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<DueSchedule>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .claim_due_schedules(kinds, owner, now_ms, lease_until_ms, limit)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .claim_due_schedules(kinds, owner, now_ms, lease_until_ms, limit)
+                    .await
+            }
+        }
+    }
+    pub async fn advance_schedule(
+        &self,
+        account_id: &str,
+        kind: &str,
+        owner: &str,
+        next_at_ms: i64,
+        updated_at_ms: i64,
+    ) -> Result<bool, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .advance_schedule(account_id, kind, owner, next_at_ms, updated_at_ms)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .advance_schedule(account_id, kind, owner, next_at_ms, updated_at_ms)
+                    .await
+            }
+        }
+    }
+    pub async fn release_schedule(
+        &self,
+        account_id: &str,
+        kind: &str,
+        owner: &str,
+        updated_at_ms: i64,
+    ) -> Result<bool, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .release_schedule(account_id, kind, owner, updated_at_ms)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .release_schedule(account_id, kind, owner, updated_at_ms)
+                    .await
+            }
+        }
+    }
+    pub async fn list_accounts(&self) -> Result<Vec<Account>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.list_accounts().await,
+            Inner::Postgres(postgres) => postgres.list_accounts().await,
+        }
+    }
+    pub async fn accounts_to_service(&self) -> Result<Vec<Account>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.accounts_to_service().await,
+            Inner::Postgres(postgres) => postgres.accounts_to_service().await,
+        }
+    }
+    pub async fn accounts_to_service_among(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<Account>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.accounts_to_service_among(ids).await,
+            Inner::Postgres(postgres) => postgres.accounts_to_service_among(ids).await,
+        }
+    }
+    pub async fn account_by_username(
+        &self,
+        username: &str,
+    ) -> Result<Option<Account>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.account_by_username(username).await,
+            Inner::Postgres(postgres) => postgres.account_by_username(username).await,
+        }
+    }
+    pub async fn account_by_id(&self, id: &str) -> Result<Option<Account>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.account_by_id(id).await,
+            Inner::Postgres(postgres) => postgres.account_by_id(id).await,
+        }
+    }
+    pub async fn insert_account(&self, account: &Account) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.insert_account(account).await,
+            Inner::Postgres(postgres) => postgres.insert_account(account).await,
+        }
+    }
+    pub async fn set_password(
+        &self,
+        account_id: &str,
+        password_hash: &str,
+        must_change_password: bool,
+        updated_at_ms: i64,
+    ) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .set_password(
+                        account_id,
+                        password_hash,
+                        must_change_password,
+                        updated_at_ms,
+                    )
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .set_password(
+                        account_id,
+                        password_hash,
+                        must_change_password,
+                        updated_at_ms,
+                    )
+                    .await
+            }
+        }
+    }
+    pub async fn set_role(
+        &self,
+        account_id: &str,
+        role: &str,
+        updated_at_ms: i64,
+    ) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.set_role(account_id, role, updated_at_ms).await,
+            Inner::Postgres(postgres) => postgres.set_role(account_id, role, updated_at_ms).await,
+        }
+    }
+    pub async fn set_state(
+        &self,
+        account_id: &str,
+        state: &str,
+        updated_at_ms: i64,
+    ) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.set_state(account_id, state, updated_at_ms).await,
+            Inner::Postgres(postgres) => postgres.set_state(account_id, state, updated_at_ms).await,
+        }
+    }
+    pub async fn set_data_root(
+        &self,
+        account_id: &str,
+        data_root: &str,
+    ) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.set_data_root(account_id, data_root).await,
+            Inner::Postgres(postgres) => postgres.set_data_root(account_id, data_root).await,
+        }
+    }
+    pub async fn set_disabled_at(
+        &self,
+        account_id: &str,
+        disabled_at_ms: Option<i64>,
+    ) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.set_disabled_at(account_id, disabled_at_ms).await,
+            Inner::Postgres(postgres) => postgres.set_disabled_at(account_id, disabled_at_ms).await,
+        }
+    }
+    pub async fn touch_last_login(&self, account_id: &str, at_ms: i64) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.touch_last_login(account_id, at_ms).await,
+            Inner::Postgres(postgres) => postgres.touch_last_login(account_id, at_ms).await,
+        }
+    }
+    pub async fn insert_session(&self, session: &Session) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.insert_session(session).await,
+            Inner::Postgres(postgres) => postgres.insert_session(session).await,
+        }
+    }
+    pub async fn session_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<Session>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.session_by_token_hash(token_hash).await,
+            Inner::Postgres(postgres) => postgres.session_by_token_hash(token_hash).await,
+        }
+    }
+    pub async fn touch_session(
+        &self,
+        session_id: &str,
+        last_seen_at_ms: i64,
+        expires_at_ms: i64,
+    ) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .touch_session(session_id, last_seen_at_ms, expires_at_ms)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .touch_session(session_id, last_seen_at_ms, expires_at_ms)
+                    .await
+            }
+        }
+    }
+    pub async fn revoke_session(
+        &self,
+        session_id: &str,
+        revoked_at_ms: i64,
+    ) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.revoke_session(session_id, revoked_at_ms).await,
+            Inner::Postgres(postgres) => postgres.revoke_session(session_id, revoked_at_ms).await,
+        }
+    }
+    pub async fn revoke_other_sessions(
+        &self,
+        account_id: &str,
+        keep_session_id: Option<&str>,
+        revoked_at_ms: i64,
+    ) -> Result<u64, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .revoke_other_sessions(account_id, keep_session_id, revoked_at_ms)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .revoke_other_sessions(account_id, keep_session_id, revoked_at_ms)
+                    .await
+            }
+        }
+    }
+    pub async fn revoke_account_sessions(
+        &self,
+        account_id: &str,
+        revoked_at_ms: i64,
+    ) -> Result<u64, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .revoke_account_sessions(account_id, revoked_at_ms)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .revoke_account_sessions(account_id, revoked_at_ms)
+                    .await
+            }
+        }
+    }
+    pub async fn list_account_sessions(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<Session>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.list_account_sessions(account_id).await,
+            Inner::Postgres(postgres) => postgres.list_account_sessions(account_id).await,
+        }
+    }
+    pub async fn active_session_count(&self, account_id: &str) -> Result<i64, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.active_session_count(account_id).await,
+            Inner::Postgres(postgres) => postgres.active_session_count(account_id).await,
+        }
+    }
+    pub async fn oldest_live_sessions(
+        &self,
+        account_id: &str,
+        limit: usize,
+    ) -> Result<Vec<Session>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.oldest_live_sessions(account_id, limit).await,
+            Inner::Postgres(postgres) => postgres.oldest_live_sessions(account_id, limit).await,
+        }
+    }
+    pub async fn delete_expired_sessions(&self, now_ms: i64) -> Result<u64, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.delete_expired_sessions(now_ms).await,
+            Inner::Postgres(postgres) => postgres.delete_expired_sessions(now_ms).await,
+        }
+    }
+    pub async fn server_setting(&self, key: &str) -> Result<Option<String>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.server_setting(key).await,
+            Inner::Postgres(postgres) => postgres.server_setting(key).await,
+        }
+    }
+    pub async fn set_server_setting(&self, key: &str, value: &str) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.set_server_setting(key, value).await,
+            Inner::Postgres(postgres) => postgres.set_server_setting(key, value).await,
+        }
+    }
+    pub async fn list_roles(&self) -> Result<Vec<Role>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.list_roles().await,
+            Inner::Postgres(postgres) => postgres.list_roles().await,
+        }
+    }
+    pub async fn create_role(
+        &self,
+        role: Role,
+        actor: Option<&str>,
+        source: Option<&str>,
+    ) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.create_role(role, actor, source).await,
+            Inner::Postgres(postgres) => postgres.create_role(role, actor, source).await,
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_role(
+        &self,
+        id: &str,
+        name: &str,
+        permissions: Vec<String>,
+        expected_updated_at_ms: i64,
+        now: i64,
+        actor: Option<&str>,
+        source: Option<&str>,
+    ) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .update_role(
+                        id,
+                        name,
+                        permissions,
+                        expected_updated_at_ms,
+                        now,
+                        actor,
+                        source,
+                    )
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .update_role(
+                        id,
+                        name,
+                        permissions,
+                        expected_updated_at_ms,
+                        now,
+                        actor,
+                        source,
+                    )
+                    .await
+            }
+        }
+    }
+    pub async fn delete_role(
+        &self,
+        id: &str,
+        actor: Option<&str>,
+        source: Option<&str>,
+        now: i64,
+    ) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.delete_role(id, actor, source, now).await,
+            Inner::Postgres(postgres) => postgres.delete_role(id, actor, source, now).await,
+        }
+    }
+    pub async fn permissions_for_account(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<String>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.permissions_for_account(account_id).await,
+            Inner::Postgres(postgres) => postgres.permissions_for_account(account_id).await,
+        }
+    }
+    pub async fn append_audit(&self, entry: AuditEntry) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.append_audit(entry).await,
+            Inner::Postgres(postgres) => postgres.append_audit(entry).await,
+        }
+    }
+    pub async fn list_audit(
+        &self,
+        action: Option<String>,
+        actor: Option<String>,
+        since: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<AuditEntry>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.list_audit(action, actor, since, limit).await,
+            Inner::Postgres(postgres) => postgres.list_audit(action, actor, since, limit).await,
+        }
+    }
+    pub async fn list_live_sessions(&self) -> Result<Vec<Session>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.list_live_sessions().await,
+            Inner::Postgres(postgres) => postgres.list_live_sessions().await,
+        }
+    }
+    pub async fn insert_account_audited(
+        &self,
+        account: &Account,
+        actor: Option<&str>,
+        source: Option<&str>,
+    ) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.insert_account_audited(account, actor, source).await,
+            Inner::Postgres(postgres) => {
+                postgres
+                    .insert_account_audited(account, actor, source)
+                    .await
+            }
+        }
+    }
+    pub async fn update_account_audited(
+        &self,
+        id: &str,
+        role: Option<&str>,
+        state: Option<&str>,
+        actor: Option<&str>,
+        source: Option<&str>,
+        now: i64,
+    ) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .update_account_audited(id, role, state, actor, source, now)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .update_account_audited(id, role, state, actor, source, now)
+                    .await
+            }
+        }
+    }
+    pub async fn reset_password_audited(
+        &self,
+        id: &str,
+        hash: &str,
+        actor: Option<&str>,
+        source: Option<&str>,
+        now: i64,
+    ) -> Result<u64, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .reset_password_audited(id, hash, actor, source, now)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .reset_password_audited(id, hash, actor, source, now)
+                    .await
+            }
+        }
+    }
+    pub async fn change_password_audited(
+        &self,
+        id: &str,
+        hash: &str,
+        actor: Option<&str>,
+        source: Option<&str>,
+        now: i64,
+    ) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .change_password_audited(id, hash, actor, source, now)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .change_password_audited(id, hash, actor, source, now)
+                    .await
+            }
+        }
+    }
+    pub async fn set_server_setting_audited(
+        &self,
+        key: &str,
+        value: &str,
+        actor: Option<&str>,
+        source: Option<&str>,
+        now: i64,
+    ) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .set_server_setting_audited(key, value, actor, source, now)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .set_server_setting_audited(key, value, actor, source, now)
+                    .await
+            }
+        }
+    }
+    pub async fn insert_session_audited(
+        &self,
+        session: &Session,
+        source: Option<&str>,
+    ) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.insert_session_audited(session, source).await,
+            Inner::Postgres(postgres) => postgres.insert_session_audited(session, source).await,
+        }
+    }
+    pub async fn logout_session_audited(
+        &self,
+        id: &str,
+        actor: Option<&str>,
+        source: Option<&str>,
+        now: i64,
+    ) -> Result<bool, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.logout_session_audited(id, actor, source, now).await,
+            Inner::Postgres(postgres) => {
+                postgres
+                    .logout_session_audited(id, actor, source, now)
+                    .await
+            }
+        }
+    }
+    pub async fn revoke_session_audited(
+        &self,
+        id: &str,
+        actor: Option<&str>,
+        source: Option<&str>,
+        now: i64,
+    ) -> Result<bool, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.revoke_session_audited(id, actor, source, now).await,
+            Inner::Postgres(postgres) => {
+                postgres
+                    .revoke_session_audited(id, actor, source, now)
+                    .await
+            }
+        }
+    }
+    pub async fn revoke_account_sessions_audited(
+        &self,
+        id: &str,
+        actor: Option<&str>,
+        source: Option<&str>,
+        now: i64,
+    ) -> Result<u64, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .revoke_account_sessions_audited(id, actor, source, now)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .revoke_account_sessions_audited(id, actor, source, now)
+                    .await
+            }
+        }
+    }
+    pub async fn list_global_providers(&self) -> Result<Vec<GlobalProvider>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.list_global_providers().await,
+            Inner::Postgres(postgres) => postgres.list_global_providers().await,
+        }
+    }
+    pub async fn global_provider(&self, id: &str) -> Result<Option<GlobalProvider>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.global_provider(id).await,
+            Inner::Postgres(postgres) => postgres.global_provider(id).await,
+        }
+    }
+    pub async fn save_global_provider(
+        &self,
+        provider: GlobalProvider,
+        actor: Option<&str>,
+        source: Option<&str>,
+    ) -> Result<bool, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.save_global_provider(provider, actor, source).await,
+            Inner::Postgres(postgres) => {
+                postgres.save_global_provider(provider, actor, source).await
+            }
+        }
+    }
+    pub async fn set_global_provider_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+        actor: Option<&str>,
+        source: Option<&str>,
+        now: i64,
+    ) -> Result<bool, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .set_global_provider_enabled(id, enabled, actor, source, now)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .set_global_provider_enabled(id, enabled, actor, source, now)
+                    .await
+            }
+        }
+    }
+    pub async fn list_provider_grants(
+        &self,
+        provider_id: &str,
+    ) -> Result<Vec<ProviderGrant>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.list_provider_grants(provider_id).await,
+            Inner::Postgres(postgres) => postgres.list_provider_grants(provider_id).await,
+        }
+    }
+    pub async fn create_provider_grant(
+        &self,
+        provider_id: &str,
+        subject_type: &str,
+        subject_id: &str,
+        actor: Option<&str>,
+        source: Option<&str>,
+        now: i64,
+    ) -> Result<ProviderGrant, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .create_provider_grant(
+                        provider_id,
+                        subject_type,
+                        subject_id,
+                        actor,
+                        source,
+                        now,
+                    )
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .create_provider_grant(
+                        provider_id,
+                        subject_type,
+                        subject_id,
+                        actor,
+                        source,
+                        now,
+                    )
+                    .await
+            }
+        }
+    }
+    pub async fn revoke_provider_grant(
+        &self,
+        provider_id: &str,
+        grant_id: &str,
+        actor: Option<&str>,
+        source: Option<&str>,
+        now: i64,
+    ) -> Result<bool, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .revoke_provider_grant(provider_id, grant_id, actor, source, now)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .revoke_provider_grant(provider_id, grant_id, actor, source, now)
+                    .await
+            }
+        }
+    }
+    pub async fn resolve_global_provider(
+        &self,
+        account_id: &str,
+        provider_id: &str,
+    ) -> Result<GlobalProvider, ProviderAccessRefusal> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .resolve_global_provider(account_id, provider_id)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .resolve_global_provider(account_id, provider_id)
+                    .await
+            }
+        }
+    }
+    pub async fn account_quota(&self, account_id: &str) -> Result<AccountQuota, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.account_quota(account_id).await,
+            Inner::Postgres(postgres) => postgres.account_quota(account_id).await,
+        }
+    }
+    pub async fn set_account_quota(
+        &self,
+        account_id: &str,
+        quota: AccountQuota,
+        actor: Option<&str>,
+        source: Option<&str>,
+        now: i64,
+    ) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .set_account_quota(account_id, quota, actor, source, now)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .set_account_quota(account_id, quota, actor, source, now)
+                    .await
+            }
+        }
+    }
+}

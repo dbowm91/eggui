@@ -478,7 +478,12 @@ mod tests {
         for index in 0..50u32 {
             add_account(&state, &format!("seed{index:02}"), "active").await;
         }
-        let path = state.auth.control.path().to_path_buf();
+        let path = state
+            .auth
+            .control
+            .path()
+            .expect("the fixture is a sqlite control plane")
+            .to_path_buf();
         // An installation whose accounts predate the index, or a restore from
         // before it: the accounts exist and no schedule row does.
         {

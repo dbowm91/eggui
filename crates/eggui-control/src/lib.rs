@@ -8,8 +8,12 @@
 
 pub mod config;
 pub mod password;
+mod postgres;
+pub use postgres::PostgresControl;
 pub mod provider_access;
 pub use config::{ControlBackend, ControlConfig};
+mod backend;
+pub use backend::ControlStore;
 mod role_audit;
 pub mod token;
 
@@ -153,11 +157,11 @@ pub struct AuditEntry {
 
 /// The control-plane store.
 #[derive(Debug, Clone)]
-pub struct ControlStore {
+pub struct SqliteControl {
     path: PathBuf,
 }
 
-impl ControlStore {
+impl SqliteControl {
     /// Open the control database, creating and migrating it when needed.
     pub async fn open(path: impl Into<PathBuf>) -> Result<Self, ControlError> {
         let path = path.into();
@@ -1398,7 +1402,7 @@ mod tests {
             store.schema_version().await.unwrap(),
             CONTROL_SCHEMA_VERSION
         );
-        let connection = Connection::open(store.path()).unwrap();
+        let connection = Connection::open(store.path().expect("a sqlite fixture")).unwrap();
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
@@ -1445,7 +1449,7 @@ mod tests {
     #[tokio::test]
     async fn schema_six_creates_the_epoch_lease_and_bucket_tables() {
         let (store, _directory) = store().await;
-        let connection = Connection::open(store.path()).unwrap();
+        let connection = Connection::open(store.path().expect("a sqlite fixture")).unwrap();
         let epoch: i64 = connection
             .query_row("SELECT epoch FROM session_epoch WHERE id = 1", [], |row| {
                 row.get(0)

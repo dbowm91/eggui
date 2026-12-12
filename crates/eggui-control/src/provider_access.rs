@@ -1,5 +1,5 @@
 //! H004 metadata, grants and account quota storage. Provider keys are not stored here.
-use super::{AuditEntry, ControlError, ControlStore};
+use super::{AuditEntry, ControlError, SqliteControl};
 use rusqlite::OptionalExtension;
 use uuid::Uuid;
 
@@ -76,7 +76,7 @@ fn grant_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProviderGrant> {
 const PROVIDER_COLUMNS: &str =
     "id,name,kind,base_url,discovery_url,enabled,created_by,created_at_ms,updated_at_ms";
 
-impl ControlStore {
+impl SqliteControl {
     pub async fn list_global_providers(&self) -> Result<Vec<GlobalProvider>, ControlError> {
         self.call(|connection| {
             let mut statement = connection.prepare(&format!(
@@ -466,9 +466,9 @@ mod tests {
         }
     }
 
-    async fn fixture() -> (tempfile::TempDir, ControlStore) {
+    async fn fixture() -> (tempfile::TempDir, SqliteControl) {
         let directory = tempfile::tempdir().unwrap();
-        let store = ControlStore::open(directory.path().join("control.sqlite3"))
+        let store = SqliteControl::open(directory.path().join("control.sqlite3"))
             .await
             .unwrap();
         store
@@ -483,7 +483,7 @@ mod tests {
         (directory, store)
     }
 
-    async fn provider(store: &ControlStore, enabled: bool) -> GlobalProvider {
+    async fn provider(store: &SqliteControl, enabled: bool) -> GlobalProvider {
         let provider = GlobalProvider {
             id: "provider-a".into(),
             name: "Test provider".into(),
@@ -643,7 +643,7 @@ mod tests {
     #[test]
     fn schema_six_has_provider_tables_and_keeps_builtin_role_permissions() {
         let directory = tempfile::tempdir().unwrap();
-        let store = ControlStore::open_sync(directory.path().join("control.sqlite3")).unwrap();
+        let store = SqliteControl::open_sync(directory.path().join("control.sqlite3")).unwrap();
         let connection = rusqlite::Connection::open(store.path()).unwrap();
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -663,7 +663,7 @@ mod tests {
         assert_eq!(roles, vec![("admin".into(), 22), ("user".into(), 10)]);
     }
 
-    fn tokio_test_block_on_roles(store: &ControlStore) -> Vec<(String, usize)> {
+    fn tokio_test_block_on_roles(store: &SqliteControl) -> Vec<(String, usize)> {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

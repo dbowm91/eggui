@@ -1,5 +1,5 @@
 use super::{
-    Account, AuditEntry, ControlError, ControlStore, Role, Session, default_data_root,
+    Account, AuditEntry, ControlError, Role, Session, SqliteControl, default_data_root,
     insert_account_row,
 };
 use rusqlite::OptionalExtension;
@@ -56,7 +56,7 @@ pub(super) fn audit(c: &rusqlite::Connection, e: &AuditEntry) -> Result<(), Cont
     Ok(())
 }
 
-impl ControlStore {
+impl SqliteControl {
     pub async fn list_roles(&self) -> Result<Vec<Role>, ControlError> {
         self.call(|c| {
             let mut s=c.prepare("SELECT r.id,r.name,r.builtin,r.permissions_json,r.created_at_ms,r.updated_at_ms,COUNT(a.id) FROM roles r LEFT JOIN accounts a ON a.role_id=r.id GROUP BY r.id ORDER BY r.builtin DESC,r.name")?;

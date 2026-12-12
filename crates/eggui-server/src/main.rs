@@ -1036,13 +1036,7 @@ impl AppState {
     }
 
     pub(crate) async fn global_provider_manager(&self) -> Result<ProviderManager, String> {
-        let path = self
-            .auth
-            .control
-            .path()
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join("global-providers.toml");
+        let path = self.auth.control.local_root().join("global-providers.toml");
         self.global_provider_manager
             .get_or_try_init(|| async move { ProviderManager::open(path).await })
             .await
@@ -1208,7 +1202,11 @@ async fn migrate_accounts(data_dir: &Path) -> Result<(), Box<dyn std::error::Err
     data_lock.try_lock_exclusive().map_err(
         |_| "data_dir_in_use: stop the server before running eggui migrate --accounts all.",
     )?;
-    let control = Arc::new(ControlStore::open(data_dir.join("control.sqlite3")).await?);
+    // The backend is configuration, not a control row: the control database
+    // cannot hold the setting that names itself.
+    let control_config = eggui_control::ControlConfig::resolve(data_dir)
+        .map_err(|error| format!("the control plane could not be configured: {error}"))?;
+    let control = Arc::new(ControlStore::open_configured(&control_config).await?);
     let registry = accounts::AccountRegistry::new(control.clone(), data_dir.to_path_buf());
     let accounts = control.list_accounts().await?;
     let current = eggui_store::SCHEMA_VERSION;
@@ -1314,8 +1312,11 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     let _attachment_lock = local_ops::lock_attachments_async(&data_dir, false).await?;
     // H002: the control plane opens before the content database, because
     // the account names the data root that holds the content.
+    let control_config = eggui_control::ControlConfig::resolve(&data_dir)
+        .map_err(|error| format!("the control plane could not be configured: {error}"))?;
     let control = Arc::new(
-        ControlStore::open_sync(data_dir.join("control.sqlite3"))
+        ControlStore::open_configured(&control_config)
+            .await
             .map_err(|error| format!("the control database could not be opened: {error}"))?,
     );
     let configured_rate_limits = rate_limit::load_settings(&control)

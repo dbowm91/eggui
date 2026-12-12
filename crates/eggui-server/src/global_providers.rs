@@ -176,8 +176,8 @@ pub(crate) fn global_provider_lock_path_in_data_dir(data_dir: &Path) -> PathBuf 
     data_dir.join(GLOBAL_PROVIDER_LOCK_FILENAME)
 }
 
-fn global_provider_lock_path(control_path: &Path) -> PathBuf {
-    global_provider_lock_path_in_data_dir(control_path.parent().unwrap_or(Path::new(".")))
+fn global_provider_lock_path(data_dir: &Path) -> PathBuf {
+    global_provider_lock_path_in_data_dir(data_dir)
 }
 
 #[derive(Deserialize)]
@@ -255,11 +255,8 @@ fn connection_matches_provider(provider: &GlobalProvider, connection: &ProviderC
         && connection.models_url == provider.discovery_url
 }
 
-pub(crate) fn global_provider_journal_path(control_path: &Path) -> PathBuf {
-    control_path
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join(GLOBAL_PROVIDER_JOURNAL_FILENAME)
+pub(crate) fn global_provider_journal_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(GLOBAL_PROVIDER_JOURNAL_FILENAME)
 }
 
 async fn secure_journal_directory(parent: &Path) -> Result<(), String> {
@@ -445,11 +442,12 @@ pub(crate) async fn replay_pending_global_provider_writes(state: &AppState) -> R
 }
 
 async fn recover_global_provider_write_locked(state: &AppState) -> Result<(), String> {
-    let path = global_provider_journal_path(state.auth.control.path());
+    let path = global_provider_journal_path(state.auth.control.local_root());
     // The file lock comes first: a journal that another process is still
     // writing must not be read as a malformed pending write.
-    let _lock =
-        GlobalProviderFileLock::acquire(&global_provider_lock_path(state.auth.control.path()))?;
+    let _lock = GlobalProviderFileLock::acquire(&global_provider_lock_path(
+        state.auth.control.local_root(),
+    ))?;
     let Some(journal) = read_global_provider_journal(&path).await? else {
         return Ok(());
     };
@@ -465,10 +463,11 @@ async fn commit_global_provider_write(
     actor: Option<String>,
     source: Option<String>,
 ) -> Result<(), String> {
-    let path = global_provider_journal_path(state.auth.control.path());
-    let _lock =
-        GlobalProviderFileLock::acquire(&global_provider_lock_path(state.auth.control.path()))
-            .map_err(|error| format!("{error} Retry the provider change."))?;
+    let path = global_provider_journal_path(state.auth.control.local_root());
+    let _lock = GlobalProviderFileLock::acquire(&global_provider_lock_path(
+        state.auth.control.local_root(),
+    ))
+    .map_err(|error| format!("{error} Retry the provider change."))?;
     let journal = GlobalProviderWriteJournal::new(provider, connection, actor, source);
     write_global_provider_journal(&path, &journal).await?;
     apply_global_provider_journal(&state.auth.control, manager, &path, &journal).await
@@ -1014,7 +1013,7 @@ mod tests {
         let (_directory, control, manager) = test_stores().await;
         let journal = test_journal();
         let stable_id = journal.connection.id.clone();
-        let path = global_provider_journal_path(control.path());
+        let path = global_provider_journal_path(control.local_root());
         write_global_provider_journal(&path, &journal)
             .await
             .unwrap();
@@ -1061,7 +1060,7 @@ mod tests {
         let (_directory, control, manager) = test_stores().await;
         let journal = test_journal();
         let stable_id = journal.connection.id.clone();
-        let path = global_provider_journal_path(control.path());
+        let path = global_provider_journal_path(control.local_root());
         write_global_provider_journal(&path, &journal)
             .await
             .unwrap();
@@ -1089,7 +1088,7 @@ mod tests {
         let (_directory, control, manager) = test_stores().await;
         let journal = test_journal();
         let stable_id = journal.connection.id.clone();
-        let path = global_provider_journal_path(control.path());
+        let path = global_provider_journal_path(control.local_root());
         write_global_provider_journal(&path, &journal)
             .await
             .unwrap();
@@ -1139,7 +1138,7 @@ mod tests {
             .save_global_provider(old_provider.clone(), None, None)
             .await
             .unwrap();
-        let path = global_provider_journal_path(control.path());
+        let path = global_provider_journal_path(control.local_root());
         write_global_provider_journal(&path, &journal)
             .await
             .unwrap();
@@ -1176,7 +1175,7 @@ mod tests {
         let state = crate::AppState::new("127.0.0.1:1", providers, store);
         let journal = test_journal();
         let stable_id = journal.connection.id.clone();
-        let path = global_provider_journal_path(state.auth.control.path());
+        let path = global_provider_journal_path(state.auth.control.local_root());
         write_global_provider_journal(&path, &journal)
             .await
             .unwrap();
@@ -1239,7 +1238,7 @@ mod tests {
     #[tokio::test]
     async fn malformed_journal_fails_closed_without_leaking_its_contents() {
         let (_directory, control, manager) = test_stores().await;
-        let path = global_provider_journal_path(control.path());
+        let path = global_provider_journal_path(control.local_root());
         fs::write(&path, b"{ malformed: sk-malformed-journal-secret")
             .await
             .unwrap();
