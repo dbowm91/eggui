@@ -102,6 +102,45 @@ async fn content_schema_inventory_round_trips_through_the_control_plane() {
     assert!(store.lagging_content_accounts(71).await.unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn an_account_created_through_the_audited_route_is_due_for_every_kind() {
+    let (store, _directory) = store().await;
+    let admin = account("admin");
+    store.insert_account(&admin).await.unwrap();
+    // The admin route creates accounts through the audited insert, so this is
+    // the path a new hosted account takes.
+    let worker = account("worker");
+    store
+        .insert_account_audited(&worker, Some(&admin.id), Some("192.0.2.4"))
+        .await
+        .unwrap();
+    for kind in SCHEDULE_KINDS {
+        assert!(
+            store
+                .accounts_without_schedule(kind)
+                .await
+                .unwrap()
+                .is_empty(),
+            "{kind} should be seeded by the audited create"
+        );
+    }
+    let now = eggui_control::now_ms();
+    let due = store
+        .claim_due_schedules(
+            vec!["tasks".into()],
+            "owner-a".into(),
+            now,
+            now + 60_000,
+            32,
+        )
+        .await
+        .unwrap();
+    assert!(
+        due.iter().any(|row| row.account_id == "id-worker"),
+        "a newly created account is seen by the next tick"
+    );
+}
+
 fn lagging_account(username: &str, version: i64) -> eggui_control::LaggingContentAccount {
     eggui_control::LaggingContentAccount {
         id: format!("id-{username}"),

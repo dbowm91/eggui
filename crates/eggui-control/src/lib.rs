@@ -442,6 +442,37 @@ impl ControlStore {
         .await
     }
 
+    /// H009: the accounts among one claimed batch that may still serve content.
+    ///
+    /// The scheduler has already chosen its batch, so it must not read the whole
+    /// account list to learn whether a row's account is still active: that read is
+    /// O(accounts) on every tick, which is the cost the due index removes. The
+    /// filter is the same one the periodic passes use.
+    pub async fn accounts_to_service_among(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<Account>, ControlError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = ids.to_vec();
+        self.call(move |connection| {
+            let placeholders = (1..=ids.len())
+                .map(|index| format!("?{index}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!("SELECT a.id, a.username, a.display_name, a.password_hash, r.name, a.state, a.must_change_password, a.created_at_ms, a.updated_at_ms, a.last_login_at_ms, a.data_root, a.disabled_at_ms, a.role_id FROM accounts a JOIN roles r ON r.id = a.role_id WHERE a.state = 'active' AND a.disabled_at_ms IS NULL AND a.id IN ({placeholders})");
+            let mut statement = connection.prepare(&sql)?;
+            let rows = statement.query_map(rusqlite::params_from_iter(ids.iter()), account_from_row)?;
+            let mut accounts = Vec::new();
+            for row in rows {
+                accounts.push(row?);
+            }
+            Ok(accounts)
+        })
+        .await
+    }
+
     /// Look an account up by username.
     pub async fn account_by_username(
         &self,
@@ -871,6 +902,11 @@ pub(crate) fn insert_account_row(
         "INSERT INTO accounts(id, username, display_name, password_hash, role_id, state, must_change_password, created_at_ms, updated_at_ms, last_login_at_ms, data_root, disabled_at_ms) VALUES(?1,?2,?3,?4,COALESCE((SELECT id FROM roles WHERE id=?5),(SELECT id FROM roles WHERE name=?6)),?7,?8,?9,?10,?11,?12,?13)",
         rusqlite::params![account.id,account.username,account.display_name,account.password_hash,account.role_id,account.role,account.state,i64::from(account.must_change_password),account.created_at_ms,account.updated_at_ms,account.last_login_at_ms,data_root,account.disabled_at_ms],
     )?;
+    // H009: every account that exists has one schedule row per kind, so a new
+    // account is due on the next tick. Both insert paths go through this row
+    // writer, and the audited one is the admin route's, so seeding here is what
+    // keeps a newly created account from waiting for a restart.
+    insert_schedule_rows(connection, &account.id, account.created_at_ms)?;
     Ok(())
 }
 
