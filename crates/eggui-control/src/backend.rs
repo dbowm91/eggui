@@ -14,8 +14,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::{
-    Account, AuditEntry, ContentSchemaCounts, ControlBackend, ControlError, DueSchedule,
-    LaggingContentAccount, Role, Session, SqliteControl,
+    Account, AccountMove, AccountPlacement, AuditEntry, ContentSchemaCounts, ControlBackend,
+    ControlError, DueSchedule, LaggingContentAccount, Node, Role, Session, SqliteControl,
     config::ControlConfig,
     postgres::PostgresControl,
     provider_access::{AccountQuota, GlobalProvider, ProviderAccessRefusal, ProviderGrant},
@@ -1029,6 +1029,193 @@ impl ControlStore {
                     .heartbeat_stream_leases(node_id, expires_at_ms, now_ms)
                     .await
             }
+        }
+    }
+
+    /// Register a node, or refresh the row of a node that already exists.
+    pub async fn register_node(&self, node: &Node) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.register_node(node).await,
+            Inner::Postgres(postgres) => postgres.register_node(node).await,
+        }
+    }
+
+    /// Record that a node is alive and what it is holding.
+    pub async fn heartbeat_node(
+        &self,
+        node_id: &str,
+        heartbeat_at_ms: i64,
+        open_runtimes: i64,
+        active_streams: i64,
+    ) -> Result<bool, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .heartbeat_node(node_id, heartbeat_at_ms, open_runtimes, active_streams)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .heartbeat_node(node_id, heartbeat_at_ms, open_runtimes, active_streams)
+                    .await
+            }
+        }
+    }
+
+    /// Read one node.
+    pub async fn node_by_id(&self, node_id: &str) -> Result<Option<Node>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.node_by_id(node_id).await,
+            Inner::Postgres(postgres) => postgres.node_by_id(node_id).await,
+        }
+    }
+
+    /// Every registered node.
+    pub async fn list_nodes(&self) -> Result<Vec<Node>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.list_nodes().await,
+            Inner::Postgres(postgres) => postgres.list_nodes().await,
+        }
+    }
+
+    /// Set a node's state, for draining or for marking it unreachable.
+    pub async fn set_node_state(
+        &self,
+        node_id: &str,
+        state: &str,
+        updated_at_ms: i64,
+    ) -> Result<bool, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.set_node_state(node_id, state, updated_at_ms).await,
+            Inner::Postgres(postgres) => {
+                postgres.set_node_state(node_id, state, updated_at_ms).await
+            }
+        }
+    }
+
+    /// Read the placement of one account.
+    pub async fn placement_for(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<AccountPlacement>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.placement_for(account_id).await,
+            Inner::Postgres(postgres) => postgres.placement_for(account_id).await,
+        }
+    }
+
+    /// Every placement.
+    pub async fn list_placements(&self) -> Result<Vec<AccountPlacement>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.list_placements().await,
+            Inner::Postgres(postgres) => postgres.list_placements().await,
+        }
+    }
+
+    /// The placements of one node.
+    pub async fn placements_by_node(
+        &self,
+        node_id: &str,
+    ) -> Result<Vec<AccountPlacement>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.placements_by_node(node_id).await,
+            Inner::Postgres(postgres) => postgres.placements_by_node(node_id).await,
+        }
+    }
+
+    /// Place an account on a node, or move it to one.
+    ///
+    /// The write is compare-and-swap on the generation: a write that carries a
+    /// stale generation is refused.
+    pub async fn place_account(
+        &self,
+        account_id: &str,
+        node_id: &str,
+        expected_generation: Option<i64>,
+        now_ms: i64,
+    ) -> Result<AccountPlacement, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .place_account(account_id, node_id, expected_generation, now_ms)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .place_account(account_id, node_id, expected_generation, now_ms)
+                    .await
+            }
+        }
+    }
+
+    /// Set the state of one placement.
+    pub async fn set_placement_state(
+        &self,
+        account_id: &str,
+        state: &str,
+        now_ms: i64,
+    ) -> Result<bool, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.set_placement_state(account_id, state, now_ms).await,
+            Inner::Postgres(postgres) => {
+                postgres
+                    .set_placement_state(account_id, state, now_ms)
+                    .await
+            }
+        }
+    }
+
+    /// Open a move for one account.
+    pub async fn begin_move(
+        &self,
+        account_id: &str,
+        from_node: &str,
+        to_node: &str,
+        now_ms: i64,
+    ) -> Result<bool, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .begin_move(account_id, from_node, to_node, now_ms)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .begin_move(account_id, from_node, to_node, now_ms)
+                    .await
+            }
+        }
+    }
+
+    /// Record that a move finished and every hash was verified.
+    pub async fn complete_move(&self, account_id: &str, now_ms: i64) -> Result<bool, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.complete_move(account_id, now_ms).await,
+            Inner::Postgres(postgres) => postgres.complete_move(account_id, now_ms).await,
+        }
+    }
+
+    /// Abort a move and leave the account on its source node.
+    pub async fn abort_move(&self, account_id: &str) -> Result<bool, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.abort_move(account_id).await,
+            Inner::Postgres(postgres) => postgres.abort_move(account_id).await,
+        }
+    }
+
+    /// Read the move of one account.
+    pub async fn move_for(&self, account_id: &str) -> Result<Option<AccountMove>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.move_for(account_id).await,
+            Inner::Postgres(postgres) => postgres.move_for(account_id).await,
+        }
+    }
+
+    /// Every move row.
+    pub async fn list_moves(&self) -> Result<Vec<AccountMove>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.list_moves().await,
+            Inner::Postgres(postgres) => postgres.list_moves().await,
         }
     }
 }

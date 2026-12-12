@@ -171,3 +171,91 @@ async fn postgres_runs_shared_control_contract() {
     })
     .await;
 }
+
+/// A plane that predates schema 7 upgrades in place, keeping its rows.
+///
+/// The older shape is applied by hand so the test exercises the real path: a
+/// shared plane that gained a schema must not lose its accounts to a cutover.
+#[tokio::test]
+async fn a_plane_at_the_older_schema_upgrades_in_place_and_keeps_its_rows() {
+    let Some(dsn) = configured_dsn() else {
+        skip("schema upgrade");
+        return;
+    };
+
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let schema = format!("eggui_test_{started}_{}", uuid::Uuid::new_v4().simple());
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&dsn)
+        .await
+        .expect("the control test database should accept a connection");
+    sqlx::raw_sql(&format!("CREATE SCHEMA \"{schema}\""))
+        .execute(&admin)
+        .await
+        .expect("the control test schema should be creatable");
+
+    let options = sqlx::postgres::PgConnectOptions::from_str(&dsn)
+        .expect("the test DSN should parse")
+        .options([("search_path", &schema)]);
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options)
+        .await
+        .expect("the isolated schema should accept a connection");
+    sqlx::raw_sql(include_str!("../../migrations/postgres/0006_control.sql"))
+        .execute(&pool)
+        .await
+        .expect("the older baseline should apply");
+    sqlx::query("INSERT INTO server_settings(key, value) VALUES('upgrade-proof','kept')")
+        .execute(&pool)
+        .await
+        .expect("the fixture setting should insert");
+    let before: i64 = sqlx::query_scalar("SELECT schema_version FROM control_meta")
+        .fetch_one(&pool)
+        .await
+        .expect("the metadata row should read");
+    assert_eq!(before, 6, "the fixture starts at the older schema");
+
+    let directory = std::env::temp_dir().join("eggui-control-tests");
+    std::fs::create_dir_all(&directory).ok();
+    let control = PostgresControl::connect_in_schema(
+        &dsn,
+        std::env::var("EGGUI_CONTROL_PASSWORD").ok().as_deref(),
+        &schema,
+        &directory,
+    )
+    .await
+    .expect("the older plane should open and upgrade");
+
+    let after = control.schema_version().await.unwrap();
+    assert_eq!(after, crate::CONTROL_SCHEMA_VERSION);
+    assert_eq!(after, 7);
+
+    let kept: Option<String> =
+        sqlx::query_scalar("SELECT value FROM server_settings WHERE key='upgrade-proof'")
+            .fetch_optional(&pool)
+            .await
+            .expect("the setting should read");
+    assert_eq!(kept.as_deref(), Some("kept"));
+
+    for table in ["nodes", "account_placement", "account_move"] {
+        let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(table)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(exists, "{table} should exist after the upgrade");
+    }
+
+    pool.close().await;
+    control.pool.close().await;
+    sqlx::raw_sql(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+        .execute(&admin)
+        .await
+        .expect("the test schema should drop");
+    admin.close().await;
+}

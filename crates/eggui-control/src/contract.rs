@@ -1137,6 +1137,26 @@ const CHECKS: &[(&str, Check)] = &[
         "a_role_with_an_unknown_permission_name_is_refused",
         check_a_role_with_an_unknown_permission_name_is_refused,
     ),
+    (
+        "a_node_registers_heartbeats_and_is_listed",
+        check_a_node_registers_heartbeats_and_is_listed,
+    ),
+    (
+        "an_account_is_placed_on_a_node_and_read_back",
+        check_an_account_is_placed_on_a_node_and_read_back,
+    ),
+    (
+        "a_stale_generation_is_refused_and_leaves_the_placement_alone",
+        check_a_stale_generation_is_refused_and_leaves_the_placement_alone,
+    ),
+    (
+        "a_move_marks_the_placement_moving_and_an_abort_leaves_it_on_the_source",
+        check_a_move_marks_the_placement_moving_and_an_abort_leaves_it_on_the_source,
+    ),
+    (
+        "a_verified_move_is_recorded_with_its_instant",
+        check_a_verified_move_is_recorded_with_its_instant,
+    ),
 ];
 
 pub(crate) async fn run_suite<F, Fut>(mut open: F)
@@ -1151,6 +1171,230 @@ where
         drop(store);
         close.await;
     }
+}
+
+fn node(node_id: &str, generation: i64) -> Node {
+    Node {
+        node_id: node_id.to_owned(),
+        endpoint: format!("http://127.0.0.1:8080/{node_id}"),
+        node_role: "content".to_owned(),
+        generation,
+        capacity_runtimes: 32,
+        capacity_streams: 16,
+        open_runtimes: 0,
+        active_streams: 0,
+        state: "ready".to_owned(),
+        heartbeat_at_ms: 0,
+        release: "test".to_owned(),
+    }
+}
+
+fn check_a_node_registers_heartbeats_and_is_listed(store: &ControlStore) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let now = now_ms();
+        store.register_node(&node("node-a", 1)).await.unwrap();
+
+        let read = store.node_by_id("node-a").await.unwrap().unwrap();
+        assert_eq!(read.generation, 1);
+        assert_eq!(read.state, "ready");
+        assert_eq!(read.node_role, "content");
+
+        assert!(store.heartbeat_node("node-a", now, 3, 7).await.unwrap());
+        let read = store.node_by_id("node-a").await.unwrap().unwrap();
+        assert_eq!(read.heartbeat_at_ms, now);
+        assert_eq!(read.open_runtimes, 3);
+        assert_eq!(read.active_streams, 7);
+        // The capacity the node registered is its limit, not its usage, so
+        // the router can tell a full node from a busy one.
+        assert_eq!(read.capacity_runtimes, 32);
+        assert_eq!(read.capacity_streams, 16);
+
+        // An unknown node is not heartbeated, so it learns to register again.
+        assert!(!store.heartbeat_node("node-z", now, 0, 0).await.unwrap());
+
+        store.register_node(&node("node-b", 1)).await.unwrap();
+        let all = store.list_nodes().await.unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].node_id, "node-a");
+        assert_eq!(all[1].node_id, "node-b");
+
+        assert!(
+            store
+                .set_node_state("node-b", "draining", now)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.node_by_id("node-b").await.unwrap().unwrap().state,
+            "draining"
+        );
+        assert!(
+            store
+                .set_node_state("node-b", "not-a-state", now)
+                .await
+                .is_err()
+        );
+    })
+}
+
+fn check_an_account_is_placed_on_a_node_and_read_back(store: &ControlStore) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let now = now_ms();
+        store
+            .insert_account(&account("alpha", "hash"))
+            .await
+            .unwrap();
+        store
+            .insert_account(&account("beta", "hash"))
+            .await
+            .unwrap();
+
+        let placement = store
+            .place_account("id-alpha", "node-a", None, now)
+            .await
+            .unwrap();
+        assert_eq!(placement.generation, 1);
+        assert_eq!(placement.state, "ready");
+        assert_eq!(placement.node_id, "node-a");
+
+        store
+            .place_account("id-beta", "node-b", None, now)
+            .await
+            .unwrap();
+
+        let read = store.placement_for("id-alpha").await.unwrap().unwrap();
+        assert_eq!(read.node_id, "node-a");
+        assert_eq!(read.generation, 1);
+
+        let all = store.list_placements().await.unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].account_id, "id-alpha");
+        assert_eq!(all[1].account_id, "id-beta");
+
+        let on_a = store.placements_by_node("node-a").await.unwrap();
+        assert_eq!(on_a.len(), 1);
+        assert_eq!(on_a[0].account_id, "id-alpha");
+        let on_b = store.placements_by_node("node-b").await.unwrap();
+        assert_eq!(on_b.len(), 1);
+        assert_eq!(on_b[0].account_id, "id-beta");
+    })
+}
+
+fn check_a_stale_generation_is_refused_and_leaves_the_placement_alone(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let now = now_ms();
+        store
+            .insert_account(&account("alpha", "hash"))
+            .await
+            .unwrap();
+        store
+            .place_account("id-alpha", "node-a", None, now)
+            .await
+            .unwrap();
+
+        // The first move observes generation 1 and succeeds.
+        let moved = store
+            .place_account("id-alpha", "node-b", Some(1), now)
+            .await
+            .unwrap();
+        assert_eq!(moved.generation, 2);
+        assert_eq!(moved.node_id, "node-b");
+
+        // A retry that still carries generation 1 is stale and refused, so no
+        // sequence of retries can place the account on a third node.
+        let refused = store
+            .place_account("id-alpha", "node-c", Some(1), now)
+            .await;
+        assert!(refused.is_err(), "a stale generation must be refused");
+        assert!(
+            refused
+                .unwrap_err()
+                .0
+                .contains("placement_generation_stale")
+        );
+
+        // A caller with no observation may not move an account that already
+        // has a placement.
+        let unobserved = store.place_account("id-alpha", "node-d", None, now).await;
+        assert!(unobserved.is_err());
+
+        let read = store.placement_for("id-alpha").await.unwrap().unwrap();
+        assert_eq!(read.node_id, "node-b");
+        assert_eq!(read.generation, 2);
+    })
+}
+
+fn check_a_move_marks_the_placement_moving_and_an_abort_leaves_it_on_the_source(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let now = now_ms();
+        store
+            .insert_account(&account("alpha", "hash"))
+            .await
+            .unwrap();
+        store
+            .place_account("id-alpha", "node-a", None, now)
+            .await
+            .unwrap();
+
+        assert!(
+            store
+                .begin_move("id-alpha", "node-a", "node-b", now)
+                .await
+                .unwrap()
+        );
+        let read = store.placement_for("id-alpha").await.unwrap().unwrap();
+        assert_eq!(read.state, "moving");
+        assert_eq!(read.node_id, "node-a");
+
+        let entry = store.move_for("id-alpha").await.unwrap().unwrap();
+        assert_eq!(entry.state, "moving");
+        assert_eq!(entry.from_node.as_deref(), Some("node-a"));
+        assert_eq!(entry.to_node.as_deref(), Some("node-b"));
+
+        // An aborted move leaves the account on its source node.
+        assert!(store.abort_move("id-alpha").await.unwrap());
+        let read = store.placement_for("id-alpha").await.unwrap().unwrap();
+        assert_eq!(read.state, "ready");
+        assert_eq!(read.node_id, "node-a");
+        assert_eq!(
+            store.move_for("id-alpha").await.unwrap().unwrap().state,
+            "aborted"
+        );
+    })
+}
+
+fn check_a_verified_move_is_recorded_with_its_instant(store: &ControlStore) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let now = now_ms();
+        store
+            .insert_account(&account("alpha", "hash"))
+            .await
+            .unwrap();
+        store
+            .place_account("id-alpha", "node-a", None, now)
+            .await
+            .unwrap();
+        store
+            .begin_move("id-alpha", "node-a", "node-b", now)
+            .await
+            .unwrap();
+        assert!(store.complete_move("id-alpha", now + 5).await.unwrap());
+
+        let entry = store.move_for("id-alpha").await.unwrap().unwrap();
+        assert_eq!(entry.state, "verified");
+        assert_eq!(entry.verified_at_ms, Some(now + 5));
+
+        // A move that is already verified cannot be completed twice.
+        assert!(!store.complete_move("id-alpha", now + 6).await.unwrap());
+
+        let moves = store.list_moves().await.unwrap();
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].account_id, "id-alpha");
+    })
 }
 
 #[cfg(test)]

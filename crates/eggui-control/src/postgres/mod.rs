@@ -22,6 +22,7 @@ use crate::{AuditEntry, ControlError, config::ControlConfig};
 mod accounts;
 mod limits;
 mod migrate;
+mod nodes;
 mod providers;
 mod roles_audit;
 mod schedule;
@@ -37,6 +38,17 @@ const SCHEMA_LOCK_KEY: i64 = 5_191_001_146;
 /// The baseline script, which creates the control plane at the version this
 /// binary supports.
 const BASELINE: &str = include_str!("../../migrations/postgres/0006_control.sql");
+
+/// The Postgres increment that carries a plane from one schema to the next.
+///
+/// The baseline creates the shared shape; every later schema is a delta, so
+/// an existing plane upgrades in place instead of being cut over again.
+fn postgres_increment(version: i64) -> Option<&'static str> {
+    match version {
+        7 => Some(include_str!("../../migrations/postgres/0007_control.sql")),
+        _ => None,
+    }
+}
 
 /// A control plane in one Postgres database shared by every node.
 #[derive(Debug, Clone)]
@@ -131,18 +143,29 @@ impl PostgresControl {
             .await
             .map_err(|error| ControlError(format!("control_schema_unreadable: {error}")))?
             .get("schema_version");
-        transaction.commit().await?;
         let supported = crate::CONTROL_SCHEMA_VERSION;
         if version > supported {
+            transaction.commit().await?;
             return Err(ControlError(format!(
                 "Control database schema version {version} is newer than this EggUI binary (supports up to {supported})."
             )));
         }
-        if version < supported {
-            return Err(ControlError(format!(
-                "control_schema_outdated: the Postgres control plane is at schema {version} and this binary needs {supported}; remedy: run eggui control migrate --to postgres again"
-            )));
+        // An older plane is upgraded in place, one schema at a time, in the
+        // same transaction as the advisory lock. This replaces the old
+        // refusal that asked for a cutover: a shared plane that gained a
+        // schema must not lose its rows to a re-cutover.
+        let mut version = version;
+        while version < supported {
+            let next = version + 1;
+            let script = postgres_increment(next).ok_or_else(|| {
+                ControlError(format!(
+                    "control_schema_unknown: this binary has no Postgres migration for schema {next}"
+                ))
+            })?;
+            sqlx::raw_sql(script).execute(&mut *transaction).await?;
+            version = next;
         }
+        transaction.commit().await?;
         Ok(())
     }
 

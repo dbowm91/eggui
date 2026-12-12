@@ -93,6 +93,46 @@ const TABLES: &[Table] = &[
         order_by: "id",
     },
     Table {
+        name: "nodes",
+        columns: &[
+            column("node_id", ColumnKind::Text),
+            column("endpoint", ColumnKind::Text),
+            column("node_role", ColumnKind::Text),
+            column("generation", ColumnKind::Integer),
+            column("capacity_runtimes", ColumnKind::Integer),
+            column("capacity_streams", ColumnKind::Integer),
+            column("open_runtimes", ColumnKind::Integer),
+            column("active_streams", ColumnKind::Integer),
+            column("state", ColumnKind::Text),
+            column("heartbeat_at_ms", ColumnKind::Integer),
+            column("release", ColumnKind::Text),
+        ],
+        order_by: "node_id",
+    },
+    Table {
+        name: "account_placement",
+        columns: &[
+            column("account_id", ColumnKind::Text),
+            column("node_id", ColumnKind::Text),
+            column("generation", ColumnKind::Integer),
+            column("state", ColumnKind::Text),
+            column("updated_at_ms", ColumnKind::Integer),
+        ],
+        order_by: "account_id",
+    },
+    Table {
+        name: "account_move",
+        columns: &[
+            column("account_id", ColumnKind::Text),
+            column("from_node", ColumnKind::NullableText),
+            column("to_node", ColumnKind::NullableText),
+            column("state", ColumnKind::Text),
+            column("started_at_ms", ColumnKind::NullableInteger),
+            column("verified_at_ms", ColumnKind::NullableInteger),
+        ],
+        order_by: "account_id",
+    },
+    Table {
         name: "sessions",
         columns: &[
             column("id", ColumnKind::Text),
@@ -476,7 +516,7 @@ impl PostgresControl {
 mod tests {
     use super::*;
     use crate::{
-        Account, AuditEntry, ControlBackend, Role, Session,
+        Account, AuditEntry, ControlBackend, Node, Role, Session,
         provider_access::{AccountQuota, GlobalProvider},
     };
     use sqlx::{PgPool, Row, postgres::PgPoolOptions};
@@ -514,6 +554,9 @@ mod tests {
             "session_epoch",
             "rate_buckets",
             "stream_leases",
+            "nodes",
+            "account_placement",
+            "account_move",
         ];
         let mut snapshot = Vec::with_capacity(names.len());
         for name in names {
@@ -659,6 +702,34 @@ mod tests {
         assert!(
             source
                 .acquire_stream_lease(&account.id, "copy-node", 2, now + 60_000, now + 12,)
+                .await
+                .unwrap()
+        );
+        // The node registry, the placement and the move journal are part of
+        // the shared shape, so the cutover has to carry them too.
+        source
+            .register_node(&Node {
+                node_id: "copy-node".into(),
+                endpoint: "http://127.0.0.1:8080/copy-node".into(),
+                node_role: "content".into(),
+                generation: 1,
+                capacity_runtimes: 32,
+                capacity_streams: 16,
+                open_runtimes: 1,
+                active_streams: 1,
+                state: "ready".into(),
+                heartbeat_at_ms: now + 13,
+                release: "copy-fixture".into(),
+            })
+            .await
+            .unwrap();
+        source
+            .place_account(&account.id, "copy-node", None, now + 14)
+            .await
+            .unwrap();
+        assert!(
+            source
+                .begin_move(&account.id, "copy-node", "copy-node-two", now + 15)
                 .await
                 .unwrap()
         );

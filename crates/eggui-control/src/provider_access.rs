@@ -479,7 +479,7 @@ mod tests {
             .insert_account(&account("account-b", "user", "user", 1))
             .await
             .unwrap();
-        assert_eq!(CONTROL_SCHEMA_VERSION, 6);
+        assert_eq!(CONTROL_SCHEMA_VERSION, 7);
         (directory, store)
     }
 
