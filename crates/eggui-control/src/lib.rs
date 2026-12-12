@@ -17,7 +17,7 @@ use rusqlite::{Connection, OptionalExtension};
 use tokio::task;
 
 /// The control schema version this binary understands.
-pub const CONTROL_SCHEMA_VERSION: i64 = 4;
+pub const CONTROL_SCHEMA_VERSION: i64 = 5;
 
 /// The maximum number of live sessions one account may hold.
 pub const MAX_SESSIONS_PER_ACCOUNT: usize = 10;
@@ -74,6 +74,40 @@ pub fn default_data_root(data_dir: &Path, account_id: &str) -> String {
         .join(account_id)
         .to_string_lossy()
         .into_owned()
+}
+
+/// Schedule kinds persisted in the control plane.
+pub const SCHEDULE_KINDS: [&str; 6] = [
+    "tasks",
+    "bots",
+    "maintenance",
+    "library",
+    "memory",
+    "coding",
+];
+
+/// One leased account-work row selected by a scheduler tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DueSchedule {
+    pub account_id: String,
+    pub kind: String,
+    pub next_at_ms: i64,
+}
+
+/// Read-only aggregate of account content schema state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentSchemaCounts {
+    pub current: i64,
+    pub lagging: i64,
+    pub unknown: i64,
+}
+
+/// Account whose known content schema trails this binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaggingContentAccount {
+    pub id: String,
+    pub username: String,
+    pub content_schema_version: i64,
 }
 
 /// One live or revoked session.
@@ -174,6 +208,168 @@ impl ControlStore {
             Ok(count)
         })
         .await
+    }
+
+    /// Return a bounded slice of accounts whose content inventory is unknown.
+    pub async fn accounts_after(
+        &self,
+        after_id: Option<String>,
+        limit: usize,
+    ) -> Result<Vec<Account>, ControlError> {
+        self.call(move |connection| {
+            let mut statement = connection.prepare("SELECT a.id, a.username, a.display_name, a.password_hash, r.name, a.state, a.must_change_password, a.created_at_ms, a.updated_at_ms, a.last_login_at_ms, a.data_root, a.disabled_at_ms, a.role_id FROM accounts a JOIN roles r ON r.id = a.role_id WHERE a.content_checked_at_ms IS NULL AND (?1 IS NULL OR a.id > ?1) ORDER BY a.id LIMIT ?2")?;
+            let rows = statement.query_map(rusqlite::params![after_id, limit.clamp(1, 128) as i64], account_from_row)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(ControlError::from)
+        }).await
+    }
+
+    /// Persist the content schema known after an account database was opened.
+    pub async fn record_content_schema(
+        &self,
+        account_id: &str,
+        version: i64,
+        checked_at_ms: i64,
+    ) -> Result<(), ControlError> {
+        let account_id = account_id.to_owned();
+        self.call(move |connection| {
+            connection.execute("UPDATE accounts SET content_schema_version=?2, content_checked_at_ms=?3 WHERE id=?1", rusqlite::params![account_id, version, checked_at_ms])?;
+            Ok(())
+        }).await
+    }
+
+    /// Aggregate current, lagging and not-yet-checked content schemas.
+    pub async fn content_schema_counts(
+        &self,
+        current: i64,
+    ) -> Result<ContentSchemaCounts, ControlError> {
+        self.call(move |connection| {
+            connection
+                .query_row(
+                    "SELECT SUM(CASE WHEN content_checked_at_ms IS NOT NULL AND content_schema_version >= ?1 THEN 1 ELSE 0 END), SUM(CASE WHEN content_checked_at_ms IS NOT NULL AND content_schema_version < ?1 THEN 1 ELSE 0 END), SUM(CASE WHEN content_checked_at_ms IS NULL OR content_schema_version IS NULL THEN 1 ELSE 0 END) FROM accounts",
+                    [current],
+                    |row| {
+                        Ok(ContentSchemaCounts {
+                            current: row.get::<_, Option<i64>>(0)?.unwrap_or(0),
+                            lagging: row.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                            unknown: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                        })
+                    },
+                )
+                .map_err(ControlError::from)
+        })
+        .await
+    }
+
+    /// List known lagging accounts without reading their content.
+    pub async fn lagging_content_accounts(
+        &self,
+        current: i64,
+    ) -> Result<Vec<LaggingContentAccount>, ControlError> {
+        self.call(move |connection| {
+            let mut statement = connection.prepare("SELECT id, username, content_schema_version FROM accounts WHERE content_checked_at_ms IS NOT NULL AND content_schema_version < ?1 ORDER BY username, id")?;
+            let rows = statement.query_map([current], |row| Ok(LaggingContentAccount { id: row.get(0)?, username: row.get(1)?, content_schema_version: row.get(2)? }))?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(ControlError::from)
+        }).await
+    }
+
+    /// Ensure a new account has one due row for every worker kind.
+    pub async fn seed_account_schedules(
+        &self,
+        account_id: &str,
+        now_ms: i64,
+    ) -> Result<(), ControlError> {
+        let account_id = account_id.to_owned();
+        self.call(move |connection| {
+            insert_schedule_rows(connection, &account_id, now_ms)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Upsert a due instant after an account's work or schedule changes.
+    pub async fn upsert_schedule(
+        &self,
+        account_id: &str,
+        kind: &str,
+        next_at_ms: i64,
+        updated_at_ms: i64,
+    ) -> Result<(), ControlError> {
+        if !SCHEDULE_KINDS.contains(&kind) {
+            return Err(ControlError("Unknown account schedule kind.".into()));
+        }
+        let (account_id, kind) = (account_id.to_owned(), kind.to_owned());
+        self.call(move |connection| {
+            connection.execute("INSERT INTO account_schedule(account_id,kind,next_at_ms,lease_owner,lease_until_ms,updated_at_ms) VALUES(?1,?2,?3,NULL,NULL,?4) ON CONFLICT(account_id,kind) DO UPDATE SET next_at_ms=excluded.next_at_ms,updated_at_ms=excluded.updated_at_ms", rusqlite::params![account_id, kind, next_at_ms, updated_at_ms])?;
+            Ok(())
+        }).await
+    }
+
+    /// Claim due rows in timestamp order under an expiring owner lease. The due selection is one bounded query.
+    pub async fn claim_due_schedules(
+        &self,
+        kinds: Vec<String>,
+        owner: String,
+        now_ms: i64,
+        lease_until_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<DueSchedule>, ControlError> {
+        if kinds.is_empty()
+            || kinds
+                .iter()
+                .any(|kind| !SCHEDULE_KINDS.contains(&kind.as_str()))
+        {
+            return Err(ControlError("Unknown account schedule kind.".into()));
+        }
+        let kind_list = kinds
+            .iter()
+            .map(|kind| format!("'{}'", kind))
+            .collect::<Vec<_>>()
+            .join(",");
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let sql = format!("SELECT s.account_id,s.kind,s.next_at_ms FROM account_schedule s JOIN accounts a ON a.id=s.account_id WHERE s.next_at_ms<=?1 AND (s.lease_until_ms IS NULL OR s.lease_until_ms<?1) AND a.state='active' AND a.disabled_at_ms IS NULL AND s.kind IN ({kind_list}) ORDER BY s.next_at_ms LIMIT ?2");
+            let due = {
+                let mut statement = transaction.prepare(&sql)?;
+                let rows = statement.query_map(rusqlite::params![now_ms, limit.clamp(1, 256) as i64], |row| Ok(DueSchedule { account_id: row.get(0)?, kind: row.get(1)?, next_at_ms: row.get(2)? }))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            for row in &due {
+                transaction.execute("UPDATE account_schedule SET lease_owner=?3,lease_until_ms=?4,updated_at_ms=?2 WHERE account_id=?1 AND kind=?5 AND next_at_ms<=?2 AND (lease_until_ms IS NULL OR lease_until_ms<?2)", rusqlite::params![row.account_id, now_ms, owner, lease_until_ms, row.kind])?;
+            }
+            transaction.commit()?;
+            Ok(due)
+        }).await
+    }
+
+    /// Complete a successful tick and release its lease.
+    pub async fn advance_schedule(
+        &self,
+        account_id: &str,
+        kind: &str,
+        owner: &str,
+        next_at_ms: i64,
+        updated_at_ms: i64,
+    ) -> Result<bool, ControlError> {
+        let (account_id, kind, owner) = (account_id.to_owned(), kind.to_owned(), owner.to_owned());
+        self.call(move |connection| {
+            let changed = connection.execute("UPDATE account_schedule SET next_at_ms=?4,lease_owner=NULL,lease_until_ms=NULL,updated_at_ms=?5 WHERE account_id=?1 AND kind=?2 AND lease_owner=?3", rusqlite::params![account_id, kind, owner, next_at_ms, updated_at_ms])?;
+            Ok(changed == 1)
+        }).await
+    }
+
+    /// Release a failed tick without advancing it, so it can be retried immediately.
+    pub async fn release_schedule(
+        &self,
+        account_id: &str,
+        kind: &str,
+        owner: &str,
+        updated_at_ms: i64,
+    ) -> Result<bool, ControlError> {
+        let (account_id, kind, owner) = (account_id.to_owned(), kind.to_owned(), owner.to_owned());
+        self.call(move |connection| {
+            let changed = connection.execute("UPDATE account_schedule SET lease_owner=NULL,lease_until_ms=NULL,updated_at_ms=?4 WHERE account_id=?1 AND kind=?2 AND lease_owner=?3", rusqlite::params![account_id, kind, owner, updated_at_ms])?;
+            Ok(changed == 1)
+        }).await
     }
 
     /// The schema version currently stored in the control database.
@@ -280,6 +476,7 @@ impl ControlStore {
                     account.disabled_at_ms,
                 ],
             )?;
+            insert_schedule_rows(connection, &account.id, account.created_at_ms)?;
             Ok(())
         })
         .await
@@ -659,6 +856,22 @@ pub(crate) fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sess
     })
 }
 
+/// Seed one due row per kind for an account. Idempotent: an existing row keeps
+/// its due instant, so a re-run of the seeding pass never advances work.
+fn insert_schedule_rows(
+    connection: &Connection,
+    account_id: &str,
+    now_ms: i64,
+) -> Result<(), ControlError> {
+    let mut statement = connection.prepare(
+        "INSERT INTO account_schedule(account_id,kind,next_at_ms,lease_owner,lease_until_ms,updated_at_ms) VALUES(?1,?2,?3,NULL,NULL,?3) ON CONFLICT(account_id,kind) DO NOTHING",
+    )?;
+    for kind in SCHEDULE_KINDS {
+        statement.execute(rusqlite::params![account_id, kind, now_ms])?;
+    }
+    Ok(())
+}
+
 fn open_connection(path: &Path) -> Result<Connection, ControlError> {
     let connection = Connection::open(path)
         .map_err(|error| ControlError(format!("Cannot open the control database: {error}")))?;
@@ -731,6 +944,11 @@ fn initialize_for_version(path: &Path, supported_version: i64) -> Result<(), Con
         if version < 4 && supported_version >= 4 {
             transaction
                 .execute_batch(include_str!("../migrations/0004_control.sql"))
+                .map_err(|error| ControlError(format!("Control migration failed: {error}")))?;
+        }
+        if version < 5 && supported_version >= 5 {
+            transaction
+                .execute_batch(include_str!("../migrations/0005_control.sql"))
                 .map_err(|error| ControlError(format!("Control migration failed: {error}")))?;
         }
         transaction.commit().map_err(|error| {
@@ -821,6 +1039,283 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tick_claims_only_due_rows_and_an_expired_lease_is_reclaimable() {
+        let (store, _directory) = store().await;
+        store
+            .insert_account(&account("alpha", "hash"))
+            .await
+            .unwrap();
+        store
+            .insert_account(&account("beta", "hash"))
+            .await
+            .unwrap();
+        let now = now_ms();
+        // Only alpha is due; beta is parked a day out.
+        store
+            .upsert_schedule("id-alpha", "tasks", now - 1, now)
+            .await
+            .unwrap();
+        store
+            .upsert_schedule("id-beta", "tasks", now + 86_400_000, now)
+            .await
+            .unwrap();
+
+        let claimed = store
+            .claim_due_schedules(
+                vec!["tasks".to_string()],
+                "owner-a".into(),
+                now,
+                now + 60_000,
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].account_id, "id-alpha");
+
+        // A second tick cannot claim the same row while its lease is live, so the
+        // same occurrence is never claimed twice.
+        let second = store
+            .claim_due_schedules(
+                vec!["tasks".to_string()],
+                "owner-b".into(),
+                now + 1,
+                now + 60_001,
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(second.is_empty());
+
+        // After the lease expires a crashed owner's row is claimable again.
+        let expired = now + 60_001;
+        let third = store
+            .claim_due_schedules(
+                vec!["tasks".to_string()],
+                "owner-b".into(),
+                expired,
+                expired + 60_000,
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(third.len(), 1);
+        assert_eq!(third[0].account_id, "id-alpha");
+    }
+
+    #[tokio::test]
+    async fn advancing_clears_the_lease_and_a_stale_owner_cannot_advance_it() {
+        let (store, _directory) = store().await;
+        store
+            .insert_account(&account("alpha", "hash"))
+            .await
+            .unwrap();
+        let now = now_ms();
+        store
+            .upsert_schedule("id-alpha", "tasks", now - 1, now)
+            .await
+            .unwrap();
+        let claimed = store
+            .claim_due_schedules(
+                vec!["tasks".to_string()],
+                "owner-a".into(),
+                now,
+                now + 60_000,
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+
+        assert!(
+            store
+                .advance_schedule("id-alpha", "tasks", "owner-a", now + 3_600_000, now)
+                .await
+                .unwrap()
+        );
+        // A stale owner whose lease is gone cannot advance the row a second time.
+        assert!(
+            !store
+                .advance_schedule("id-alpha", "tasks", "owner-a", now + 7_200_000, now)
+                .await
+                .unwrap()
+        );
+
+        // The advanced row is no longer due, so the next tick claims nothing.
+        let next = store
+            .claim_due_schedules(
+                vec!["tasks".to_string()],
+                "owner-b".into(),
+                now + 1,
+                now + 60_001,
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(next.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_tick_releases_its_lease_and_is_retried_immediately() {
+        let (store, _directory) = store().await;
+        store
+            .insert_account(&account("alpha", "hash"))
+            .await
+            .unwrap();
+        let now = now_ms();
+        store
+            .upsert_schedule("id-alpha", "tasks", now - 1, now)
+            .await
+            .unwrap();
+        store
+            .claim_due_schedules(
+                vec!["tasks".to_string()],
+                "owner-a".into(),
+                now,
+                now + 60_000,
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .release_schedule("id-alpha", "tasks", "owner-a", now)
+                .await
+                .unwrap()
+        );
+        let retried = store
+            .claim_due_schedules(
+                vec!["tasks".to_string()],
+                "owner-b".into(),
+                now + 1,
+                now + 60_001,
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(retried.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_new_account_is_seeded_with_one_due_row_per_kind_and_reseeding_keeps_it() {
+        let (store, _directory) = store().await;
+        store
+            .insert_account(&account("alpha", "hash"))
+            .await
+            .unwrap();
+        let now = now_ms();
+        let kinds = SCHEDULE_KINDS
+            .iter()
+            .map(|kind| kind.to_string())
+            .collect::<Vec<_>>();
+        let all = store
+            .claim_due_schedules(kinds, "owner-a".into(), now + 1, now + 60_001, 32)
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 6);
+        for row in &all {
+            store
+                .release_schedule(&row.account_id, &row.kind, "owner-a", now)
+                .await
+                .unwrap();
+        }
+
+        // Re-seeding must not move an existing due instant, or the seeding pass
+        // would re-run work that is already scheduled.
+        store
+            .upsert_schedule("id-alpha", "tasks", now + 86_400_000, now)
+            .await
+            .unwrap();
+        store.seed_account_schedules("id-alpha", now).await.unwrap();
+        let due = store
+            .claim_due_schedules(
+                vec!["tasks".to_string()],
+                "owner-b".into(),
+                now + 1,
+                now + 60_001,
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(due.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_disabled_account_is_skipped_without_starving_the_others() {
+        let (store, _directory) = store().await;
+        store
+            .insert_account(&account("alpha", "hash"))
+            .await
+            .unwrap();
+        let mut disabled = account("beta", "hash");
+        disabled.state = "disabled".into();
+        disabled.disabled_at_ms = Some(now_ms());
+        store.insert_account(&disabled).await.unwrap();
+        let now = now_ms();
+        let claimed = store
+            .claim_due_schedules(
+                vec!["tasks".to_string()],
+                "owner-a".into(),
+                now + 1,
+                now + 60_001,
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].account_id, "id-alpha");
+    }
+
+    #[tokio::test]
+    async fn content_schema_counts_separate_current_lagging_and_unknown() {
+        let (store, _directory) = store().await;
+        store
+            .insert_account(&account("alpha", "hash"))
+            .await
+            .unwrap();
+        store
+            .insert_account(&account("beta", "hash"))
+            .await
+            .unwrap();
+        store
+            .insert_account(&account("gamma", "hash"))
+            .await
+            .unwrap();
+
+        // Nothing has been opened, so all three are unknown rather than lagging.
+        assert_eq!(
+            store.content_schema_counts(23).await.unwrap(),
+            ContentSchemaCounts {
+                current: 0,
+                lagging: 0,
+                unknown: 3
+            }
+        );
+
+        store
+            .record_content_schema("id-alpha", 23, now_ms())
+            .await
+            .unwrap();
+        store
+            .record_content_schema("id-beta", 22, now_ms())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.content_schema_counts(23).await.unwrap(),
+            ContentSchemaCounts {
+                current: 1,
+                lagging: 1,
+                unknown: 1
+            }
+        );
+
+        let lagging = store.lagging_content_accounts(23).await.unwrap();
+        assert_eq!(lagging.len(), 1);
+        assert_eq!(lagging[0].username, "beta");
+        assert_eq!(lagging[0].content_schema_version, 22);
+    }
+
+    #[tokio::test]
     async fn a_fresh_database_has_no_accounts_and_reports_its_schema_version() {
         let (store, _directory) = store().await;
         assert_eq!(store.account_count().await.unwrap(), 0);
@@ -884,8 +1379,8 @@ mod tests {
         drop(connection);
         let refused = ControlStore::open(path).await.unwrap_err();
         assert!(refused.to_string().contains("newer"));
-        assert!(refused.to_string().contains("schema version 5"));
-        assert!(refused.to_string().contains("supports up to 4"));
+        assert!(refused.to_string().contains("schema version 6"));
+        assert!(refused.to_string().contains("supports up to 5"));
     }
 
     #[tokio::test]
@@ -940,7 +1435,7 @@ mod tests {
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         let sessions: i64 = connection
             .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
             .unwrap();
@@ -1201,12 +1696,12 @@ mod tests {
     }
 
     #[test]
-    fn schema_four_is_refused_by_a_version_two_binary() {
+    fn schema_five_is_refused_by_a_version_two_binary() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("control.sqlite3");
         let _store = ControlStore::open_sync(path.clone()).unwrap();
         let refused = initialize_for_version(&path, 2).unwrap_err();
-        assert!(refused.to_string().contains("schema version 4"));
+        assert!(refused.to_string().contains("schema version 5"));
         assert!(refused.to_string().contains("supports up to 2"));
     }
 
