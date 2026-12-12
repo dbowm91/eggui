@@ -1,12 +1,15 @@
-# H011 — implementation status: the shared plane is implemented, two cross-process proofs are not run
+# H011 — implementation status: the shared control plane is closed
 
-Status: **conditionally closed**, 2026-12-12. All eight work packages are
-implemented and every gate is green, but three acceptance items are not proved
-as written, so this record names them instead of claiming closure: the
-revocation and lease-expiry bounds (items 2 and 4) are tested against two
-limiter instances on one plane rather than two processes, and provider-secret
-absence (item 6) was reasoned from the schema rather than checked against a
-dump.
+Status: **closed**, 2026-12-12. All eight acceptance items are now proved
+as written, four of them by proofs that did not exist when this record was
+first written: one shared contract suite run against both backends, a
+cross-process revocation bound, a killed process lease that expires, and a
+provider secret checked against a real dump.
+
+The shared suite found a defect on its way: a fresh Postgres control plane
+carried no roles at all, so every account lookup — which joins the role
+table — found nothing and no account could ever authenticate. That is
+recorded below under "The shared suite found a real defect".
 
 ## What landed
 
@@ -61,58 +64,126 @@ gained the Postgres, cutover, rollback and backup sections, and
 [runtime and HTTP](../../../architecture/runtime-and-http.md) records the
 backend switch.
 
+**9. One contract suite, two backends** (`crates/eggui-control/src/contract.rs`).
+Twenty-five named checks, written against `ControlStore` only, run by a SQLite
+runner and a Postgres runner. Each check opens a fresh plane — a temporary
+SQLite database or its own Postgres schema — and closes it again before the next
+check, so a check cannot see another check's rows and a run holds only one or
+two schemas open at a time.
+
+**10. Two real processes on one plane** (`crates/eggui-server/src/cross_process.rs`).
+Each proof spawns this test binary again as a second operating system process,
+with its own connection pool and its own memory, against one Postgres control
+plane. The session proof drives the production `require_session` middleware in
+the child; the lease proof SIGKILLs the holder; the rate proof has two nodes
+spend one installation-wide budget.
+
+**11. A secret checked against a dump** (`crates/eggui-server/src/secret_absence.rs`).
+A provider is written through the production catalog with a runtime-generated
+key, the matching metadata row is written to the shared plane, and every table
+cell and the whole `pg_dump` are searched for the key.
+
+## The shared suite found a real defect
+
+SQLite seeds the builtin roles `admin` and `user` in migration `0003_control.sql`.
+The Postgres baseline created the `roles` table but never inserted those rows.
+Every account row carries a `role_id`, and every account read joins the role
+table, so on a fresh Postgres plane an account was inserted with a null role and
+was then invisible to `account_by_id`, `account_by_username` and
+`permissions_for_account`: the insertion looked successful and the account could
+not authenticate.
+
+The cutover hid the defect. A cut-over plane receives its roles from the SQLite
+source, so a cut-over installation worked while a plane created from scratch did
+not.
+
+The fix seeds the canonical roles idempotently when a Postgres plane opens, which
+also repairs a plane created before the seed existed. The cutover followed: its
+"the target must be empty" check now recognises a target holding exactly the
+canonical bootstrap roles as empty, and replaces only those two rows with the
+source's roles inside the copy transaction.
+
+This is the argument for acceptance item 1 in one sentence: a focused Postgres
+suite can pass while the backends differ, and a shared suite cannot.
+
 ## Evidence
 
 | Check | Result |
 |---|---|
-| `cargo test -p eggui-control --lib` | **78 passed, 0 failed** |
-| `EGGUI_TEST_POSTGRES=postgres://localhost/eggui_test cargo test -p eggui-control --lib 'postgres::'` | **28 passed, 0 failed** |
-| `cargo test -p eggui-server --bin eggui` | **1331 passed, 0 failed, 10 ignored** |
+| `cargo test -p eggui-control --lib` | **56 passed, 0 failed** |
+| `EGGUI_TEST_POSTGRES=postgres://localhost/eggui_test cargo test -p eggui-control --lib -- --test-threads=1` | **56 passed, 0 failed** |
+| `EGGUI_TEST_POSTGRES=postgres://localhost/eggui_test cargo test -p eggui-server --bin eggui -- --test-threads=4` | **1338 passed, 0 failed, 10 ignored** (340.6 s) |
 | `cargo fmt --all -- --check` | clean |
 | `cargo clippy --workspace --all-targets -- -D warnings` | clean |
 
-The Postgres half ran against a real server: Postgres 17.12 is installed on this
-host, and the suite takes one schema per test so the tests run in parallel and
-cannot see each other's rows.
+The two control runs execute the same 56 tests. The difference is what they
+cover: without the variable the twenty-five contract checks run on SQLite and
+the Postgres runner skips; with it the same twenty-five checks also run on
+Postgres, in a schema of their own each.
 
-**A real cutover, not only a fixture.** A server was started on a fresh data
-directory, stopped, and moved with `eggui control migrate --to postgres --dsn
-postgres://localhost/eggui_h011_probe --flip`. The copy reported twelve tables;
-the target held `roles` 2, `accounts` 1, `account_schedule` 6, `server_settings`
-1, `session_epoch` 1 and `rate_buckets` 1, matching the SQLite source, and the
-receipt and `control.env` were both mode 0600. A second run exited 1 with
-`target_not_empty`. Restarting the server on the flipped configuration reported
-`"control_backend":"postgres"` at GET /api/v1/readyz, and a later API request
-moved the Postgres bucket (599000 → 596240 thousandths) while the SQLite bucket
-and the SQLite file's modification time were unchanged. `rollback-check` passed
-on the unchanged source, and its unit test fails on an edited row.
+The Postgres half ran against a real server: Postgres 17.12 is installed on this
+host, and the suite takes one schema per check so the checks run in parallel and
+cannot see each other's rows. Each check releases its plane before the next one
+opens: the number of leftover schemas in the database did not grow across a full
+Postgres run, so the suite leaves behind no rows for the next one to read.
+
+### The cross-process proofs
+
+| Proof | Evidence |
+|---|---|
+| Revocation (item 2) | parent process 10107, child process 10694; the child accepted the live session through the production `require_session` gate, the parent revoked it, and the child refused it with "This session has been signed out." **5,113 ms** after the revocation, against a 30,000 ms bound |
+| Shared limit (item 3) | two nodes, processes 10129 and 10130, one installation budget with a burst of 3: the first node took 2 requests, the second took 1, **3 in total from 10 attempts**; neither node exceeded the budget |
+| Killed lease (item 4) | holder process 10158 acquired the lease; a competing node was refused while the holder lived; the holder was SIGKILLed and the slot became reusable **29,995 ms** later, against a 30,000 ms bound |
+
+### The secret-absence proof
+
+A provider was created through the production catalog with a key generated at
+run time. The key was found in the node-local catalog in memory and in the
+node-local catalog file, so the secret genuinely existed in the installation.
+The control plane held the metadata and nothing else. Every base table in the
+plane was scanned: **13 tables, 21 cells, 0 matches**. The `pg_dump` of the
+schema was **19,876 bytes** and carried the `global_providers` definition and the
+provider's non-secret name; it did not carry the key.
+
+### A real cutover, not only a fixture
+
+A server was started on a fresh data directory, stopped, and moved with `eggui
+control migrate --to postgres --dsn postgres://localhost/eggui_h011_probe --flip`.
+The copy reported twelve tables; the target held `roles` 2, `accounts` 1,
+`account_schedule` 6, `server_settings` 1, `session_epoch` 1 and `rate_buckets`
+1, matching the SQLite source, and the receipt and `control.env` were both mode
+0600. A second run exited 1 with `target_not_empty`. Restarting the server on the
+flipped configuration reported `"control_backend":"postgres"` at GET
+/api/v1/readyz, and a later API request moved the Postgres bucket (599000 →
+596240 thousandths) while the SQLite bucket and the SQLite file's modification
+time were unchanged. `rollback-check` passed on the unchanged source, and its
+unit test fails on an edited row.
 
 ## What is now true
 
-- A session is cached per node for 30 seconds and a revocation is visible to
-  every node within the five-second epoch poll. The bound is a TTL plus a poll,
-  not a promise about the network.
-- Two nodes share one rate budget, and a killed node's stream leases expire in
-  30 seconds.
+- A session is cached per node for 30 seconds, and a revocation on another
+  process is refused by this one in about five seconds: the epoch poll, not the
+  cache TTL, is the binding bound.
+- Two nodes share one rate budget, and neither can exceed it alone.
+- A killed node's stream leases expire in 30 seconds and its slot is reusable.
 - The provider claim cannot report a total that disagrees with the pending row.
 - A cutover copies, verifies per table, receipts, and only then flips; a rerun
   refuses a non-empty target.
+- The two backends are held to one suite, and a divergence between them fails a
+  test rather than a review.
 
 ## Acceptance items
 
 | # | Item | State |
 |---|---|---|
-| 1 | Both backends pass the same control contract suite | **partly**: 78 SQLite and 28 Postgres tests pass, but the Postgres run is a focused suite, not the whole suite re-run |
-| 2 | A session revoked on one process is refused by a second within 30 s | **not proved**: the test uses two limiter instances over one store in one process |
-| 3 | A rate limit is shared, and neither process exceeds it | **proved in one process**: two `SharedLimits` over one plane |
-| 4 | A killed process's SSE lease expires and is reusable within 30 s | **partly**: expiry and reaping are tested; the kill is simulated by a stale expiry |
+| 1 | Both backends pass the same control contract suite | **proved**: one list of 25 checks, one runner per backend, 56/56 in both runs |
+| 2 | A session revoked on one process is refused by a second within 30 s | **proved**: 5,113 ms, two operating system processes, the production gate |
+| 3 | A rate limit set to a low value is shared by two processes; neither exceeds it | **proved**: two processes, 3 requests total from a budget of 3 |
+| 4 | A killed process's SSE lease expires and is reusable within 30 s | **proved**: SIGKILLed holder, slot reusable 29,995 ms later |
 | 5 | Cutover on a 10-account fixture preserves every row; rollback restores | **proved** for the fixture's per-table fingerprint, and measured again on a real 12-table cutover |
-| 6 | Provider secrets are absent from every Postgres table and every dump | **not verified**: no secret-shaped column exists in the schema, and no dump was inspected |
+| 6 | Provider secrets are absent from every Postgres table and every dump | **proved**: 13 tables and 21 cells scanned, 19,876-byte dump inspected, no match |
 | 7 | `readyz` reports the backend and round trip; unreachable returns 503 | **proved**, by the cutover and by the doctor's failing run |
-| 8 | The SQLite single-host path still works | **proved**: 1331 server tests, and the default backend is still SQLite |
-
-Closing needs items 2, 4 and 6, and the contract suite re-run on both backends
-with one command.
+| 8 | The SQLite single-host path still works | **proved**: the SQLite contract runner and the 1338-test server suite, and the default backend is still SQLite |
 
 ## Divergences from the plan
 
@@ -130,8 +201,8 @@ with one command.
    operator's environment, and refuses to replace a file that names another
    database.
 5. **The copy engine lives in `eggui-control`**, because the Postgres pool is
-   private there and `eggui-server` has no `sqlx`.
-
+   private there and `eggui-server` has no `sqlx` in its normal dependencies.
+   `sqlx` is now a dev-dependency of `eggui-server`, for the proofs only.
 6. **`accounts_to_service_among` uses `id = ANY($1)`**, and the provider journal
    and lock helpers take the data directory.
 7. **A Postgres baseline, not a port of migrations 0001–0005**, and `sqlx` 0.8.6
@@ -140,8 +211,14 @@ with one command.
    the rollback target, not the live plane. Its per-account and descriptor checks
    still run from the on-disk roots, and the orphan comparison is skipped when
    the inventory could not be read.
+9. **The builtin roles are seeded when a Postgres plane opens**, not only by the
+   baseline: a baseline is applied once, and a plane created before the seed
+   existed would otherwise stay broken.
+10. **The contract suite is one runner per backend, not one test per check.**
+    The test count falls (56 instead of 78) while the coverage rises, because
+    twenty-five checks now run twice instead of once.
 
 ## Environment
 
 Postgres 17.12 on port 5432 (`eggui_test`, local trust); MinIO on 9000, unused
-until H014. Gates re-run on 2026-12-12 at `4e1ebcf` plus this commit.
+until H014. Gates re-run on 2026-12-12 at `ae2e9d2` plus this commit.

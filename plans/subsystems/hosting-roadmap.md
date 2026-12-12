@@ -21,13 +21,14 @@ A scale line H006–H015 was planned on 2026-12-11 from the
 H006–H010 cover measurement and the single-node hot paths. H006, H007, H008 and H010 are
 **conditionally closed** (2026-12-11 and 2026-12-12) with closure records, and **H009 is
 closed** (2026-12-12): a tick over 200 accounts opens one runtime in 1.13–1.14 ms
-against 1.07 ms at one account. H011 is therefore **conditionally closed**; H012–H015 remain **blocked**, but
-not on their ADRs: the owner accepted all four
+against 1.07 ms at one account. **H011 is closed** (2026-12-12): one contract suite of 25 checks runs
+against both backends, and the cross-process revocation, shared-limit, lease-expiry and
+secret-absence proofs pass. The owner accepted all four ADRs
 on 2026-12-12 — [ADR-0045](../adrs/ADR-0045-account-placement-routing-and-node-lifecycle.md),
 [ADR-0046](../adrs/ADR-0046-control-plane-storage.md),
 [ADR-0047](../adrs/ADR-0047-attachment-object-storage.md) and
-[ADR-0048](../adrs/ADR-0048-content-plane-high-availability-criteria.md). What remains
-is the dependency chain: H012–H015 sit behind H011. No capacity figure in that review is
+[ADR-0048](../adrs/ADR-0048-content-plane-high-availability-criteria.md). H012, H014 and H015 are therefore
+**ready** — H011 was their only block — and H013 stays **blocked on H012**. No capacity figure in that review is
 measured; H006 exists to replace it.
 
 Baseline `7c58094` plus the uncommitted Integration M019 working tree.
@@ -201,31 +202,33 @@ See
 [closure record](../closure/hosting/010-status.md).
 
 **H011 — Shared control plane and distributed limits** (control-plane storage;
-**conditionally closed**; H009 closed 2026-12-12 and ADR-0046 accepted 2026-12-12). A Postgres control
+**closed** 2026-12-12; H009 closed 2026-12-12 and ADR-0046 accepted 2026-12-12). A Postgres control
 store behind the existing contract, a session cache with a 30-second revocation bound, shared token
 buckets and SSE leases, a one-statement quota claim, and a verified cutover with a receipt and a
-rollback window. Control schema 6. The SQLite single-host backend remains and is still the default. See
+rollback window. Control schema 6. The SQLite single-host backend remains and is still the default.
+The closure added one contract suite of 25 checks run against both backends, and it found a real
+defect: a fresh Postgres plane seeded no builtin roles, so every account lookup found nothing. See
 [H011](../implementation/hosting/011-shared-control-plane-and-distributed-limits.md) and the
 [closure record](../closure/hosting/011-status.md).
 
-**H012 — Account placement, routing and node lifecycle** (topology; **blocked on H011; ADR-0045 accepted 2026-12-12**). A node registry, account placement with
+**H012 — Account placement, routing and node lifecycle** (topology; **ready**; H011 closed 2026-12-12 and ADR-0045 accepted 2026-12-12). A node registry, account placement with
 generations, a stateless router that proxies by account, a node-side ownership check,
 quiesced account moves with hash verification, and per-account backups. Control schema
 7. Automatic failover is not delivered; a lost node is restored. See
 [H012](../implementation/hosting/012-account-placement-routing-and-node-lifecycle.md).
 
-**H013 — Background worker fleet** (process topology; **blocked on H011 and H012**).
+**H013 — Background worker fleet** (process topology; **blocked on H012**; H011 closed 2026-12-12).
 A durable work queue partitioned by placement node, per-account leases, drain,
 backoff and an admin view; web nodes run no background work when `--no-workers` is set.
 Control schema 8. See
 [H013](../implementation/hosting/013-background-worker-fleet.md).
 
-**H014 — Attachment object storage** (blob storage; **blocked on H011; ADR-0047 accepted 2026-12-12**). A `BlobStore` with a local and an S3 backend, content-addressed
+**H014 — Attachment object storage** (blob storage; **ready**; H011 closed 2026-12-12 and ADR-0047 accepted 2026-12-12). A `BlobStore` with a local and an S3 backend, content-addressed
 keys, authenticated proxy reads, a resumable migration, and backups that stop carrying
 bytes. Control schema 9. See
 [H014](../implementation/hosting/014-attachment-object-storage.md).
 
-**H015 — Content-plane HA: a decision spike** (storage architecture; **blocked on H011; ADR-0048 accepted 2026-12-12**). Measures per-tenant SQLite with WAL shipping,
+**H015 — Content-plane HA: a decision spike** (storage architecture; **ready**; H011 closed 2026-12-12 and ADR-0048 accepted 2026-12-12). Measures per-tenant SQLite with WAL shipping,
 a Postgres content store, and cells with backup/restore only; produces a research note
 and a draft ADR. It changes no product code. See
 [H015](../implementation/hosting/015-content-plane-ha-spike.md).

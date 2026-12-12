@@ -1,7 +1,8 @@
 # H014 — Attachment object storage
 
-Status: **blocked on H011 closure** (2026-12-12). ADR-0047 was accepted by owner
-decision, so the object-storage decision is made; H011 is not closed. Planning only; no
+Status: **ready** (2026-12-12; H011 closed). ADR-0047 was accepted by owner
+decision, so the object-storage decision is made; H011 closed on 2026-12-12, which was
+this plan's only block. Planning only; no
 code or schema change is implemented. Baseline `a8d7a8d`.
 
 Source roadmap: [hosting roadmap](../../subsystems/hosting-roadmap.md).

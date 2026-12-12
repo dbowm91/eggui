@@ -1,7 +1,8 @@
 # H015 — Content-plane HA: a decision spike
 
-Status: **blocked on H011 closure** (2026-12-12). ADR-0048 was accepted by owner
-decision, so the HA criteria are fixed; H011 is not closed. Planning only. **This plan
+Status: **ready** (2026-12-12; H011 closed). ADR-0048 was accepted by owner
+decision, so the HA criteria are fixed; H011 closed on 2026-12-12, which was this plan's
+only block. Planning only. **This plan
 produces evidence and a decision, not a product change.**
 
 Source roadmap: [hosting roadmap](../../subsystems/hosting-roadmap.md).

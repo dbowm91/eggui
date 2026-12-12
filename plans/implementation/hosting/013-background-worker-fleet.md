@@ -1,6 +1,6 @@
 # H013 — Background worker fleet
 
-Status: **blocked on H011 and H012** (2026-12-12; H009 closed). Planning only; no code,
+Status: **blocked on H012** (2026-12-12; H009 and H011 closed). Planning only; no code,
 schema or deployment change is implemented. Baseline `a8d7a8d`.
 
 Source roadmap: [hosting roadmap](../../subsystems/hosting-roadmap.md).

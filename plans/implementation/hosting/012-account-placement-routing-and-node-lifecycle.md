@@ -1,7 +1,8 @@
 # H012 — Account placement, routing and node lifecycle
 
-Status: **blocked on H011 closure** (2026-12-12). ADR-0045 was accepted by owner
-decision, so the placement decision is made; H011 is not closed. Planning only; no code,
+Status: **ready** (2026-12-12; H011 closed). ADR-0045 was accepted by owner
+decision, so the placement decision is made; H011 closed on 2026-12-12, which was this
+plan's only block. Planning only; no code,
 schema or deployment change is implemented. Baseline `a8d7a8d`.
 
 Source roadmap: [hosting roadmap](../../subsystems/hosting-roadmap.md).
