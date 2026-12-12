@@ -869,14 +869,5 @@ pub async fn queue_depth(control: &ControlStore) -> Result<Vec<QueueDepth>, Cont
     control.queue_depth().await
 }
 
-/// Admin routes the HTTP owner should wire (not mounted in this module).
-pub const ADMIN_LIST_ROUTE: &str = "/api/v1/admin/work-items";
-/// Queue depth route; requires ServerRead.
-pub const ADMIN_DEPTH_ROUTE: &str = "/api/v1/admin/work-items/depth";
-/// Retry route; requires ServerManage.
-pub const ADMIN_RETRY_ROUTE: &str = "/api/v1/admin/work-items/{id}/retry";
-/// Cancel route; requires ServerManage.
-pub const ADMIN_CANCEL_ROUTE: &str = "/api/v1/admin/work-items/{id}";
-
 #[cfg(test)]
 mod gate;

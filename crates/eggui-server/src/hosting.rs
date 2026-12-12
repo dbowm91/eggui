@@ -443,6 +443,7 @@ pub fn migration_state_for_schema_version(version: i64) -> MigrationState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn readiness_payload(
     control_schema_version: i64,
     account_count: i64,

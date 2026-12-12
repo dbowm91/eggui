@@ -124,7 +124,11 @@ fn canonical_headers(headers: &[(String, String)]) -> (String, String) {
 
 /// The signing key for one day, region and service.
 fn signing_key(secret: &str, stamp: &str, region: &str, service: &str) -> Vec<u8> {
-    let mut key = HmacSha256::new_from_slice(secret.as_bytes()).expect("an HMAC accepts any key");
+    // The secret is prefixed with "AWS4" before the first HMAC. That prefix
+    // is part of the specification, not a detail: the service derives the
+    // same key, so a signature made without it never matches.
+    let mut key = HmacSha256::new_from_slice(format!("AWS4{secret}").as_bytes())
+        .expect("an HMAC accepts any key");
     key.update(stamp.as_bytes());
     let dated = key.finalize().into_bytes();
     let mut key = HmacSha256::new_from_slice(&dated).expect("an HMAC accepts any key");
@@ -256,6 +260,62 @@ mod tests {
             access_key_id: "AKIAIOSFODNN7EXAMPLE".to_owned(),
             secret_access_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_owned(),
         }
+    }
+
+    #[test]
+    fn the_signing_key_matches_the_published_aws_vector() {
+        // The "AWS4" prefix on the secret is the step a service repeats, so a
+        // key derived without it produces a signature no service accepts.
+        // This is the key the AWS documentation publishes for its example
+        // credentials, date, region and service.
+        let key = super::signing_key(
+            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            "20150830",
+            "us-east-1",
+            "iam",
+        );
+        let hex = key
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(
+            hex,
+            "c4afb1cc5771d871763a393e44b703571b55cc28424d1a5e86da6ed3c154a4b9"
+        );
+    }
+
+    #[test]
+    fn a_signed_request_matches_the_reference_signature() {
+        // The signature an independent implementation of the specification
+        // produces for this request. It pins the canonical request layout
+        // and the key derivation together.
+        let request = SignRequest::new(
+            "PUT",
+            "examplebucket.s3.amazonaws.com",
+            "/bucket/accounts/a/attachments/abc",
+            Vec::new(),
+            vec![(
+                "content-type".to_owned(),
+                "application/octet-stream".to_owned(),
+            )],
+            b"hello".to_vec(),
+        );
+        let signed = sign(
+            &request,
+            &credentials(),
+            "us-east-1",
+            SERVICE,
+            "20261212T000000Z",
+        )
+        .unwrap();
+        let authorization = signed
+            .iter()
+            .find(|(name, _)| name == "authorization")
+            .unwrap();
+        assert_eq!(
+            authorization.1,
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261212/us-east-1/s3/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, Signature=57fb361a5706150ec151c2e9a8a2c9551330d66eab1adb605b96daeaff8bfb42"
+        );
     }
 
     #[test]

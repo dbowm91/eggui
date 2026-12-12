@@ -348,6 +348,90 @@ answers 503. `GET /api/v1/admin/work-items` lists the queue and
 `GET /api/v1/admin/work-items/depth` reports its depth;
 `POST /api/v1/admin/work-items/{id}/retry` puts a failed item back on the queue
 and `DELETE /api/v1/admin/work-items/{id}` cancels a queued one.
+
+## Attachment object storage
+
+Each account uses one attachment backend, selected by the shared control-plane
+server setting `attachment_backend/<account_id>`. `local` is the default and
+keeps bytes on the node's disk in the shipped
+`accounts/<account_id>/attachments/` layout; existing self-hosted installs are
+unchanged. `s3` stores bytes in an S3-compatible bucket, and an account on `s3`
+never writes to its node's attachment directory.
+
+Object keys are content addressed:
+`accounts/<account_id>/attachments/<sha256>`. Identical bytes are stored once
+per account. The control plane keeps one row per object (`account_id`, `sha256`,
+`bytes`, `backend`, `created_at_ms`), so verification and garbage collection do
+not have to list the bucket on every pass. A read verifies the fetched bytes
+against the SHA-256; a mismatch is refused with `attachment_hash_mismatch` and
+corrupted bytes are never served. Reads go through the authenticated attachment
+route, never a presigned URL. The browser never receives a bucket credential.
+The route supports HTTP `Range` and answers `206 Partial Content` for a partial
+read.
+
+The environment supplies the bucket configuration; it is not stored in the
+control-plane database or an account export. A bucket-backed backup records the
+bucket and object count, as described below. Keep credentials in the environment
+or a private credentials file. No credential reaches the control plane, a log
+line, an export or a browser response.
+
+| Environment variable | Meaning |
+|---|---|
+| `EGGUI_S3_BUCKET` | Bucket name; required for any account on the `s3` backend. |
+| `EGGUI_S3_REGION` | Bucket region; defaults to `us-east-1`. |
+| `EGGUI_S3_ENDPOINT` | Endpoint URL for an S3-compatible service other than AWS, for example MinIO. Unset uses the AWS endpoint for the region. |
+| `EGGUI_S3_ACCESS_KEY`, `EGGUI_S3_SECRET_KEY` | Static credentials. When unset, the backend reads `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. |
+| `EGGUI_S3_CREDENTIALS_FILE` | Path to a private file holding credentials, for operators keeping them on disk instead of in the environment. |
+
+### Moving an account's attachments to S3
+
+The migration copies and verifies each object against its recorded SHA-256,
+records the object in the control plane, and flips the account's backend only
+after the copy succeeds. The command is resumable: an object already copied
+and verified is skipped. If any object fails to copy or verify, the account
+stays on its previous backend and the failures are listed by hash. A successful
+migration retains the local copy; removing it is a separate, deliberate step.
+
+~~~sh
+eggui attachments migrate --account ID --to s3 [--data-dir PATH] [--config-dir PATH]
+~~~
+
+### Checking attachment storage
+
+`doctor` reports accounts whose objects are missing from the backend or whose
+bytes no longer match the recorded hash. With `--account` it checks one account;
+without it, it sweeps every account in the control plane. Its report includes
+the backend, the number of accounts whose backend is unreachable, and the
+numbers of missing and mismatched objects.
+
+~~~sh
+eggui attachments doctor [--account ID] [--data-dir PATH] [--config-dir PATH]
+~~~
+
+### Backups, restore and garbage collection
+
+A backup of an account on `s3` carries attachment metadata and object hashes,
+not attachment bytes, and records the bucket and object count. A local-backend
+account's backup still copies its attachment files, because there is nothing
+else to link to. On restore, the bucket is checked for every referenced hash;
+a missing or mismatched hash is reported.
+
+The garbage collector deletes an unreferenced object and its control-plane row
+together. It refuses to delete an object still referenced by a conversation, a
+Library asset or a page asset. Configure the bucket with versioning, server-side
+encryption and a lifecycle policy that expires incomplete multipart uploads and
+noncurrent versions.
+
+### Failure drills
+
+For an unreachable bucket, check that `doctor` reports the unreachable backend.
+Reads can use a cached object when present; a cache miss returns 503 until the
+bucket is reachable again. Exercise a slow bucket and observe proxied-read and
+migration latency; do not treat slowness as a reason for an `s3` account to write
+into its local attachment directory. For a corrupted object, confirm that the
+authenticated read is refused with `attachment_hash_mismatch` and never serves
+the bytes, and that `doctor` reports the mismatch.
+
 ## Limits, health, and readiness
 
 The login limiter allows five failed attempts per normalized username/source

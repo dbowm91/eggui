@@ -1,6 +1,9 @@
 //! Hosting H002: one account's content services, opened together.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+
+use eggui_control::ControlStore;
 
 use super::paths::{AccountError, AccountPaths};
 use crate::{AttachmentStore, coding, mcp};
@@ -41,7 +44,11 @@ impl std::fmt::Debug for AccountRuntime {
 impl AccountRuntime {
     /// Open one account's services. A failure leaves the other accounts
     /// serving; the caller turns the error into `account_unavailable`.
-    pub async fn open(account_id: &str, paths: AccountPaths) -> Result<Self, AccountError> {
+    pub async fn open(
+        account_id: &str,
+        paths: AccountPaths,
+        control: Arc<ControlStore>,
+    ) -> Result<Self, AccountError> {
         paths.ensure()?;
         let store = eggui_store::Store::open(paths.database())
             .await
@@ -60,7 +67,12 @@ impl AccountRuntime {
         let attachments_dir = paths
             .resolve_within("attachments")
             .map_err(|error| AccountError(error.0))?;
-        let attachments = AttachmentStore::new(attachments_dir);
+        // H014: the account's backend decides where its attachment bytes
+        // live. An account on the bucket backend never touches the node's
+        // attachment directory.
+        let attachments =
+            crate::blob_service::attachment_store(attachments_dir, account_id, &store, control)
+                .await;
         let mcp_enabled = store.mcp_enabled().await.unwrap_or(true);
         let mcp =
             mcp::McpHost::load(paths.mcp_file(), store.clone(), mcp_enabled).map_err(|error| {

@@ -13,15 +13,21 @@ mod tests {
 
     async fn runtimes() -> (tempfile::TempDir, AccountRuntime, AccountRuntime) {
         let directory = tempfile::tempdir().unwrap();
+        let control = std::sync::Arc::new(
+            eggui_control::ControlStore::open_sync(directory.path().join("control.sqlite3"))
+                .unwrap(),
+        );
         let account_a = AccountRuntime::open(
             "tenant-a",
             AccountPaths::new(directory.path(), "tenant-a").unwrap(),
+            control.clone(),
         )
         .await
         .unwrap();
         let account_b = AccountRuntime::open(
             "tenant-b",
             AccountPaths::new(directory.path(), "tenant-b").unwrap(),
+            control,
         )
         .await
         .unwrap();

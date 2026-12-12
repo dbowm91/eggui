@@ -52,6 +52,8 @@ use tracing_subscriber::EnvFilter;
 
 use uuid::Uuid;
 
+use crate::blob::{BlobError, BlobStore, object_key};
+
 mod account_move;
 mod accounts;
 mod admin;
@@ -62,6 +64,11 @@ mod backup_freshness;
 // the upload and read paths and by the migration, the doctor and the backup,
 // so it is public rather than crate-private.
 pub mod blob;
+// H014: the object catalogue, the migration, the doctor, the byte-less
+// backup helpers and the garbage collector.
+mod blob_ops;
+// H014: the per-account backend switch and the operator commands.
+mod blob_service;
 mod bots;
 mod bounded_generation;
 mod browser;
@@ -1552,14 +1559,13 @@ async fn run_worker(
                     "last_seen_at_ms": heartbeat.last_seen_at_ms,
                     "in_flight_count": heartbeat.in_flight_count,
                 });
-                if let Ok(text) = serde_json::to_string(&payload) {
-                    if control
+                if let Ok(text) = serde_json::to_string(&payload)
+                    && control
                         .set_server_setting(&worker_heartbeat_setting_key(&node_id), &text)
                         .await
                         .is_err()
-                    {
-                        tracing::warn!("the worker heartbeat could not be recorded");
-                    }
+                {
+                    tracing::warn!("the worker heartbeat could not be recorded");
                 }
                 // H013: the fleet announces itself on every beat, so a web
                 // node that sees a fresh announcement knows the queue is
@@ -1710,6 +1716,13 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Restore { archive } => {
             let rollback = local_ops::restore(&archive, &data_dir)?;
+            // H014: a restored installation whose accounts live in a bucket
+            // must still hold every referenced hash in that bucket. An
+            // archive without a control database has no bucket-backed
+            // account, so there is nothing to verify.
+            if data_dir.join("control.sqlite3").is_file() {
+                local_ops::verify_restored_bucket(&data_dir).await?;
+            }
             if rollback.as_os_str().is_empty() {
                 println!("Restore completed into {}.", data_dir.display());
             } else {
@@ -1728,6 +1741,9 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Account { action } => {
             return run_account_command(&action, &data_dir, &config_dir).await;
+        }
+        Command::Attachments { action } => {
+            return blob_service::run(&action, &data_dir, &config_dir).await;
         }
         Command::Worker { node_id, kinds } => {
             return run_worker(
@@ -2520,20 +2536,17 @@ fn app(state: AppState) -> Router {
         )
         // H013: the durable work queue. Reading it is a server read;
         // retrying or cancelling an item is a server management.
+        .route("/api/v1/admin/work-items", get(work_admin::list_work_items))
         .route(
-            worker_fleet::ADMIN_LIST_ROUTE,
-            get(work_admin::list_work_items),
-        )
-        .route(
-            worker_fleet::ADMIN_DEPTH_ROUTE,
+            "/api/v1/admin/work-items/depth",
             get(work_admin::work_item_depth),
         )
         .route(
-            worker_fleet::ADMIN_RETRY_ROUTE,
+            "/api/v1/admin/work-items/{id}/retry",
             post(work_admin::retry_work_item),
         )
         .route(
-            worker_fleet::ADMIN_CANCEL_ROUTE,
+            "/api/v1/admin/work-items/{id}",
             delete(work_admin::cancel_work_item),
         )
         .route(
@@ -2984,6 +2997,92 @@ fn app(state: AppState) -> Router {
 struct AttachmentStore {
     directory: Arc<PathBuf>,
     write_lock: Arc<tokio::sync::Mutex<()>>,
+    /// H014: the object store that holds this account's bytes, when they
+    /// live outside the node's disk. It is absent for the shipped local
+    /// backend, whose on-disk layout this store keeps unchanged.
+    backend: Option<AttachmentBackend>,
+}
+
+/// H014: one account's attachment bytes in an object store.
+///
+/// The object store owns the bytes, the content database owns the record and
+/// the control plane owns the row that names the object. Nothing else writes
+/// them, and a read verifies the bytes against the hash the key names.
+#[derive(Clone)]
+struct AttachmentBackend {
+    /// The backend name the control plane records.
+    name: String,
+    /// The store that holds the bytes.
+    ///
+    /// It is absent when the bucket is configured but could not be opened.
+    /// The account then fails every attachment operation: its bytes never
+    /// fall back to the node's disk.
+    store: Option<Arc<dyn BlobStore>>,
+    /// The account the keys are scoped to.
+    account_id: String,
+    /// The account's content database, for the record and the quota.
+    content: Store,
+    /// The control plane, for the object rows.
+    control: Arc<ControlStore>,
+}
+
+/// Why an attachment could not be read.
+///
+/// The named code is what a browser and a log line see. A corrupted object
+/// is a storage fault and is never served; a missing object is a missing
+/// attachment.
+#[derive(Debug, Clone)]
+struct AttachmentReadError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+impl AttachmentReadError {
+    fn missing() -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            code: "attachment_not_found",
+            message: "Attachment was not found.".to_owned(),
+        }
+    }
+
+    /// The error a blob store reports, with the code it names.
+    fn from_blob(error: &BlobError) -> Self {
+        match error {
+            BlobError::NotFound(_) => Self::missing(),
+            BlobError::HashMismatch { .. } => Self {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                code: "attachment_hash_mismatch",
+                message: "Attachment storage returned bytes that do not match their hash."
+                    .to_owned(),
+            },
+            BlobError::Invalid(_) => Self {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                code: "attachment_invalid",
+                message: "The attachment object key is invalid.".to_owned(),
+            },
+            BlobError::Backend(_) => Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "attachment_backend_unavailable",
+                message: "Attachment storage is unavailable.".to_owned(),
+            },
+            BlobError::Io(_) => Self {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                code: "attachment_storage_failed",
+                message: "Attachment storage failed.".to_owned(),
+            },
+        }
+    }
+
+    /// The bucket is configured but could not be opened.
+    fn unavailable() -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "attachment_backend_unavailable",
+            message: "The attachment bucket is not available.".to_owned(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3098,6 +3197,9 @@ enum AttachmentFailure {
     Corrupt(String),
     Quota(String),
     Storage,
+    /// H014: the object store refused, or could not be reached. The code is
+    /// the one the blob store named.
+    Backend(&'static str),
 }
 
 impl AttachmentFailure {
@@ -3136,6 +3238,17 @@ impl AttachmentFailure {
                 "attachment_storage_error",
                 "Attachment storage is unavailable.",
             ),
+            // H014: the object store refused or could not be reached. The
+            // code is the one the blob store named, so a corrupted object
+            // and an unreachable bucket are told apart.
+            Self::Backend(code) => {
+                let status = if code == "attachment_hash_mismatch" {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                };
+                api_error(status, code, "Attachment storage is unavailable.")
+            }
         }
     }
 }
@@ -3165,6 +3278,21 @@ impl AttachmentStore {
         Self {
             directory: Arc::new(directory),
             write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            backend: None,
+        }
+    }
+
+    /// The object store that holds this account's bytes, when it has one.
+    fn blob_backend(&self) -> Option<&AttachmentBackend> {
+        self.backend.as_ref()
+    }
+
+    /// H014: the store for an account whose bytes live in an object store.
+    fn with_backend(directory: PathBuf, backend: AttachmentBackend) -> Self {
+        Self {
+            directory: Arc::new(directory),
+            write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            backend: Some(backend),
         }
     }
 
@@ -3240,6 +3368,25 @@ impl AttachmentStore {
         declared: String,
         data: &[u8],
     ) -> Result<AttachmentRecord, AttachmentFailure> {
+        let (safe_name, kind) = Self::classify(name, declared, data)?;
+        match &self.backend {
+            // H014: the shipped local backend keeps the on-disk layout it has
+            // always had.
+            None => self.persist(safe_name, kind, data).await,
+            Some(backend) => backend.put(safe_name, kind, data).await,
+        }
+    }
+
+    /// Validate an upload and describe it, without writing anything.
+    ///
+    /// The object store path applies the same rules as the on-disk path: the
+    /// size, the declared type and the image limits do not depend on where
+    /// the bytes end up.
+    fn classify(
+        name: String,
+        declared: String,
+        data: &[u8],
+    ) -> Result<(String, StoredKind), AttachmentFailure> {
         const MAX_PIXELS: u64 = 32_000_000;
         if data.is_empty() {
             return Err(AttachmentFailure::Empty);
@@ -3266,7 +3413,7 @@ impl AttachmentStore {
                 .decode()
                 .map_err(|_| AttachmentFailure::Corrupt("Image data is invalid.".into()))?;
         }
-        self.persist(safe_name, kind, data).await
+        Ok((safe_name, kind))
     }
 
     /// Persist an already classified object. Shared by the upload path (which
@@ -3329,15 +3476,8 @@ impl AttachmentStore {
                 .await
                 .map_err(|_| AttachmentFailure::Storage)?;
         }
-        let id = Uuid::new_v4().to_string();
-        let record = AttachmentRecord {
-            id: id.clone(),
-            name: safe_name,
-            media_type: kind.media_type().into(),
-            bytes: data.len(),
-            sha256: format!("{:x}", Sha256::digest(data)),
-            kind: Some(kind),
-        };
+        let record = Self::build_record(safe_name, kind, data);
+        let id = record.id.clone();
         let object = self.object_path(&id).ok_or(AttachmentFailure::Storage)?;
         let metadata = self.metadata_path(&id).ok_or(AttachmentFailure::Storage)?;
         let temp = self.directory.join(format!(".{id}.tmp"));
@@ -3390,6 +3530,18 @@ impl AttachmentStore {
         Ok(record)
     }
 
+    /// The record for one stored object, with its id and its hash.
+    fn build_record(safe_name: String, kind: StoredKind, data: &[u8]) -> AttachmentRecord {
+        AttachmentRecord {
+            id: Uuid::new_v4().to_string(),
+            name: safe_name,
+            media_type: kind.media_type().into(),
+            bytes: data.len(),
+            sha256: sha256_hex(data),
+            kind: Some(kind),
+        }
+    }
+
     /// Store generated coding bytes as an inert attachment.
     ///
     /// The upload path rejects HTML/SVG and sniffs a declared media type. A
@@ -3411,10 +3563,53 @@ impl AttachmentStore {
         }
         let safe_name = safe_attachment_name(&name);
         let kind = artifact_stored_kind(data);
-        self.persist(safe_name, kind, data).await
+        match &self.backend {
+            // H014: a generated artifact follows the account's backend, so an
+            // account on the bucket backend never writes one to the node's
+            // disk.
+            None => self.persist(safe_name, kind, data).await,
+            Some(backend) => backend.put(safe_name, kind, data).await,
+        }
     }
 
+    /// Read one attachment's bytes and the record that describes them.
     async fn get(&self, id: &str) -> Result<(AttachmentRecord, Vec<u8>), String> {
+        self.get_checked(id).await.map_err(|error| error.message)
+    }
+
+    /// Read one attachment's bytes, with the named error code a response
+    /// carries.
+    ///
+    /// H014: a corrupted object is refused with its own code and is never
+    /// served. A missing object is a missing attachment, not a storage
+    /// fault.
+    async fn get_checked(
+        &self,
+        id: &str,
+    ) -> Result<(AttachmentRecord, Vec<u8>), AttachmentReadError> {
+        let Some(backend) = &self.backend else {
+            return self
+                .get_shipped(id)
+                .await
+                .map_err(|_| AttachmentReadError::missing());
+        };
+        match backend.get(id).await {
+            Ok(found) => Ok(found),
+            Err(error) if error.code == "attachment_not_found" => {
+                // H014: an attachment written before the account moved to this
+                // backend is still in the node's directory. The read falls
+                // back to it, so a migration never hides an attachment that
+                // already existed.
+                self.get_shipped(id)
+                    .await
+                    .map_err(|_| AttachmentReadError::missing())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Read one attachment from the node's own directory.
+    async fn get_shipped(&self, id: &str) -> Result<(AttachmentRecord, Vec<u8>), String> {
         let metadata_path = self.metadata_path(id).ok_or("Attachment was not found.")?;
         let object_path = self.object_path(id).ok_or("Attachment was not found.")?;
         let object_meta = tokio::fs::symlink_metadata(&object_path)
@@ -3445,7 +3640,37 @@ impl AttachmentStore {
         Ok((record, data))
     }
 
+    /// Remove one attachment's bytes and its object row.
     async fn delete(&self, id: &str) -> Result<bool, String> {
+        let Some(backend) = &self.backend else {
+            return self.delete_shipped(id).await;
+        };
+        // H014: the object store owns the bytes. The legacy file, when the
+        // account still has one, is removed with it.
+        let mut deleted = false;
+        if let Ok(Some(meta)) = backend.content.attachment_meta(id.to_owned()).await {
+            let Some(store) = backend.store.as_ref() else {
+                return Err("the attachment bucket is not available.".to_owned());
+            };
+            let key = object_key(&backend.account_id, &meta.sha256);
+            match store.delete(&key).await {
+                Ok(existed) => deleted = existed,
+                Err(BlobError::NotFound(_)) => {}
+                Err(error) => return Err(error.to_string()),
+            }
+            let _ = backend
+                .control
+                .delete_attachment_object(&backend.account_id, &meta.sha256)
+                .await;
+        }
+        if self.delete_shipped(id).await.unwrap_or(false) {
+            deleted = true;
+        }
+        Ok(deleted)
+    }
+
+    /// Remove one attachment from the node's own directory.
+    async fn delete_shipped(&self, id: &str) -> Result<bool, String> {
         let metadata = self.metadata_path(id).ok_or("Attachment was not found.")?;
         let object = self.object_path(id).ok_or("Attachment was not found.")?;
         if tokio::fs::metadata(&metadata).await.is_err() {
@@ -3458,6 +3683,97 @@ impl AttachmentStore {
             .await
             .map_err(|_| "Attachment metadata could not be deleted.")?;
         Ok(true)
+    }
+}
+
+impl AttachmentBackend {
+    /// Store the bytes in the object store and record the object.
+    ///
+    /// The bytes are content addressed: the key names the hash of the bytes
+    /// it stores, so identical bytes are stored once per account and a read
+    /// can check them.
+    async fn put(
+        &self,
+        safe_name: String,
+        kind: StoredKind,
+        data: &[u8],
+    ) -> Result<AttachmentRecord, AttachmentFailure> {
+        let sha256 = sha256_hex(data);
+        let object_count = self
+            .control
+            .attachment_object_count(&self.account_id)
+            .await
+            .map_err(|_| AttachmentFailure::Storage)?;
+        let total_bytes = self
+            .control
+            .attachment_object_bytes(&self.account_id)
+            .await
+            .map_err(|_| AttachmentFailure::Storage)?;
+        if !attachment_quota_allows(
+            usize::try_from(object_count).unwrap_or(usize::MAX),
+            u64::try_from(total_bytes).unwrap_or(u64::MAX),
+            data.len() as u64,
+        ) {
+            return Err(AttachmentFailure::Quota(format!(
+                "Attachment storage is full: {object_count} of {} objects and {:.1} of 1.0 GiB used. Remove unused attachments in Settings → Storage.",
+                ATTACHMENT_MAX_OBJECTS,
+                total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            )));
+        }
+        let Some(store) = self.store.as_ref() else {
+            return Err(AttachmentFailure::Backend("attachment_backend_unavailable"));
+        };
+        let key = object_key(&self.account_id, &sha256);
+        store
+            .put(&key, data, &sha256)
+            .await
+            .map_err(|error| AttachmentFailure::Backend(error.code()))?;
+        let object = eggui_control::AttachmentObject {
+            account_id: self.account_id.clone(),
+            sha256: sha256.clone(),
+            bytes: i64::try_from(data.len()).unwrap_or(i64::MAX),
+            backend: self.name.clone(),
+            created_at_ms: now_ms(),
+        };
+        self.control
+            .record_attachment_object(&object)
+            .await
+            .map_err(|_| AttachmentFailure::Storage)?;
+        Ok(AttachmentRecord {
+            id: Uuid::new_v4().to_string(),
+            name: safe_name,
+            media_type: kind.media_type().into(),
+            bytes: data.len(),
+            sha256,
+            kind: Some(kind),
+        })
+    }
+
+    /// Read one attachment's bytes, with the hash the key names checked.
+    async fn get(&self, id: &str) -> Result<(AttachmentRecord, Vec<u8>), AttachmentReadError> {
+        let meta = self
+            .content
+            .attachment_meta(id.to_owned())
+            .await
+            .map_err(|_| AttachmentReadError::missing())?
+            .ok_or_else(AttachmentReadError::missing)?;
+        let Some(store) = self.store.as_ref() else {
+            return Err(AttachmentReadError::unavailable());
+        };
+        let key = object_key(&self.account_id, &meta.sha256);
+        let bytes = match store.get_verified(&key).await {
+            Ok(bytes) => bytes,
+            Err(error) => return Err(AttachmentReadError::from_blob(&error)),
+        };
+        let record = AttachmentRecord {
+            id: meta.id.clone(),
+            name: meta.name.clone(),
+            media_type: meta.media_type.clone(),
+            bytes: meta.bytes,
+            sha256: meta.sha256.clone(),
+            kind: None,
+        };
+        Ok((record, bytes))
     }
 }
 
@@ -4352,6 +4668,15 @@ async fn attachment_gc(state: AppState) -> Response {
         Ok(lock) => lock,
         Err(_) => return store_error(),
     };
+    // H014: an account whose bytes live in an object store is swept through
+    // the object catalogue. An object that no conversation, library asset or
+    // page asset references is removed with its row; a referenced one is
+    // kept.
+    if let Some(backend) = state.attachments.blob_backend()
+        && let Err(error) = sweep_blob_objects(&state, backend).await
+    {
+        tracing::warn!(error = %error, "The attachment object sweep did not finish.");
+    }
     match state
         .store
         .prune_unreferenced_attachments(now_ms() - ATTACHMENT_GC_TTL_MS)
@@ -4368,6 +4693,47 @@ async fn attachment_gc(state: AppState) -> Response {
         }
         Err(_) => store_error(),
     }
+}
+
+/// Collect the unreferenced objects of an account that lives in an object
+/// store.
+///
+/// The content database is authoritative for references: an object a
+/// conversation, a library asset or a page asset still names is kept, and an
+/// object that is still young is left alone, so an upload is never collected
+/// before the owner had a chance to use it.
+async fn sweep_blob_objects(state: &AppState, backend: &AttachmentBackend) -> Result<(), String> {
+    let objects = backend
+        .control
+        .list_attachment_objects(&backend.account_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let cutoff = now_ms() - ATTACHMENT_GC_TTL_MS;
+    for object in objects {
+        if object.created_at_ms > cutoff {
+            continue;
+        }
+        let Some(store) = backend.store.as_ref() else {
+            return Err("the attachment bucket is not available.".to_owned());
+        };
+        let report = blob_ops::gc::delete_object(
+            store.as_ref(),
+            &backend.control,
+            &backend.account_id,
+            &object.sha256,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        if let Some(failure) = report.failure {
+            tracing::warn!(
+                sha256 = %object.sha256,
+                failure = %failure,
+                "An attachment object could not be collected."
+            );
+        }
+    }
+    let _ = state;
+    Ok(())
 }
 
 const MAX_MARKDOWN_VIEW_BYTES: usize = 2 * 1024 * 1024;
@@ -4393,25 +4759,112 @@ fn attachment_disposition(name: &str, inline: bool) -> String {
     )
 }
 
-async fn read_attachment(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
-    match state.attachments.get(&id).await {
-        Ok((record, data)) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, record.media_type.clone())
-            .header(header::CONTENT_LENGTH, data.len())
-            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-            .header(
-                header::CONTENT_DISPOSITION,
-                attachment_disposition(&record.name, record.kind().is_image()),
-            )
-            .body(Body::from(data))
-            .unwrap_or_else(|_| store_error()),
-        Err(message) => api_error(StatusCode::NOT_FOUND, "attachment_not_found", &message),
+/// The byte range a request asks for, with both ends inclusive.
+struct AttachmentRange {
+    start: usize,
+    end: usize,
+}
+
+/// The range a `Range` header asks for.
+///
+/// The header is `bytes=<first>-<last>`, `bytes=<first>-` or
+/// `bytes=-<last>`. A range the object cannot satisfy is refused with 416
+/// and never answered with a short read that could pass for a whole object.
+fn parse_attachment_range(value: &str, length: usize) -> Result<Option<AttachmentRange>, ()> {
+    let Some(spec) = value.trim().strip_prefix("bytes=") else {
+        return Ok(None);
+    };
+    let Some((first, last)) = spec.split_once('-') else {
+        return Err(());
+    };
+    let first = first.trim();
+    let last = last.trim();
+    if length == 0 {
+        return Err(());
+    }
+    if first.is_empty() {
+        // bytes=-N asks for the last N bytes.
+        let suffix: usize = last.parse().map_err(|_| ())?;
+        if suffix == 0 {
+            return Err(());
+        }
+        let start = length.saturating_sub(suffix);
+        return Ok(Some(AttachmentRange {
+            start,
+            end: length - 1,
+        }));
+    }
+    let start: usize = first.parse().map_err(|_| ())?;
+    let end = if last.is_empty() {
+        length - 1
+    } else {
+        last.parse::<usize>().map_err(|_| ())?
+    };
+    if start >= length || end < start {
+        return Err(());
+    }
+    Ok(Some(AttachmentRange {
+        start,
+        end: end.min(length - 1),
+    }))
+}
+
+async fn read_attachment(
+    state: AppState,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let requested = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    match state.attachments.get_checked(&id).await {
+        Ok((record, data)) => {
+            let disposition = attachment_disposition(&record.name, record.kind().is_image());
+            if let Some(requested) = requested {
+                match parse_attachment_range(&requested, data.len()) {
+                    // A header this server does not understand is answered
+                    // with the whole object, as the specification allows.
+                    Ok(None) => {}
+                    Ok(Some(range)) => {
+                        let slice = data[range.start..=range.end].to_vec();
+                        return Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(header::CONTENT_TYPE, record.media_type.clone())
+                            .header(header::CONTENT_LENGTH, slice.len())
+                            .header(
+                                header::CONTENT_RANGE,
+                                format!("bytes {}-{}/{}", range.start, range.end, data.len()),
+                            )
+                            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                            .header(header::CONTENT_DISPOSITION, disposition)
+                            .body(Body::from(slice))
+                            .unwrap_or_else(|_| store_error());
+                    }
+                    Err(()) => {
+                        return Response::builder()
+                            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                            .header(header::CONTENT_RANGE, format!("bytes */{}", data.len()))
+                            .body(Body::empty())
+                            .unwrap_or_else(|_| store_error());
+                    }
+                }
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, record.media_type.clone())
+                .header(header::CONTENT_LENGTH, data.len())
+                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                .header(header::CONTENT_DISPOSITION, disposition)
+                .body(Body::from(data))
+                .unwrap_or_else(|_| store_error())
+        }
+        Err(error) => api_error(error.status, error.code, &error.message),
     }
 }
 
 async fn view_attachment(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
-    match state.attachments.get(&id).await {
+    match state.attachments.get_checked(&id).await {
         Ok((record, data)) => {
             let Some(mode) = record.kind().view_mode(&record.name) else {
                 return api_error(
@@ -4449,7 +4902,7 @@ async fn view_attachment(state: AppState, AxumPath(id): AxumPath<String>) -> Res
                 Err(_) => store_error(),
             }
         }
-        Err(message) => api_error(StatusCode::NOT_FOUND, "attachment_not_found", &message),
+        Err(error) => api_error(error.status, error.code, &error.message),
     }
 }
 async fn delete_attachment(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
@@ -25365,6 +25818,13 @@ enum Command {
     Account {
         action: AccountAction,
     },
+    /// H014: the attachment-object operations an operator can run.
+    ///
+    /// They move one account's bytes into the bucket and verify what the
+    /// backends hold, without the server running.
+    Attachments {
+        action: blob_service::AttachmentsAction,
+    },
     /// H013: the background worker role.
     ///
     /// It claims durable work for the accounts placed on its node and serves
@@ -25467,7 +25927,7 @@ struct CliOptions {
 
 fn print_help() {
     println!(
-        "Usage:\n  eggui serve [--config PATH] [--bind IP:PORT] [--public-url https://host[:port]] [--trust-proxy] [--widget-port PORT] [--data-dir PATH] [--config-dir PATH] [--role single|content|router] [--node-id ID] [--endpoint URL] [--no-workers]\n  eggui worker --node-id ID --kinds tasks,bots,memory,library,coding [--data-dir PATH] [--config-dir PATH]\n  eggui doctor [--config PATH] [--bind IP:PORT] [--public-url https://host[:port]] [--trust-proxy] [--data-dir PATH] [--config-dir PATH]\n  eggui backup ARCHIVE.tar.gz [--data-dir PATH]\n  eggui backup --account ID --out BUNDLE.tar.gz [--data-dir PATH]\n  eggui restore ARCHIVE.tar.gz [--data-dir PATH]\n  eggui migrate --accounts all [--data-dir PATH] [--config-dir PATH]\n  eggui control migrate --to postgres [--dsn DSN] [--flip] [--data-dir PATH] [--config-dir PATH]\n  eggui control rollback-check [--receipt PATH] [--data-dir PATH]\n  eggui account export --account ID --out BUNDLE.tar.gz [--data-dir PATH] [--config-dir PATH]\n  eggui account import --bundle BUNDLE.tar.gz [--account ID] [--data-dir PATH] [--config-dir PATH]\n  eggui account place --account ID --node NODE [--data-dir PATH] [--config-dir PATH]\n  eggui account list [--data-dir PATH] [--config-dir PATH]\n\nThe serve role selects what the process is: single (the default) serves every account it owns, content serves only the accounts placed on this node, and router serves none of them and forwards each request to the node that owns the account. A worker process (`eggui worker --node-id ID --kinds ...`) claims durable background work for the accounts placed on its node and serves no request; a web node of the same installation runs `eggui serve --no-workers`, so an account never has two schedulers. Remote binds require an HTTPS public URL and --trust-proxy; EggUI does not terminate TLS. EGGUI_BIND, EGGUI_PUBLIC_URL and EGGUI_TRUST_PROXY are overridden by CLI, which overrides the config file. The widget sandbox defaults to app port + 1 and can be set with --widget-port or EGGUI_WIDGET_PORT. CLI paths override EGGUI_DATA_DIR/EGGUI_CONFIG_DIR, which override XDG defaults."
+        "Usage:\n  eggui serve [--config PATH] [--bind IP:PORT] [--public-url https://host[:port]] [--trust-proxy] [--widget-port PORT] [--data-dir PATH] [--config-dir PATH] [--role single|content|router] [--node-id ID] [--endpoint URL] [--no-workers]\n  eggui worker --node-id ID --kinds tasks,bots,memory,library,coding [--data-dir PATH] [--config-dir PATH]\n  eggui doctor [--config PATH] [--bind IP:PORT] [--public-url https://host[:port]] [--trust-proxy] [--data-dir PATH] [--config-dir PATH]\n  eggui backup ARCHIVE.tar.gz [--data-dir PATH]\n  eggui backup --account ID --out BUNDLE.tar.gz [--data-dir PATH]\n  eggui restore ARCHIVE.tar.gz [--data-dir PATH]\n  eggui migrate --accounts all [--data-dir PATH] [--config-dir PATH]\n  eggui control migrate --to postgres [--dsn DSN] [--flip] [--data-dir PATH] [--config-dir PATH]\n  eggui control rollback-check [--receipt PATH] [--data-dir PATH]\n  eggui account export --account ID --out BUNDLE.tar.gz [--data-dir PATH] [--config-dir PATH]\n  eggui account import --bundle BUNDLE.tar.gz [--account ID] [--data-dir PATH] [--config-dir PATH]\n  eggui account place --account ID --node NODE [--data-dir PATH] [--config-dir PATH]\n  eggui account list [--data-dir PATH] [--config-dir PATH]\n  eggui attachments migrate --account ID --to s3 [--data-dir PATH] [--config-dir PATH]\n  eggui attachments doctor [--account ID] [--data-dir PATH] [--config-dir PATH]\n\nThe serve role selects what the process is: single (the default) serves every account it owns, content serves only the accounts placed on this node, and router serves none of them and forwards each request to the node that owns the account. A worker process (`eggui worker --node-id ID --kinds ...`) claims durable background work for the accounts placed on its node and serves no request; a web node of the same installation runs `eggui serve --no-workers`, so an account never has two schedulers. Remote binds require an HTTPS public URL and --trust-proxy; EggUI does not terminate TLS. EGGUI_BIND, EGGUI_PUBLIC_URL and EGGUI_TRUST_PROXY are overridden by CLI, which overrides the config file. The widget sandbox defaults to app port + 1 and can be set with --widget-port or EGGUI_WIDGET_PORT. CLI paths override EGGUI_DATA_DIR/EGGUI_CONFIG_DIR, which override XDG defaults."
     );
 }
 
@@ -25511,6 +25971,7 @@ fn takes_config_dir(command: &Command) -> bool {
             | Command::Migrate { .. }
             | Command::Control { .. }
             | Command::Account { .. }
+            | Command::Attachments { .. }
             | Command::Worker { .. }
     )
 }
@@ -25563,6 +26024,21 @@ fn parse_cli(arguments: &[String]) -> Result<CliOptions, &'static str> {
                     action: ControlAction::RollbackCheck { receipt: None },
                 },
                 _ => return Err("control expects `migrate` or `rollback-check`"),
+            }
+        }
+        Some("attachments") => {
+            index = 2;
+            match arguments.get(1).map(String::as_str) {
+                Some("migrate") => Command::Attachments {
+                    action: blob_service::AttachmentsAction::Migrate {
+                        account: String::new(),
+                        to: String::new(),
+                    },
+                },
+                Some("doctor") => Command::Attachments {
+                    action: blob_service::AttachmentsAction::Doctor { account: None },
+                },
+                _ => return Err("attachments expects `migrate` or `doctor`"),
             }
         }
         Some("account") => {
@@ -25689,6 +26165,14 @@ fn parse_cli(arguments: &[String]) -> Result<CliOptions, &'static str> {
                     return Err("control migrate --to accepts only `postgres`");
                 }
             }
+            "--to" if matches!(options.command, Command::Attachments { .. }) => {
+                let to = value.clone();
+                if let Command::Attachments { action } = &mut options.command
+                    && let blob_service::AttachmentsAction::Migrate { to: slot, .. } = action
+                {
+                    *slot = to;
+                }
+            }
             "--dsn" if matches!(options.command, Command::Control { .. }) => {
                 if let Command::Control {
                     action: ControlAction::MigrateToPostgres { dsn, .. },
@@ -25745,12 +26229,20 @@ fn parse_cli(arguments: &[String]) -> Result<CliOptions, &'static str> {
             "--account"
                 if matches!(
                     options.command,
-                    Command::Backup { .. } | Command::Account { .. }
+                    Command::Backup { .. } | Command::Account { .. } | Command::Attachments { .. }
                 ) =>
             {
                 let account = value.clone();
                 match &mut options.command {
                     Command::Backup { account: slot, .. } => *slot = Some(account),
+                    Command::Attachments { action } => match action {
+                        blob_service::AttachmentsAction::Migrate { account: slot, .. } => {
+                            *slot = account;
+                        }
+                        blob_service::AttachmentsAction::Doctor { account: slot } => {
+                            *slot = Some(account);
+                        }
+                    },
                     Command::Account { action } => match action {
                         AccountAction::Export { account: slot, .. } => *slot = account,
                         AccountAction::Import { account: slot, .. } => *slot = Some(account),
@@ -25780,23 +26272,21 @@ fn parse_cli(arguments: &[String]) -> Result<CliOptions, &'static str> {
             }
             "--bundle" if matches!(options.command, Command::Account { .. }) => {
                 let bundle = PathBuf::from(value);
-                match &mut options.command {
-                    Command::Account { action } => match action {
+                if let Command::Account { action } = &mut options.command {
+                    match action {
                         AccountAction::Import { bundle: slot, .. } => *slot = bundle,
                         _ => return Err("--bundle belongs to account import"),
-                    },
-                    _ => {}
+                    }
                 }
             }
             "--node" if matches!(options.command, Command::Account { .. }) => {
                 let node = value.clone();
-                match &mut options.command {
-                    Command::Account { action } => match action {
+                if let Command::Account { action } = &mut options.command {
+                    match action {
                         AccountAction::Place { node: slot, .. } => *slot = node,
                         AccountAction::Export { node: slot, .. } => *slot = node,
                         _ => return Err("--node belongs to account export or place"),
-                    },
-                    _ => {}
+                    }
                 }
             }
             "--data-dir" => options.data_dir = Some(PathBuf::from(value)),

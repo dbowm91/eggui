@@ -25,7 +25,7 @@ See the [feature overview](architecture/supported-features.md) for capabilities 
 
 ## Data and privacy
 
-Conversations and application data are stored locally. Prompts and attachments sent to a remote provider leave your computer and are subject to that provider's policies. EggUI itself does not accept connections from other devices.
+Conversations and application data are stored locally, but attachment bytes may leave the node's disk and live in object storage when an account uses that backend. Reads are proxied through EggUI; the browser never gets a bucket credential. Prompts and attachments sent to a remote provider leave your computer and are subject to that provider's policies. EggUI itself does not accept connections from other devices.
 
 Provider keys are stored in the local `providers.toml` configuration file. They are not encrypted at rest, but the file uses private permissions on Unix systems. Keys are excluded from conversation exports and local backups. Backups themselves are not encrypted.
 

@@ -138,7 +138,8 @@ impl AccountRegistry {
         }
         let paths = self.paths(account_id)?;
         let started = std::time::Instant::now();
-        let runtime = Arc::new(AccountRuntime::open(account_id, paths).await?);
+        let runtime =
+            Arc::new(AccountRuntime::open(account_id, paths, self.inner.control.clone()).await?);
         self.record_content_schema_once(account_id).await;
         // H006: an open is the expensive event in this registry, because the
         // content store migrates and the provider file and MCP config load.

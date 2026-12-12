@@ -275,7 +275,7 @@ async fn start_node(control: Arc<ControlStore>, data_dir: PathBuf, node_id: &str
     let local_id = format!("{node_id}-local");
     let local_paths = accounts::paths::AccountPaths::new(&data_dir, &local_id)
         .expect("the local account path is valid");
-    let runtime = accounts::AccountRuntime::open(&local_id, local_paths)
+    let runtime = accounts::AccountRuntime::open(&local_id, local_paths, control.clone())
         .await
         .expect("the local account runtime opens");
 

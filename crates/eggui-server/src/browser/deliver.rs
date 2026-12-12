@@ -74,6 +74,11 @@ impl From<AttachmentFailure> for DeliveryError {
                 message: "The browser produced no bytes.",
             },
             AttachmentFailure::Storage => Self::storage(),
+            // H014: the object store refused or could not be reached.
+            AttachmentFailure::Backend(code) => Self {
+                code,
+                message: "The attachment store is not available.",
+            },
         }
     }
 }

@@ -122,11 +122,28 @@ impl S3BlobStore {
         ))
     }
 
-    fn response_error(&self, operation: &str, status: StatusCode) -> BlobError {
+    /// The error a failed request reports.
+    ///
+    /// The status and the code the service named are kept, because a
+    /// signature mismatch, a missing bucket and a refused key all look the
+    /// same from the outside and need different answers from an operator.
+    async fn failure(&self, operation: &str, response: Response) -> BlobError {
+        let status = response.status();
         if status == StatusCode::NOT_FOUND {
-            self.not_found_error(operation)
+            return self.not_found_error(operation);
+        }
+        let body = response.text().await.unwrap_or_default();
+        let code = error_code(&body);
+        if code.is_empty() {
+            BlobError::Backend(format!(
+                "S3 {operation} failed for bucket {} with status {status}",
+                self.config.bucket
+            ))
         } else {
-            self.backend_error(operation)
+            BlobError::Backend(format!(
+                "S3 {operation} failed for bucket {} with status {status} ({code})",
+                self.config.bucket
+            ))
         }
     }
 
@@ -163,6 +180,7 @@ impl S3BlobStore {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send(
         &self,
         operation: &str,
@@ -173,6 +191,17 @@ impl S3BlobStore {
         headers: Vec<(String, String)>,
         body: &[u8],
     ) -> Result<Response, BlobError> {
+        let mut headers = headers;
+        // The HTTP client adds an `accept` header to every request. A
+        // service that checks the signature refuses a request that carries a
+        // header the signature does not cover, so the header is signed as
+        // well as sent.
+        if !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("accept"))
+        {
+            headers.push(("accept".to_owned(), "*/*".to_owned()));
+        }
         let endpoint = endpoint_parts(&self.config).map_err(|_| self.invalid_error(operation))?;
         let url = build_request_url(&endpoint, encoded_path, &query)
             .map_err(|_| self.invalid_error(operation))?;
@@ -267,7 +296,7 @@ impl S3BlobStore {
             if range.is_some() && status.is_success() {
                 return Err(self.invalid_error(operation));
             }
-            return Err(self.response_error(operation, status));
+            return Err(self.failure(operation, response).await);
         }
 
         if let Some(range) = range
@@ -333,7 +362,7 @@ impl BlobStore for S3BlobStore {
             )
             .await?;
         if response.status() != StatusCode::OK {
-            return Err(self.response_error("put", response.status()));
+            return Err(self.failure("put", response).await);
         }
         Ok(ObjectStat {
             key: key.to_owned(),
@@ -396,7 +425,7 @@ impl BlobStore for S3BlobStore {
             return Ok(false);
         }
         if head.status() != StatusCode::OK {
-            return Err(self.response_error("delete", head.status()));
+            return Err(self.failure("delete", head).await);
         }
         let response = self
             .send(
@@ -409,10 +438,11 @@ impl BlobStore for S3BlobStore {
                 &[],
             )
             .await?;
-        match response.status() {
+        let status = response.status();
+        match status {
             StatusCode::NO_CONTENT => Ok(true),
             StatusCode::NOT_FOUND => Ok(false),
-            status => Err(self.response_error("delete", status)),
+            _ => Err(self.failure("delete", response).await),
         }
     }
 
@@ -430,7 +460,7 @@ impl BlobStore for S3BlobStore {
             )
             .await?;
         if response.status() != StatusCode::OK {
-            return Err(self.response_error("stat", response.status()));
+            return Err(self.failure("stat", response).await);
         }
         let bytes = response
             .headers()
@@ -478,7 +508,7 @@ impl BlobStore for S3BlobStore {
                 )
                 .await?;
             if response.status() != StatusCode::OK {
-                return Err(self.response_error("list_prefix", response.status()));
+                return Err(self.failure("list_prefix", response).await);
             }
             let body = response
                 .bytes()
@@ -570,6 +600,22 @@ fn insert_header(headers: &mut HeaderMap, name: &str, value: &str) -> Result<(),
     let value = HeaderValue::from_str(value).map_err(|_| ())?;
     headers.insert(name, value);
     Ok(())
+}
+
+/// The error code the service named in its response body, if any.
+///
+/// The body is an XML error document whose `Code` element names the
+/// failure, for example `SignatureDoesNotMatch` or `NoSuchBucket`.
+fn error_code(body: &str) -> String {
+    const OPEN: &str = "<Code>";
+    const CLOSE: &str = "</Code>";
+    let Some(start) = body.find(OPEN) else {
+        return String::new();
+    };
+    let Some(end) = body[start + OPEN.len()..].find(CLOSE) else {
+        return String::new();
+    };
+    body[start + OPEN.len()..start + end].trim().to_owned()
 }
 
 fn is_safe_key(key: &str) -> bool {
@@ -762,7 +808,7 @@ fn metadata_hash(metadata: &str) -> Option<String> {
     if metadata.is_empty() {
         return None;
     }
-    if let Some(index) = metadata.find(|character| character == '=' || character == ':') {
+    if let Some(index) = metadata.find(['=', ':']) {
         let (name, value) = metadata.split_at(index);
         if name.trim().eq_ignore_ascii_case("sha256") {
             return Some(value[1..].trim().to_owned());

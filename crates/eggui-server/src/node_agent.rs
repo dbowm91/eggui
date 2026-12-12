@@ -287,12 +287,12 @@ impl PlacementGuard {
                 owning_node: placement.node_id,
             });
         }
-        if let Some(expected) = expected_generation {
-            if expected != placement.generation {
-                return Err(OwnershipRefusal::StaleGeneration {
-                    current: placement.generation,
-                });
-            }
+        if let Some(expected) = expected_generation
+            && expected != placement.generation
+        {
+            return Err(OwnershipRefusal::StaleGeneration {
+                current: placement.generation,
+            });
         }
         Ok(())
     }

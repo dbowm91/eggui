@@ -30,10 +30,14 @@ impl AccountPair {
         let directory = tempfile::tempdir().expect("temporary account data root");
         let a_paths = AccountPaths::new(directory.path(), "tenant-a").unwrap();
         let b_paths = AccountPaths::new(directory.path(), "tenant-b").unwrap();
-        let a = crate::accounts::AccountRuntime::open("tenant-a", a_paths)
+        let control = std::sync::Arc::new(
+            eggui_control::ControlStore::open_sync(directory.path().join("control.sqlite3"))
+                .expect("open the control store"),
+        );
+        let a = crate::accounts::AccountRuntime::open("tenant-a", a_paths, control.clone())
             .await
             .expect("open account A runtime");
-        let b = crate::accounts::AccountRuntime::open("tenant-b", b_paths)
+        let b = crate::accounts::AccountRuntime::open("tenant-b", b_paths, control)
             .await
             .expect("open account B runtime");
         assert_ne!(a.store.path(), b.store.path());

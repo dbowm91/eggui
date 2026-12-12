@@ -47,6 +47,20 @@ pub struct Manifest {
     pub content_schema_version: i64,
     /// Every file in the bundle.
     pub files: Vec<ManifestEntry>,
+    /// Attachment object facts keyed by account ID.
+    #[serde(default)]
+    pub attachment_summaries: BTreeMap<String, AttachmentSummary>,
+}
+
+/// Attachment metadata summarized in the move manifest.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AttachmentSummary {
+    /// The selected attachment backend.
+    pub backend: String,
+    /// The number of registered attachment objects.
+    pub object_count: i64,
+    /// The total bytes represented by those objects.
+    pub total_bytes: i64,
 }
 
 /// What an export produced.
@@ -73,6 +87,8 @@ pub struct ImportReport {
     pub files: usize,
     /// The content schema version the imported database is at.
     pub content_schema_version: i64,
+    /// The backend holding attachment bytes; `s3` bytes remain in the bucket.
+    pub attachment_backend: String,
 }
 
 /// Why a move step failed.
@@ -203,8 +219,17 @@ pub async fn export_account(
         .map(|placement| placement.generation)
         .unwrap_or(0);
 
+    let attachment_summary = crate::blob_ops::backup::backup_attachment_summary(control, account_id)
+        .await
+        .map_err(|_| {
+            MoveError::Io(
+                "Attachment backend facts could not be read; repair control metadata and retry the export."
+                    .into(),
+            )
+        })?;
+    let s3_backend = attachment_summary.backend == "s3";
     let staging = ScratchDir::in_system_temp("eggui-account-export")?;
-    copy_account_files(root, &staging.path)?;
+    copy_account_files(root, &staging.path, s3_backend)?;
 
     let source_database = account_paths.database();
     let source = Connection::open_with_flags(
@@ -258,6 +283,14 @@ pub async fn export_account(
         generation,
         content_schema_version,
         files,
+        attachment_summaries: BTreeMap::from([(
+            account_id.to_owned(),
+            AttachmentSummary {
+                backend: attachment_summary.backend,
+                object_count: attachment_summary.object_count,
+                total_bytes: attachment_summary.total_bytes,
+            },
+        )]),
     };
     let manifest_bytes = serde_json::to_vec(&manifest).map_err(io_error)?;
     let bundle_file = File::create(out).map_err(io_error)?;
@@ -375,6 +408,16 @@ pub async fn import_account(
             expected: expected_account.to_owned(),
         });
     }
+    let attachment_backend = manifest
+        .attachment_summaries
+        .get(expected_account)
+        .map(|summary| summary.backend.clone())
+        .unwrap_or_else(|| "local".into());
+    if !matches!(attachment_backend.as_str(), "local" | "s3") {
+        return Err(MoveError::Io(
+            "Manifest contains an unsupported attachment backend.".into(),
+        ));
+    }
 
     let mut expected_files = BTreeMap::new();
     for file in &manifest.files {
@@ -466,6 +509,7 @@ pub async fn import_account(
         account_id: expected_account.to_owned(),
         files: verified_files.len(),
         content_schema_version,
+        attachment_backend,
     })
 }
 
@@ -549,19 +593,30 @@ fn io_error(error: impl std::fmt::Display) -> MoveError {
     MoveError::Io(error.to_string())
 }
 
-fn copy_account_files(source: &Path, destination: &Path) -> Result<(), MoveError> {
-    copy_directory_contents(source, destination, Path::new(""))
+fn copy_account_files(
+    source: &Path,
+    destination: &Path,
+    omit_attachments: bool,
+) -> Result<(), MoveError> {
+    copy_directory_contents(source, destination, Path::new(""), omit_attachments)
 }
 
 fn copy_directory_contents(
     source_root: &Path,
     destination_root: &Path,
     relative_directory: &Path,
+    omit_attachments: bool,
 ) -> Result<(), MoveError> {
     let source_directory = source_root.join(relative_directory);
     for entry in fs::read_dir(&source_directory).map_err(io_error)? {
         let entry = entry.map_err(io_error)?;
         let relative = relative_directory.join(entry.file_name());
+        if omit_attachments
+            && relative_directory.as_os_str().is_empty()
+            && relative == Path::new("attachments")
+        {
+            continue;
+        }
         let relative_string = path_to_slash(&relative)?;
         let file_type = entry.file_type().map_err(io_error)?;
         if file_type.is_symlink() {
@@ -578,7 +633,7 @@ fn copy_directory_contents(
         if file_type.is_dir() {
             let destination_directory = destination_root.join(&relative);
             fs::create_dir_all(&destination_directory).map_err(io_error)?;
-            copy_directory_contents(source_root, destination_root, &relative)?;
+            copy_directory_contents(source_root, destination_root, &relative, omit_attachments)?;
         } else if file_type.is_file() {
             let destination_file = destination_root.join(&relative);
             if let Some(parent) = destination_file.parent() {
@@ -893,6 +948,43 @@ mod tests {
                 .any(|file| file.path == "attachments/nested/file.bin")
         );
         assert_eq!(read_tree(&account_root).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn s3_account_move_omits_attachment_files_and_reports_bucket_backend() {
+        let control_directory = tempfile::tempdir().unwrap();
+        let control = control_store(&control_directory).await;
+        control
+            .set_server_setting(&crate::blob_ops::backend_setting_key("acct-s3-move"), "s3")
+            .await
+            .unwrap();
+        let source_data = tempfile::tempdir().unwrap();
+        make_account(source_data.path(), "acct-s3-move");
+        let bundle = control_directory.path().join("s3-account.tar.gz");
+
+        let report = export_account(&control, source_data.path(), "acct-s3-move", &bundle)
+            .await
+            .unwrap();
+        let (manifest, files) = read_bundle(&bundle);
+        let summary = manifest
+            .attachment_summaries
+            .get("acct-s3-move")
+            .expect("move manifest records the backend");
+        assert_eq!(summary.backend, "s3");
+        assert!(!files.keys().any(|path| path.starts_with("attachments/")));
+        assert_eq!(report.files, manifest.files.len());
+
+        let target_data = tempfile::tempdir().unwrap();
+        let imported = import_account(&bundle, target_data.path(), "acct-s3-move")
+            .await
+            .unwrap();
+        assert_eq!(imported.attachment_backend, "s3");
+        assert!(
+            !target_data
+                .path()
+                .join("accounts/acct-s3-move/attachments")
+                .exists()
+        );
     }
 
     #[tokio::test]

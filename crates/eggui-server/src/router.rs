@@ -173,10 +173,10 @@ impl RouterInner {
             placements.retain(|_, (_, fetched_at)| {
                 now.saturating_sub(*fetched_at) < self.state.placement_ttl_ms
             });
-            if let Some((placement, fetched_at)) = placements.get(account_id) {
-                if now.saturating_sub(*fetched_at) < self.state.placement_ttl_ms {
-                    return Ok(Some(placement.clone()));
-                }
+            if let Some((placement, fetched_at)) = placements.get(account_id)
+                && now.saturating_sub(*fetched_at) < self.state.placement_ttl_ms
+            {
+                return Ok(Some(placement.clone()));
             }
             placements.remove(account_id);
         }
@@ -546,10 +546,10 @@ fn is_hop_header(name: &HeaderName, connection_tokens: &HashSet<HeaderName>) -> 
 
 fn refusal_response(refusal: RoutingRefusal, message: &str) -> Response {
     let mut response = json_error_response(refusal.status(), refusal.code(), message);
-    if let Some(seconds) = refusal.retry_after_seconds() {
-        if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
-            response.headers_mut().insert(header::RETRY_AFTER, value);
-        }
+    if let Some(seconds) = refusal.retry_after_seconds()
+        && let Ok(value) = HeaderValue::from_str(&seconds.to_string())
+    {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
     }
     response
 }
@@ -585,6 +585,53 @@ fn bad_gateway_response() -> Response {
         "upstream_error",
         "The owning content node returned an invalid response.",
     )
+}
+
+/// The router's admission layer.
+///
+/// The router is the public authority, so it applies the same Host and
+/// Origin rules the node applies. The node checks them again, but a request
+/// that reached the wrong authority must not leave the router at all.
+async fn host_origin_guard(
+    State(inner): State<Arc<RouterInner>>,
+    peer: crate::auth::PeerAddr,
+    request: Request,
+    next: Next,
+) -> Response {
+    let peer_address = peer
+        .0
+        .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+    let effective = crate::hosting::effective_request(
+        peer_address,
+        request.headers(),
+        &inner.state.hosting_config,
+    );
+    if !inner.state.host_allowlist.is_host_allowed(&effective.host) {
+        return json_error_response(
+            StatusCode::MISDIRECTED_REQUEST,
+            "invalid_host",
+            "Request host is not in the configured Host allowlist.",
+        );
+    }
+    let safe_method = matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    );
+    let origin_ok = match request.headers().get(header::ORIGIN) {
+        Some(origin) => origin
+            .to_str()
+            .ok()
+            .is_some_and(|origin| inner.state.host_allowlist.is_origin_allowed(origin)),
+        None => safe_method,
+    };
+    if !origin_ok {
+        return json_error_response(
+            StatusCode::FORBIDDEN,
+            "invalid_origin",
+            "Request Origin is not in the configured origin allowlist.",
+        );
+    }
+    next.run(request).await
 }
 
 #[cfg(test)]
@@ -699,6 +746,7 @@ mod tests {
             .expect("insert test session");
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn add_node(
         control: &ControlStore,
         node_id: &str,
@@ -1147,51 +1195,4 @@ mod tests {
         assert_eq!(body["nodes"][0]["reachable"], true);
         assert_eq!(body["nodes"][0]["capacity_streams"], 5);
     }
-}
-
-/// The router's admission layer.
-///
-/// The router is the public authority, so it applies the same Host and
-/// Origin rules the node applies. The node checks them again, but a request
-/// that reached the wrong authority must not leave the router at all.
-async fn host_origin_guard(
-    State(inner): State<Arc<RouterInner>>,
-    peer: crate::auth::PeerAddr,
-    request: Request,
-    next: Next,
-) -> Response {
-    let peer_address = peer
-        .0
-        .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
-    let effective = crate::hosting::effective_request(
-        peer_address,
-        request.headers(),
-        &inner.state.hosting_config,
-    );
-    if !inner.state.host_allowlist.is_host_allowed(&effective.host) {
-        return json_error_response(
-            StatusCode::MISDIRECTED_REQUEST,
-            "invalid_host",
-            "Request host is not in the configured Host allowlist.",
-        );
-    }
-    let safe_method = matches!(
-        *request.method(),
-        Method::GET | Method::HEAD | Method::OPTIONS
-    );
-    let origin_ok = match request.headers().get(header::ORIGIN) {
-        Some(origin) => origin
-            .to_str()
-            .ok()
-            .is_some_and(|origin| inner.state.host_allowlist.is_origin_allowed(origin)),
-        None => safe_method,
-    };
-    if !origin_ok {
-        return json_error_response(
-            StatusCode::FORBIDDEN,
-            "invalid_origin",
-            "Request Origin is not in the configured origin allowlist.",
-        );
-    }
-    next.run(request).await
 }

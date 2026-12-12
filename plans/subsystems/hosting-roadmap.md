@@ -31,8 +31,11 @@ on 2026-12-12 — [ADR-0045](../adrs/ADR-0045-account-placement-routing-and-node
 (2026-12-12, with a closure record): two real content nodes behind one router
 serve disjoint accounts, a move is quiesced and hash-verified, a request for
 the other node's account is refused before its database opens, and a drained
-node accepts no new account. H013, H014 and H015 are therefore unblocked and
-in progress. No capacity figure in that review is
+node accepts no new account. **H014 is closed** (2026-12-12, with a closure record: a
+real MinIO server proved the bucket round trip, the corrupted-object refusal, the
+resumable migration and the byte-less backup) and **H015 is conditionally closed**
+(2026-12-12, with a closure record: the evidence note and the draft ADR-0049 are
+delivered and the owner's accept/reject decision on ADR-0049 is outstanding). No capacity figure in that review is
 measured; H006 exists to replace it.
 
 Baseline `7c58094` plus the uncommitted Integration M019 working tree.
@@ -234,14 +237,28 @@ another node, a web node with `--no-workers` runs nothing, and readiness reports
 the queue and answers 503 once it is more than five minutes overdue. See
 [H013](../implementation/hosting/013-background-worker-fleet.md).
 
-**H014 — Attachment object storage** (blob storage; **ready**; H011 closed 2026-12-12 and ADR-0047 accepted 2026-12-12). A `BlobStore` with a local and an S3 backend, content-addressed
+**H014 — Attachment object storage** (blob storage; **closed** 2026-12-12, with a
+[closure record](../closure/hosting/014-status.md); H011 closed 2026-12-12 and ADR-0047 accepted 2026-12-12). A `BlobStore` with a local and an S3 backend, content-addressed
 keys, authenticated proxy reads, a resumable migration, and backups that stop carrying
-bytes. Control schema 9. See
+bytes. Control schema 9. A real MinIO server proved the round trip: an account on the
+bucket backend kept its bytes out of the node's attachment directory, a corrupted object
+was refused with `attachment_hash_mismatch` and never served, a migration was verified
+and resumable, and a failed copy left the account on its previous backend. The S3 client
+signs its own SigV4 because `aws-sdk-s3` needs a newer compiler than the workspace pins;
+the live proof found two defects in it, a signing key derived without the `AWS4` prefix
+and an `accept` header the signature did not cover, and both are now regression-tested.
+See
 [H014](../implementation/hosting/014-attachment-object-storage.md).
 
-**H015 — Content-plane HA: a decision spike** (storage architecture; **ready**; H011 closed 2026-12-12 and ADR-0048 accepted 2026-12-12). Measures per-tenant SQLite with WAL shipping,
+**H015 — Content-plane HA: a decision spike** (storage architecture; **conditionally closed** 2026-12-12, with a
+[closure record](../closure/hosting/015-status.md); H011 closed 2026-12-12 and ADR-0048 accepted 2026-12-12). Measures per-tenant SQLite with WAL shipping,
 a Postgres content store, and cells with backup/restore only; produces a research note
-and a draft ADR. It changes no product code. See
+and a draft ADR. It changes no product code. The evidence note and the draft
+[ADR-0049](../adrs/ADR-0049-content-plane-ha.md) are delivered; the owner's accept/reject
+decision on ADR-0049 is outstanding, so option C is a conservative supported default and
+not a measured RPO/RTO claim. The 10-GiB H012 import ran in 408.44 s and the 1-GiB import
+in 42.10 s on one host against a debug-profile synthetic corpus; those are local
+observations, not service objectives. See
 [H015](../implementation/hosting/015-content-plane-ha-spike.md).
 
 ## The close-first items outside this subsystem

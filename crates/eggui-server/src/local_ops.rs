@@ -25,10 +25,19 @@ struct Manifest {
     schema_version: i64,
     created_at_ms: i64,
     files: BTreeMap<String, FileRecord>,
+    #[serde(default)]
+    attachment_summaries: BTreeMap<String, AttachmentSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     layout: Option<ArchiveLayout>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     directories: BTreeSet<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AttachmentSummary {
+    backend: String,
+    object_count: i64,
+    total_bytes: i64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -146,6 +155,18 @@ pub fn backup(data_dir: &Path, archive_path: &Path) -> Result<(), String> {
         } else {
             None
         };
+        let control_connection = if control_database.is_some() {
+            Some(
+                Connection::open_with_flags(
+                    scratch.join("control.sqlite3"),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .map_err(|_| "Control database snapshot could not be read.")?,
+            )
+        } else {
+            None
+        };
+        let mut attachment_summaries = BTreeMap::new();
 
         let accounts_dir = data_dir.join("accounts");
         if path_exists(&accounts_dir)? {
@@ -160,6 +181,14 @@ pub fn backup(data_dir: &Path, archive_path: &Path) -> Result<(), String> {
                 crate::accounts::paths::AccountPaths::new(data_dir, &id)
                     .map_err(|_| format!("Account root {id} has an invalid id."))?;
                 let prefix = format!("accounts/{id}");
+                let summary = match &control_connection {
+                    Some(connection) => read_attachment_summary(connection, &id)?,
+                    None => AttachmentSummary {
+                        backend: "local".into(),
+                        object_count: 0,
+                        total_bytes: 0,
+                    },
+                };
                 collect_tree(
                     &root,
                     &prefix,
@@ -167,7 +196,12 @@ pub fn backup(data_dir: &Path, archive_path: &Path) -> Result<(), String> {
                     &mut payloads,
                     &mut directories,
                     &mut sequence,
+                    summary.backend != "s3",
                 )?;
+                if summary.backend == "s3" {
+                    omit_account_attachment_files(&id, &mut payloads, &mut directories);
+                }
+                attachment_summaries.insert(id.clone(), summary);
                 account_roots.insert(id, prefix);
             }
             if !account_roots.is_empty() {
@@ -243,6 +277,7 @@ pub fn backup(data_dir: &Path, archive_path: &Path) -> Result<(), String> {
             schema_version: legacy_schema.unwrap_or(SCHEMA_VERSION),
             created_at_ms: now_ms(),
             files,
+            attachment_summaries,
             layout: Some(ArchiveLayout {
                 control_database,
                 account_roots,
@@ -784,6 +819,60 @@ fn scrub_snapshot_mcp_state(snapshot_db: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+fn read_attachment_summary(
+    connection: &Connection,
+    account_id: &str,
+) -> Result<AttachmentSummary, String> {
+    let backend = read_account_backend(connection, account_id)?;
+    let (object_count, total_bytes) = if table_exists(connection, "attachment_objects") {
+        connection
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM attachment_objects WHERE account_id = ?1",
+                [account_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|_| {
+                "Attachment object facts could not be read; repair control.sqlite3 and retry the backup."
+            })?
+    } else {
+        (0, 0)
+    };
+    Ok(AttachmentSummary {
+        backend,
+        object_count,
+        total_bytes,
+    })
+}
+
+fn read_account_backend(connection: &Connection, account_id: &str) -> Result<String, String> {
+    if !table_exists(connection, "server_settings") {
+        return Ok("local".into());
+    }
+    let key = crate::blob_ops::backend_setting_key(account_id);
+    connection
+        .query_row(
+            "SELECT value FROM server_settings WHERE key = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map(|backend| backend.unwrap_or_else(|| "local".into()))
+        .map_err(|_| {
+            "Attachment backend could not be read; repair control.sqlite3 and retry the operation."
+                .into()
+        })
+}
+
+fn omit_account_attachment_files(
+    account_id: &str,
+    payloads: &mut BTreeMap<String, PathBuf>,
+    directories: &mut BTreeSet<String>,
+) {
+    let prefix = format!("accounts/{account_id}/attachments");
+    payloads.retain(|path, _| path != &prefix && !path.starts_with(&format!("{prefix}/")));
+    directories.retain(|path| path != &prefix && !path.starts_with(&format!("{prefix}/")));
+}
+
 fn read_adopted_account(control_database: &Path) -> Result<Option<String>, String> {
     let connection =
         Connection::open_with_flags(control_database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -839,6 +928,7 @@ fn collect_legacy_root(
             scratch,
             payloads,
             sequence,
+            true,
         )?;
         schema = Some(version);
         attachment_ids = ids;
@@ -853,7 +943,7 @@ fn collect_legacy_root(
     for name in ["coding", "library", "space", "exports"] {
         let path = data_dir.join(name);
         if path_exists(&path)? {
-            collect_tree(&path, name, scratch, payloads, directories, sequence)?;
+            collect_tree(&path, name, scratch, payloads, directories, sequence, true)?;
         }
     }
     let attachment_dir = data_dir.join("attachments");
@@ -868,6 +958,7 @@ fn collect_legacy_root(
                 payloads,
                 directories,
                 sequence,
+                true,
             )?;
         } else {
             for id in attachment_ids {
@@ -902,6 +993,7 @@ fn collect_tree(
     payloads: &mut BTreeMap<String, PathBuf>,
     directories: &mut BTreeSet<String>,
     sequence: &mut usize,
+    validate_attachments: bool,
 ) -> Result<(), String> {
     require_real_directory(root, "Content directory")?;
     directories.insert(archive_prefix.to_owned());
@@ -913,9 +1005,11 @@ fn collect_tree(
         payloads,
         directories,
         sequence,
+        validate_attachments,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_tree_entries(
     root: &Path,
     directory: &Path,
@@ -924,6 +1018,7 @@ fn collect_tree_entries(
     payloads: &mut BTreeMap<String, PathBuf>,
     directories: &mut BTreeSet<String>,
     sequence: &mut usize,
+    validate_attachments: bool,
 ) -> Result<(), String> {
     let entries = fs::read_dir(directory).map_err(|_| "Content directory could not be scanned.")?;
     for entry in entries {
@@ -949,12 +1044,20 @@ fn collect_tree_entries(
                 payloads,
                 directories,
                 sequence,
+                validate_attachments,
             )?;
         } else if meta.is_file() {
             let root_database = relative == "eggui.sqlite3";
             if root_database {
-                let _ =
-                    add_content_database(&path, root, &archive_name, scratch, payloads, sequence)?;
+                let _ = add_content_database(
+                    &path,
+                    root,
+                    &archive_name,
+                    scratch,
+                    payloads,
+                    sequence,
+                    validate_attachments,
+                )?;
             } else if !is_sqlite_sidecar(&relative) {
                 add_archive_file(&path, &archive_name, scratch, payloads, sequence)?;
             }
@@ -1001,6 +1104,7 @@ fn add_content_database(
     scratch: &Path,
     payloads: &mut BTreeMap<String, PathBuf>,
     sequence: &mut usize,
+    validate_attachments: bool,
 ) -> Result<(i64, BTreeSet<String>), String> {
     let snapshot = scratch.join(format!("content-db-{}.sqlite3", *sequence));
     *sequence += 1;
@@ -1014,9 +1118,13 @@ fn add_content_database(
         if Uuid::parse_str(id).is_err() {
             return Err("Database contains an invalid attachment reference.".into());
         }
-        validate_attachment(data_root, id).map_err(|error| {
-            format!("Referenced attachment {id} is invalid ({error}); backup was not published.")
-        })?;
+        if validate_attachments {
+            validate_attachment(data_root, id).map_err(|error| {
+                format!(
+                    "Referenced attachment {id} is invalid ({error}); backup was not published."
+                )
+            })?;
+        }
     }
     payloads.insert(archive_name.to_owned(), snapshot);
     Ok((schema, ids))
@@ -1117,6 +1225,87 @@ pub fn restore(archive_path: &Path, data_dir: &Path) -> Result<PathBuf, String> 
         let _ = fs::remove_dir_all(&stage);
     }
     result
+}
+
+/// Verify all S3-backed attachment references after restoring a data directory.
+pub async fn verify_restored_bucket(data_dir: &Path) -> Result<(), String> {
+    let control_path = data_dir.join("control.sqlite3");
+    require_regular_file(&control_path, "Restored control database")?;
+    let control = eggui_control::ControlStore::open(&control_path)
+        .await
+        .map_err(|_| {
+            "Restored control database could not be opened; repair control.sqlite3 and retry bucket verification."
+                .to_owned()
+        })?;
+    let accounts = control.list_accounts().await.map_err(|_| {
+        "Restored control accounts could not be read; repair control.sqlite3 and retry bucket verification."
+            .to_owned()
+    })?;
+    let mut s3_accounts = Vec::new();
+    for account in accounts {
+        let backend = crate::blob_ops::account_backend(&control, &account.id)
+            .await
+            .map_err(|_| {
+                format!(
+                    "Account {} attachment <unknown hash>: backend could not be read; repair control.sqlite3 and retry bucket verification.",
+                    account.id
+                )
+            })?;
+        if backend == "s3" {
+            let hash = control
+                .list_attachment_objects(&account.id)
+                .await
+                .ok()
+                .and_then(|objects| objects.first().map(|object| object.sha256.clone()))
+                .unwrap_or_else(|| "<no referenced hash>".into());
+            s3_accounts.push((account.id, hash));
+        }
+    }
+    if s3_accounts.is_empty() {
+        return Ok(());
+    }
+    let store = match crate::blob_service::s3_store() {
+        Ok(Some(store)) => store,
+        Ok(None) => {
+            let (account_id, hash) = &s3_accounts[0];
+            return Err(format!(
+                "Account {account_id} attachment {hash}: EGGUI_S3_BUCKET is not configured; configure the S3 bucket and retry restore verification."
+            ));
+        }
+        Err(_) => {
+            let (account_id, hash) = &s3_accounts[0];
+            return Err(format!(
+                "Account {account_id} attachment {hash}: the S3 bucket could not be reached; check the EGGUI_S3_* configuration and retry restore verification."
+            ));
+        }
+    };
+    for (account_id, _) in s3_accounts {
+        let report = crate::blob_ops::backup::verify_restore(store.as_ref(), &control, &account_id)
+            .await
+            .map_err(|_| {
+                format!(
+                    "Account {account_id} attachment <unknown hash> could not be checked; repair attachment metadata and retry bucket verification."
+                )
+            })?;
+        let mut problems = Vec::new();
+        problems.extend(report.missing.into_iter().map(|hash| {
+            format!("Account {account_id} attachment {hash} is missing from the S3 bucket.")
+        }));
+        problems.extend(report.mismatched.into_iter().map(|hash| {
+            format!("Account {account_id} attachment {hash} does not match its recorded hash.")
+        }));
+        problems.extend(report.unreachable.into_iter().map(|entry| {
+            let hash = entry
+                .split_once(':')
+                .map(|(hash, _)| hash)
+                .unwrap_or(entry.as_str());
+            format!("Account {account_id} attachment {hash} could not be reached in the S3 bucket.")
+        }));
+        if !problems.is_empty() {
+            return Err(problems.join(" "));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1890,9 +2079,9 @@ fn validate_new_layout(
     layout: &ArchiveLayout,
     manifest: &Manifest,
 ) -> Result<(), String> {
-    if let Some(control) = &layout.control_database {
+    let control = if let Some(control_path) = &layout.control_database {
         let connection = Connection::open_with_flags(
-            stage.join(control),
+            stage.join(control_path),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .map_err(|_| "Restored control database could not be opened.")?;
@@ -1901,7 +2090,10 @@ fn validate_new_layout(
             eggui_control::CONTROL_SCHEMA_VERSION,
             eggui_control::CONTROL_SCHEMA_VERSION,
         )?;
-    }
+        Some(connection)
+    } else {
+        None
+    };
     for (id, root) in &layout.account_roots {
         let root_path = stage.join(root);
         let database = root_path.join("eggui.sqlite3");
@@ -1914,15 +2106,23 @@ fn validate_new_layout(
                 .map_err(|_| format!("Restored account {id} database could not be opened."))?;
         validate_database_connection(&connection, SCHEMA_VERSION, SCHEMA_VERSION)
             .map_err(|error| format!("Restored account {id}: {error}"))?;
+        let attachment_backend = match &control {
+            Some(control) => read_account_backend(control, id)?,
+            None => "local".into(),
+        };
         for attachment_id in referenced_ids(&connection)? {
             if Uuid::parse_str(&attachment_id).is_err() {
                 return Err(format!(
                     "Account {id} contains an invalid attachment reference."
                 ));
             }
-            validate_attachment(&root_path, &attachment_id).map_err(|error| {
-                format!("Account {id} referenced attachment {attachment_id} is invalid ({error}).")
-            })?;
+            if attachment_backend != "s3" {
+                validate_attachment(&root_path, &attachment_id).map_err(|error| {
+                    format!(
+                        "Account {id} referenced attachment {attachment_id} is invalid ({error})."
+                    )
+                })?;
+            }
         }
     }
     if layout.legacy_root {
@@ -2964,6 +3164,234 @@ mod tests {
             entries.insert(name, bytes);
         }
         entries
+    }
+
+    async fn register_page_attachment(
+        data_dir: &Path,
+        account_id: &str,
+        attachment_id: &str,
+        bytes: &[u8],
+    ) -> String {
+        let paths = crate::accounts::paths::AccountPaths::new(data_dir, account_id).unwrap();
+        let store = Store::open(paths.database()).await.unwrap();
+        let hash = format!("{:x}", Sha256::digest(bytes));
+        store
+            .register_attachment(
+                attachment_id.to_owned(),
+                "fixture.txt".into(),
+                "text/plain".into(),
+                bytes.len(),
+                hash.clone(),
+                "text".into(),
+            )
+            .await
+            .unwrap();
+        let page = store
+            .create_page(
+                Uuid::new_v4().to_string(),
+                None,
+                "Attachment fixture".into(),
+                String::new(),
+            )
+            .await
+            .unwrap();
+        store
+            .attach_page_asset(page.id, attachment_id.to_owned(), 0, None)
+            .await
+            .unwrap();
+        hash
+    }
+
+    fn write_account_attachment(data_dir: &Path, account_id: &str, id: &str, bytes: &[u8]) {
+        let hash = format!("{:x}", Sha256::digest(bytes));
+        let directory = data_dir
+            .join("accounts")
+            .join(account_id)
+            .join("attachments");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join(format!("{id}.blob")), bytes).unwrap();
+        fs::write(
+            directory.join(format!("{id}.json")),
+            serde_json::to_vec(&serde_json::json!({
+                "id": id,
+                "name": "fixture.txt",
+                "media_type": "text/plain",
+                "bytes": bytes.len(),
+                "sha256": hash,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn pack_test_archive(path: &Path, entries: &BTreeMap<String, Vec<u8>>) {
+        let encoder = GzEncoder::new(File::create(path).unwrap(), Compression::default());
+        let mut archive = tar::Builder::new(encoder);
+        for (name, bytes) in entries {
+            append_bytes(&mut archive, name, bytes).unwrap();
+        }
+        archive.finish().unwrap();
+        archive.into_inner().unwrap().finish().unwrap();
+    }
+
+    #[tokio::test]
+    async fn backup_s3_account_omits_attachment_bytes_and_records_summary() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let account_id = "backup-s3-account";
+        let control = ControlStore::open(data.join("control.sqlite3"))
+            .await
+            .unwrap();
+        create_test_account(&control, &data, account_id).await;
+        control
+            .set_server_setting(&crate::blob_ops::backend_setting_key(account_id), "s3")
+            .await
+            .unwrap();
+        let attachment_id = Uuid::new_v4().to_string();
+        let bytes = b"bucket-owned attachment bytes";
+        let hash = register_page_attachment(&data, account_id, &attachment_id, bytes).await;
+        control
+            .record_attachment_object(&eggui_control::AttachmentObject {
+                account_id: account_id.into(),
+                sha256: hash,
+                bytes: bytes.len() as i64,
+                backend: "s3".into(),
+                created_at_ms: now_ms(),
+            })
+            .await
+            .unwrap();
+        // A stale local copy must not leak into an S3-backed archive.
+        write_account_attachment(&data, account_id, &attachment_id, bytes);
+        drop(control);
+
+        let archive = root.path().join("s3-backup.tar.gz");
+        backup(&data, &archive).unwrap();
+        let entries = unpack_archive(&archive);
+        let attachment_prefix = format!("accounts/{account_id}/attachments/");
+        assert!(
+            !entries
+                .keys()
+                .any(|name| name.starts_with(&attachment_prefix))
+        );
+        let manifest: Manifest = serde_json::from_slice(&entries["manifest.json"]).unwrap();
+        let summary = manifest
+            .attachment_summaries
+            .get(account_id)
+            .expect("S3 account summary is recorded");
+        assert_eq!(summary.backend, "s3");
+        assert_eq!(summary.object_count, 1);
+        assert_eq!(summary.total_bytes, bytes.len() as i64);
+    }
+
+    #[tokio::test]
+    async fn restore_accepts_s3_attachmentless_account_and_rejects_missing_local_bytes() {
+        let s3_root = tempfile::tempdir().unwrap();
+        let s3_data = s3_root.path().join("data");
+        let s3_account = "restore-s3-account";
+        let s3_control = ControlStore::open(s3_data.join("control.sqlite3"))
+            .await
+            .unwrap();
+        create_test_account(&s3_control, &s3_data, s3_account).await;
+        s3_control
+            .set_server_setting(&crate::blob_ops::backend_setting_key(s3_account), "s3")
+            .await
+            .unwrap();
+        let s3_attachment_id = Uuid::new_v4().to_string();
+        let s3_bytes = b"referenced only in bucket";
+        let s3_hash =
+            register_page_attachment(&s3_data, s3_account, &s3_attachment_id, s3_bytes).await;
+        s3_control
+            .record_attachment_object(&eggui_control::AttachmentObject {
+                account_id: s3_account.into(),
+                sha256: s3_hash,
+                bytes: s3_bytes.len() as i64,
+                backend: "s3".into(),
+                created_at_ms: now_ms(),
+            })
+            .await
+            .unwrap();
+        drop(s3_control);
+
+        let s3_archive = s3_root.path().join("s3.tar.gz");
+        backup(&s3_data, &s3_archive).unwrap();
+        let restored_s3 = s3_root.path().join("restored-s3");
+        restore(&s3_archive, &restored_s3).unwrap();
+        assert!(
+            !restored_s3
+                .join("accounts")
+                .join(s3_account)
+                .join("attachments")
+                .exists()
+        );
+        let restored_control = ControlStore::open(restored_s3.join("control.sqlite3"))
+            .await
+            .unwrap();
+        assert_eq!(
+            restored_control
+                .server_setting(&crate::blob_ops::backend_setting_key(s3_account))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("s3")
+        );
+        drop(restored_control);
+
+        let local_root = tempfile::tempdir().unwrap();
+        let local_data = local_root.path().join("data");
+        let local_account = "restore-local-account";
+        let local_control = ControlStore::open(local_data.join("control.sqlite3"))
+            .await
+            .unwrap();
+        create_test_account(&local_control, &local_data, local_account).await;
+        let local_attachment_id = Uuid::new_v4().to_string();
+        let local_bytes = b"local attachment bytes";
+        register_page_attachment(
+            &local_data,
+            local_account,
+            &local_attachment_id,
+            local_bytes,
+        )
+        .await;
+        write_account_attachment(
+            &local_data,
+            local_account,
+            &local_attachment_id,
+            local_bytes,
+        );
+        drop(local_control);
+        let local_archive = local_root.path().join("local.tar.gz");
+        backup(&local_data, &local_archive).unwrap();
+
+        let mut entries = unpack_archive(&local_archive);
+        let mut manifest: Manifest = serde_json::from_slice(&entries["manifest.json"]).unwrap();
+        let attachment_prefix = format!("accounts/{local_account}/attachments");
+        manifest
+            .files
+            .retain(|path, _| !path.starts_with(&format!("{attachment_prefix}/")));
+        manifest.directories.retain(|path| {
+            path != &attachment_prefix && !path.starts_with(&format!("{attachment_prefix}/"))
+        });
+        entries.retain(|path, _| {
+            path != "manifest.json" && !path.starts_with(&format!("{attachment_prefix}/"))
+        });
+        entries.insert(
+            "manifest.json".into(),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        );
+        let missing_local_archive = local_root.path().join("local-missing-attachment.tar.gz");
+        pack_test_archive(&missing_local_archive, &entries);
+
+        let error = restore(
+            &missing_local_archive,
+            &local_root.path().join("restored-local"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "Account {local_account} referenced attachment {local_attachment_id} is invalid (attachment directory is missing)."
+            )
+        );
     }
 
     #[tokio::test]
