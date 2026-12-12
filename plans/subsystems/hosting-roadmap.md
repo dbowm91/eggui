@@ -21,7 +21,7 @@ A scale line H006–H015 was planned on 2026-12-11 from the
 H006–H010 cover measurement and the single-node hot paths. H006, H007, H008 and H010 are
 **conditionally closed** (2026-12-11 and 2026-12-12) with closure records, and **H009 is
 closed** (2026-12-12): a tick over 200 accounts opens one runtime in 1.13–1.14 ms
-against 1.07 ms at one account. H011 is therefore **ready**; H012–H015 remain **blocked**, but
+against 1.07 ms at one account. H011 is therefore **conditionally closed**; H012–H015 remain **blocked**, but
 not on their ADRs: the owner accepted all four
 on 2026-12-12 — [ADR-0045](../adrs/ADR-0045-account-placement-routing-and-node-lifecycle.md),
 [ADR-0046](../adrs/ADR-0046-control-plane-storage.md),
@@ -201,10 +201,12 @@ See
 [closure record](../closure/hosting/010-status.md).
 
 **H011 — Shared control plane and distributed limits** (control-plane storage;
-**ready**; H009 closed 2026-12-12 and ADR-0046 accepted 2026-12-12). A Postgres control store behind the
-existing contract, a session cache with a 30-second revocation bound, shared token
-buckets and SSE leases. Control schema 6. The SQLite single-host backend remains. See
-[H011](../implementation/hosting/011-shared-control-plane-and-distributed-limits.md).
+**conditionally closed**; H009 closed 2026-12-12 and ADR-0046 accepted 2026-12-12). A Postgres control
+store behind the existing contract, a session cache with a 30-second revocation bound, shared token
+buckets and SSE leases, a one-statement quota claim, and a verified cutover with a receipt and a
+rollback window. Control schema 6. The SQLite single-host backend remains and is still the default. See
+[H011](../implementation/hosting/011-shared-control-plane-and-distributed-limits.md) and the
+[closure record](../closure/hosting/011-status.md).
 
 **H012 — Account placement, routing and node lifecycle** (topology; **blocked on H011; ADR-0045 accepted 2026-12-12**). A node registry, account placement with
 generations, a stateless router that proxies by account, a node-side ownership check,

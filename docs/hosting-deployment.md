@@ -129,6 +129,88 @@ sudo -u eggui /usr/local/bin/eggui doctor --data-dir /var/lib/eggui/data --confi
 Use the same stop/restore/start sequence with launchctl on macOS. Keep archives
 encrypted at rest and test restores on a separate stopped instance.
 
+## Shared control plane (Postgres)
+
+A single host keeps its control plane in one SQLite file and needs nothing
+else. Several hosts serving the same accounts need one shared control plane:
+create a Postgres database for it and point every node at the same one.
+Accounts, sessions, roles, rate limits and quota claims then live there, while
+each node keeps its own provider journals and account data under its own data
+directory.
+
+The backend is configuration, not a control row, because the connection string
+has to be read before the control database is opened. Write it to
+`/var/lib/eggui/config/control.env`, owned by the service account and mode
+0600, or pass it in the process environment:
+
+~~~sh
+sudo install -m 600 -o eggui -g eggui /dev/null /var/lib/eggui/config/control.env
+sudo -u eggui tee /var/lib/eggui/config/control.env >/dev/null <<'EOF'
+EGGUI_CONTROL_BACKEND=postgres
+EGGUI_CONTROL_DSN=postgres://eggui@db.internal/eggui
+EOF
+~~~
+
+`EGGUI_CONTROL_DSN_FILE` may name a file holding only the connection string,
+and the password belongs in `EGGUI_CONTROL_PASSWORD`. A DSN that carries a
+password is refused, as is a control file another user can read. Naming
+Postgres without a readable connection string refuses to start rather than
+falling back to SQLite: a silent fallback would split one installation's
+accounts across two planes.
+
+### Cutover from SQLite
+
+Run this with the server stopped. The command takes the same data-directory
+lock `serve` does, so a running server means it refuses.
+
+~~~sh
+sudo systemctl stop eggui
+sudo -u eggui /usr/local/bin/eggui control migrate --to postgres \
+  --dsn postgres://eggui@db.internal/eggui --flip \
+  --data-dir /var/lib/eggui/data --config-dir /var/lib/eggui/config
+sudo systemctl start eggui
+~~~
+
+The copy creates the schema only in an empty database, copies every table in
+one transaction, and verifies a row count and a content fingerprint per table
+against the SQLite source. It then writes a receipt,
+`control-migrate-<timestamp>.json` in the data directory, mode 0600, recording
+the SQLite file's byte length, modification time, schema version and per-table
+fingerprints. Only after that does `--flip` write `control.env`; without it the
+command prints the two variables to set instead. A second run refuses a target
+that already holds a control schema, so drop and recreate the database to start
+over.
+
+### Rollback
+
+The SQLite file is retained unchanged as the rollback target for one release.
+To return, stop the server, remove `control.env` or set
+`EGGUI_CONTROL_BACKEND=sqlite`, and start it again. Check first that the file
+still matches its receipt:
+
+~~~sh
+sudo -u eggui /usr/local/bin/eggui control rollback-check \
+  --data-dir /var/lib/eggui/data --config-dir /var/lib/eggui/config
+~~~
+
+The check names the receipt it used and fails when the source changed. Writes
+made after the cutover are lost by rolling back, by design: the rollback is the
+recovery path for a failed cutover, not a way to run both planes.
+
+### Backups with a shared plane
+
+`eggui backup` archives the data directory, which still holds the SQLite file;
+it cannot dump a Postgres database. Back the shared plane up with the
+database's own tools and keep the two in step:
+
+~~~sh
+pg_dump --format=custom --file=/secure-backups/eggui-control.dump \
+  postgres://eggui@db.internal/eggui
+~~~
+
+Restore with `pg_restore` into an empty database, then start the nodes and
+check GET /api/v1/readyz, which names the backend it answered from.
+
 ## Stopping the server
 
 SIGTERM (systemd `systemctl stop`, launchd `launchctl bootout`) stops the
@@ -147,20 +229,25 @@ address pair in a rolling 15-minute window. In addition, the Server tab controls
 per-account API requests/minute and burst, global per-source-address
 requests/minute and burst, and concurrent SSE streams per account. Defaults are
 600/minute, burst 60, and 8 streams. Limits are persisted in the control
-database, applied immediately, and reset only when changed; request buckets are
-in memory and reset on restart. Exceeded budgets return HTTP 429, `rate_limited`,
-and `Retry-After`. Editable bounds are 1–60000 requests/minute, bursts
+database and applied immediately. The counters that enforce them are rows too:
+an API bucket is a token bucket keyed by account or source address, and a
+stream slot is a lease with a 15-second heartbeat and a 30-second expiry, so
+every node sharing one control plane shares one budget. While that plane is
+unreachable a node falls back to its own in-memory limiter, which is weaker
+across nodes but never absent, and a crashed node's stream lease expires.
+Exceeded budgets return HTTP 429, `rate_limited`, and `Retry-After`. Editable bounds are 1–60000 requests/minute, bursts
 1–10000, and 1–128 streams.
 
 GET /api/v1/healthz remains a minimal public liveness endpoint. Public
-GET /api/v1/readyz reports control schema version, aggregate account count,
-migration state, and content-schema counts (current, lagging, unknown) without
-account details. A count of accounts whose content database has not been opened
+GET /api/v1/readyz reports the control backend, its round-trip time, control
+schema version, aggregate account count, migration state, and content-schema
+counts (current, lagging, unknown) without account details; a node that cannot
+reach its control plane answers 503 with a named code. A count of accounts whose content database has not been opened
 since an upgrade is not a failure: `eggui migrate --accounts all` opens every
 account, runs its migrations and updates the inventory, and `eggui doctor` names
 the lagging accounts. `eggui doctor` checks hosted bind and
-public-URL consistency, proxy trust, bootstrap-password state, control schema
-and account count, data/config directory permissions, server-lock availability,
+public-URL consistency, proxy trust, bootstrap-password state, the configured
+control backend with its schema and account count, data/config directory permissions, server-lock availability,
 disk headroom, and the existing open-runtime/descriptor bound, alongside its
 local storage and provider checks. Doctor output names remedies for failures.
 

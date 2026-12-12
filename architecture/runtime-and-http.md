@@ -27,9 +27,11 @@ The listener accepts only loopback socket addresses. Every request must carry th
 
 At startup the server takes an exclusive lock for its data directory before opening the control database; a second process using the same directory exits. The [systemd](../deploy/systemd/eggui.service) and [launchd](../deploy/launchd/io.eggui.server.plist) examples supervise the loopback listener and pass explicit data/config paths.
 
-A future hosted topology places a TLS-terminating reverse proxy in front of EggUI; the proxy owns TLS/certificates and forwards plain HTTP over a private interface. The binary in this tree still binds loopback only and validates Host/Origin against its listener. It has no --public-url or --trust-proxy option and does not honor forwarded headers, so the public-URL/trusted-proxy model is not yet implemented and the proxy snippets are not a supported public-access path.
+A future hosted topology places a TLS-terminating reverse proxy in front of EggUI; the proxy owns TLS/certificates and forwards plain HTTP over a private interface. The binary in this tree still binds loopback only and validates Host/Origin against its listener. A remote bind is refused unless `--public-url` names the HTTPS origin and `--trust-proxy` is set, so Host, Origin and forwarded headers are checked against the proxy's claim; EggUI never terminates TLS itself.
 
-GET /api/v1/healthz is the current health endpoint. There is no GET /api/v1/readyz readiness endpoint in this binary. These limits do not change the supported local-loopback installation. See [hosting deployment](../docs/hosting-deployment.md) for the deployment status and operator steps.
+GET /api/v1/healthz is the liveness endpoint. GET /api/v1/readyz reports the control backend, its round-trip time, the control schema version, the aggregate account count, migration state and the content-schema counts without account details, and answers 503 when the control plane cannot be read.
+
+The control plane is either one SQLite file per host, the default, or one Postgres database shared by every node. The choice is configuration, read before the store is opened, and a configuration that names Postgres without a readable connection string refuses to start rather than falling back. See [hosting deployment](../docs/hosting-deployment.md) for the cutover, rollback and backup steps.
 
 ## Coding runtime boundary
 
