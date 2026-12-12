@@ -362,6 +362,15 @@ async fn ensure_empty_target(
             if !baseline_row {
                 return Err(ControlError("target_not_empty".into()));
             }
+        } else if table.name == "roles" {
+            let baseline_roles: bool = sqlx::query_scalar(
+                "SELECT COUNT(*) = 2 AND COALESCE(BOOL_AND(id IN ('admin', 'user') AND name = id AND builtin AND created_at_ms = 0 AND updated_at_ms = 0), FALSE) FROM roles",
+            )
+            .fetch_one(&mut **transaction)
+            .await?;
+            if !baseline_roles {
+                return Err(ControlError("target_not_empty".into()));
+            }
         } else {
             let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {}", table.name))
                 .fetch_one(&mut **transaction)
@@ -411,6 +420,10 @@ impl PostgresControl {
     ) -> Result<CutoverReport, ControlError> {
         let mut transaction = self.pool().begin().await?;
         ensure_empty_target(&mut transaction).await?;
+        // Replace only the schema's default role rows with the source rows.
+        sqlx::query("DELETE FROM roles WHERE id IN ('admin', 'user')")
+            .execute(&mut *transaction)
+            .await?;
         let mut fingerprints = Vec::with_capacity(TABLES.len());
 
         for table in TABLES {

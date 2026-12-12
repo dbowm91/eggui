@@ -775,7 +775,7 @@ mod tests {
         builtin: bool,
     ) {
         sqlx::query(
-            "INSERT INTO roles(id, name, builtin, permissions_json, created_at_ms, updated_at_ms) VALUES($1, $2, $3, '[]', 1, 1)",
+            "INSERT INTO roles(id, name, builtin, permissions_json, created_at_ms, updated_at_ms) VALUES($1, $2, $3, '[]', 1, 1) ON CONFLICT DO NOTHING",
         )
         .bind(id)
         .bind(name)
@@ -804,10 +804,9 @@ mod tests {
             crate::postgres::tests::skip("EGGUI_TEST_POSTGRES is unset");
             return;
         };
-        seed_role(&guard.control, "builtin-admin", "admin", true).await;
         let error = guard
             .control
-            .delete_role("builtin-admin", None, None, 2)
+            .delete_role("admin", None, None, 2)
             .await
             .unwrap_err();
         assert_eq!(error.0, "builtin_role_immutable");
@@ -851,9 +850,7 @@ mod tests {
             crate::postgres::tests::skip("EGGUI_TEST_POSTGRES is unset");
             return;
         };
-        seed_role(&guard.control, "admin-role", "admin", true).await;
-        seed_role(&guard.control, "user-role", "user", true).await;
-        seed_account(&guard.control, "only-admin", "admin-role").await;
+        seed_account(&guard.control, "only-admin", "admin").await;
         let error = guard
             .control
             .update_account_audited("only-admin", Some("user"), None, None, None, 2)
@@ -876,8 +873,7 @@ mod tests {
             crate::postgres::tests::skip("EGGUI_TEST_POSTGRES is unset");
             return;
         };
-        seed_role(&guard.control, "user-role", "user", true).await;
-        seed_account(&guard.control, "password-account", "user-role").await;
+        seed_account(&guard.control, "password-account", "user").await;
         let session = Session {
             id: "password-session".into(),
             account_id: "password-account".into(),

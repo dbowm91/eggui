@@ -116,6 +116,16 @@ impl PostgresControl {
         if existing.is_none() {
             sqlx::raw_sql(BASELINE).execute(&mut *transaction).await?;
         }
+        // SQLite seeds these roles in its schema migration; keep new and
+        // existing Postgres schema-6 planes equivalent and repair missing rows.
+        sqlx::query(
+            r#"INSERT INTO roles(id, name, builtin, permissions_json, created_at_ms, updated_at_ms) VALUES
+               ('admin', 'admin', TRUE, '["server.read","server.manage","accounts.read","accounts.write","roles.read","roles.write","sessions.read","sessions.revoke","audit.read","providers.global.read","providers.global.write","providers.global.use","chat.use","memory.use","bots.use","agents.use","coding.use","space.use","library.use","schedules.use","mcp.use","tools.configure"]', 0, 0),
+               ('user', 'user', TRUE, '["chat.use","memory.use","bots.use","agents.use","coding.use","space.use","library.use","schedules.use","mcp.use","tools.configure"]', 0, 0)
+               ON CONFLICT DO NOTHING"#,
+        )
+        .execute(&mut *transaction)
+        .await?;
         let version: i64 = sqlx::query("SELECT schema_version FROM control_meta")
             .fetch_one(&mut *transaction)
             .await

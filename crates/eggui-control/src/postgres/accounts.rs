@@ -338,7 +338,7 @@ mod tests {
     async fn seed_roles(control: &PostgresControl) {
         for (id, name) in [("role-admin", "admin"), ("role-user", "user")] {
             sqlx::query(
-                "INSERT INTO roles(id, name, builtin, permissions_json, created_at_ms, updated_at_ms) VALUES($1, $2, TRUE, '[]', 1, 1)",
+                "INSERT INTO roles(id, name, builtin, permissions_json, created_at_ms, updated_at_ms) VALUES($1, $2, TRUE, '[]', 1, 1) ON CONFLICT DO NOTHING",
             )
             .bind(id)
             .bind(name)
@@ -395,7 +395,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(by_id.username, "beta");
-        assert_eq!(by_id.role_id, "role-user");
+        assert_eq!(by_id.role_id, "user");
         assert!(by_id.must_change_password);
 
         let listed = guard.control.list_accounts().await.unwrap();
