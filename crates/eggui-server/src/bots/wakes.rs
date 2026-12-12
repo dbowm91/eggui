@@ -241,11 +241,16 @@ pub(crate) async fn enqueue_for_conversation(
         return;
     }
     let (_, start, end) = local_day(state).await;
-    let _ = state
+    let queued = state
         .store
         .enqueue_bot_wake(bot.id, trigger.into(), reason, now_ms(), start, end)
         .await;
     state.workspace_notify.notify_waiters();
+    if queued.is_ok() {
+        // H009: a wake is due work. Without this the account would wait for
+        // the safety cadence before the tasks loop visited it again.
+        state.reschedule_tasks().await;
+    }
 }
 
 /// Bots M011: the one wake a matched check enqueues. It uses the existing

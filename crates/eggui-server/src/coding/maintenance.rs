@@ -63,10 +63,12 @@ pub(crate) fn spawn(state: AppState) {
                 tokio::time::sleep(TICK).await;
             }
             first = false;
-            for account in state
-                .account_states_timed(eggui_core::metrics::ScheduleLoop::Coding)
-                .await
-            {
+            // H009: the due index decides which accounts are visited, so a tick
+            // opens the workspaces whose idle-stop cadence has come round rather
+            // than every workspace on the host.
+            let next = crate::now_ms() + TICK.as_millis() as i64;
+            for visit in state.due_visits(crate::due_work::KIND_CODING).await {
+                let account = visit.state.clone();
                 account.coding_workspaces.reap_exited_helpers().await;
                 run_idle(&account).await;
                 let last = last_ttl
@@ -76,6 +78,7 @@ pub(crate) fn spawn(state: AppState) {
                     run_ttl(&account).await;
                     *last = now_ms();
                 }
+                visit.finish(next).await;
             }
         }
     });

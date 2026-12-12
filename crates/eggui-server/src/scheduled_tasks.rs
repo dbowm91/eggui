@@ -34,6 +34,7 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::due_work;
 use crate::schedule::{self, ScheduleRequest};
 use crate::{AppState, api_error, now_ms, rate_limit_response, spawn_dispatch_run, store_error};
 
@@ -61,10 +62,8 @@ pub(crate) fn spawn(state: AppState) {
                 tokio::time::sleep(TICK).await;
             }
             first = false;
-            for account in state
-                .account_states_timed(eggui_core::metrics::ScheduleLoop::Tasks)
-                .await
-            {
+            for visit in state.due_visits(due_work::KIND_TASKS).await {
+                let account = visit.state.clone();
                 if !recovered.contains(&account.account_id) {
                     recovered.push(account.account_id.clone());
                     if let Err(error) = recover(&account).await {
@@ -84,7 +83,14 @@ pub(crate) fn spawn(state: AppState) {
                         error = %error,
                         "Scheduled task tick failed."
                     );
+                    // A failed visit is retried on the next tick rather than
+                    // advanced, so a transient store error does not delay the
+                    // account's due work by a full safety cadence.
+                    visit.release().await;
+                    continue;
                 }
+                let next = account.next_tasks_at().await;
+                visit.finish(next).await;
             }
         }
     });
@@ -1385,6 +1391,9 @@ pub(crate) async fn create_task(state: AppState, Json(input): Json<CreateTaskInp
                     .await;
             }
             state.workspace_notify.notify_waiters();
+            // H009: a new task is a new due instant, so the loop must see this
+            // account at the occurrence rather than at the safety cadence.
+            state.reschedule_tasks().await;
             (StatusCode::CREATED, Json(task_view(task))).into_response()
         }
         Err(error) if error.0.contains("already has a scheduled task") => {
@@ -1587,6 +1596,7 @@ pub(crate) async fn patch_task(
                     .await;
             }
             state.workspace_notify.notify_waiters();
+            state.reschedule_tasks().await;
             Json(task_view(task)).into_response()
         }
         Err(error) => api_error(StatusCode::BAD_REQUEST, "invalid_task", &error.0),
@@ -1614,6 +1624,7 @@ pub(crate) async fn delete_task(state: AppState, AxumPath(id): AxumPath<String>)
     match state.store.delete_scheduled_task(id).await {
         Ok(true) => {
             state.workspace_notify.notify_waiters();
+            state.reschedule_tasks().await;
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(false) => api_error(
@@ -1688,6 +1699,9 @@ pub(crate) async fn run_now(
             "The run could not start. Open the run history for the reason.".to_owned(),
         ));
     }
+    // H009: a manual run puts a run in flight, and the loop's revisit cadence
+    // depends on that, so the row moves to the tick instant.
+    state.reschedule_tasks().await;
     Ok(claimed)
 }
 

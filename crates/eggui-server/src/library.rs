@@ -26,6 +26,9 @@ use crate::{AppState, api_error, now_ms, store_error};
 /// The maintenance tick is deliberately coarse: trash retention is 30 days and
 /// the repair backfill is cheap when everything is already captured.
 pub(crate) const MAINTENANCE_TICK: Duration = Duration::from_secs(6 * 60 * 60);
+/// H009: how often the loop asks the due index. One indexed read is cheap enough
+/// to run far more often than the six-hour purge it schedules.
+const POLL: Duration = Duration::from_secs(60);
 
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 100;
@@ -438,12 +441,13 @@ async fn purge_expired(state: &AppState) {
 pub(crate) fn spawn(state: AppState) {
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(MAINTENANCE_TICK).await;
-            // H002: the tick visits every account that may serve content.
-            for account in state
-                .account_states_timed(eggui_core::metrics::ScheduleLoop::Library)
-                .await
-            {
+            // H009: the index decides which accounts are due, so the purge stays
+            // six-hourly per account without opening every account every six
+            // hours.
+            tokio::time::sleep(POLL).await;
+            let next = now_ms() + MAINTENANCE_TICK.as_millis() as i64;
+            for visit in state.due_visits(crate::due_work::KIND_LIBRARY).await {
+                let account = visit.state.clone();
                 purge_expired(&account).await;
                 if let Ok(inserted) = account.store.ensure_library_message_backfill().await
                     && inserted > 0
@@ -454,6 +458,7 @@ pub(crate) fn spawn(state: AppState) {
                         "Library maintenance repaired assets"
                     );
                 }
+                visit.finish(next).await;
             }
         }
     });

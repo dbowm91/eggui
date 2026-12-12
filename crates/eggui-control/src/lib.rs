@@ -286,6 +286,23 @@ impl ControlStore {
         .await
     }
 
+    /// H009: accounts with no schedule row for one kind.
+    ///
+    /// It drives the first-start seeding pass, so an installation whose accounts
+    /// predate the index is visited instead of stranded: a due query can only
+    /// return rows that exist.
+    pub async fn accounts_without_schedule(&self, kind: &str) -> Result<Vec<String>, ControlError> {
+        if !SCHEDULE_KINDS.contains(&kind) {
+            return Err(ControlError("Unknown account schedule kind.".into()));
+        }
+        let kind = kind.to_owned();
+        self.call(move |connection| {
+            let mut statement = connection.prepare("SELECT a.id FROM accounts a LEFT JOIN account_schedule s ON s.account_id=a.id AND s.kind=?1 WHERE s.account_id IS NULL ORDER BY a.id")?;
+            let rows = statement.query_map([kind], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(ControlError::from)
+        }).await
+    }
+
     /// Upsert a due instant after an account's work or schedule changes.
     pub async fn upsert_schedule(
         &self,

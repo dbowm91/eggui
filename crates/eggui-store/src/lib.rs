@@ -16235,6 +16235,25 @@ impl Store {
         .await
     }
 
+    /// H009: the earliest instant at which this account has scheduled work.
+    ///
+    /// It is the account's next task occurrence or its next bot wake, whichever
+    /// is sooner, and it is what the tasks loop writes into the control plane's
+    /// schedule row after a visit. One query over two indexed aggregates, so a
+    /// tick pays it once per visited account rather than once per account.
+    pub async fn next_schedule_instant(&self) -> Result<Option<i64>, StoreError> {
+        self.call(|connection| {
+            connection
+                .query_row(
+                    "SELECT MIN(at) FROM (SELECT MIN(next_run_at_ms) AS at FROM scheduled_tasks WHERE state='active' AND next_run_at_ms IS NOT NULL UNION ALL SELECT MIN(next_wake_at_ms) AS at FROM bots WHERE retired_at_ms IS NULL AND next_wake_at_ms IS NOT NULL)",
+                    [],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .map_err(Into::into)
+        })
+        .await
+    }
+
     /// Atomically claim one due occurrence: re-check the task, insert a running
     /// history row with the instruction snapshot, advance the next occurrence
     /// and count the run. Returns `None` when another tick already claimed it or

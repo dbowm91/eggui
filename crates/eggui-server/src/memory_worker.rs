@@ -45,16 +45,29 @@ const MAX_JOB_DIAGNOSTICS_BYTES: usize = 500;
 /// bound below still applies, so a busy account cannot starve the others.
 const MAX_PER_ACCOUNT_JOBS: usize = 2;
 
+/// H009: how long an account with no extraction work may go unvisited. A job
+/// enqueued by the chat path pulls its account's row to now, so this is the
+/// bound on a missed producer, not the latency the owner sees.
+const IDLE_MS: i64 = 60_000;
+
+/// H009: how often the loops ask the due index.
+const POLL: Duration = Duration::from_secs(10);
+
 pub(crate) fn spawn(state: AppState) {
     tokio::spawn(async move {
         let running = Arc::new(AtomicUsize::new(0));
         let mut recovered: Vec<String> = Vec::new();
         loop {
-            for account in state
-                .account_states_timed(eggui_core::metrics::ScheduleLoop::Memory)
-                .await
-            {
+            // H009: the due index decides which accounts can have extraction
+            // work, so an idle account no longer costs a runtime open every two
+            // seconds.
+            let next = crate::now_ms() + IDLE_MS;
+            for visit in state.due_visits(crate::due_work::KIND_MEMORY).await {
+                let account = visit.state.clone();
                 if running.load(Ordering::Relaxed) >= MAX_CONCURRENT_JOBS {
+                    // The remaining visits keep their leases until they expire,
+                    // which bounds a saturated worker to one idle lease window.
+                    visit.release().await;
                     break;
                 }
                 if !recovered.contains(&account.account_id) {
@@ -67,6 +80,7 @@ pub(crate) fn spawn(state: AppState) {
                     }
                 }
                 let Ok(jobs) = account.store.due_memory_jobs(MAX_PER_ACCOUNT_JOBS).await else {
+                    visit.release().await;
                     continue;
                 };
                 for job in jobs {
@@ -87,8 +101,9 @@ pub(crate) fn spawn(state: AppState) {
                         running.fetch_sub(1, Ordering::Relaxed);
                     });
                 }
+                visit.finish(next).await;
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(POLL).await;
         }
     });
 }
@@ -111,48 +126,58 @@ pub(crate) fn spawn_maintenance(state: AppState) {
             if sweep {
                 next_sweep = std::time::Instant::now() + MAINTENANCE_SWEEP;
             }
-            for account in state
-                .account_states_timed(eggui_core::metrics::ScheduleLoop::Memory)
-                .await
-            {
-                if !recovered.contains(&account.account_id) {
-                    recovered.push(account.account_id.clone());
-                    if account
-                        .store
-                        .recover_memory_maintenance_jobs()
-                        .await
-                        .is_err()
-                    {
-                        tracing::warn!(
-                            account_id = %account.account_id,
-                            "Memory maintenance job recovery failed."
-                        );
-                    }
+            // H009: the six-hourly sweep must still reach every account, so that
+            // pass enumerates; the ten-second drain uses the due index.
+            if sweep {
+                for account in state
+                    .account_states_timed(eggui_core::metrics::ScheduleLoop::Memory)
+                    .await
+                {
+                    maintain_account(&account, sweep, &mut recovered).await;
                 }
-                enqueue_threshold_scopes(&account.store).await;
-                if sweep {
-                    sweep_scopes(&account.store).await;
-                }
-                // Drain a few due scopes per tick, still strictly one at a time.
-                for _ in 0..4 {
-                    let Ok(jobs) = account.store.due_memory_maintenance_jobs(1).await else {
-                        break;
-                    };
-                    let Some(job) = jobs.into_iter().next() else {
-                        break;
-                    };
-                    let Ok(Some(claimed)) = account
-                        .store
-                        .claim_memory_maintenance_job(job.id.clone())
-                        .await
-                    else {
-                        continue;
-                    };
-                    process_maintenance_job(&account.store, &claimed).await;
+            } else {
+                let next = crate::now_ms() + IDLE_MS;
+                for visit in state.due_visits(crate::due_work::KIND_MEMORY).await {
+                    maintain_account(&visit.state, sweep, &mut recovered).await;
+                    visit.finish(next).await;
                 }
             }
         }
     });
+}
+
+/// One account's memory maintenance work for one pass.
+async fn maintain_account(state: &AppState, sweep: bool, recovered: &mut Vec<String>) {
+    if !recovered.contains(&state.account_id) {
+        recovered.push(state.account_id.clone());
+        if state.store.recover_memory_maintenance_jobs().await.is_err() {
+            tracing::warn!(
+                account_id = %state.account_id,
+                "Memory maintenance job recovery failed."
+            );
+        }
+    }
+    enqueue_threshold_scopes(&state.store).await;
+    if sweep {
+        sweep_scopes(&state.store).await;
+    }
+    // Drain a few due scopes per tick, still strictly one at a time.
+    for _ in 0..4 {
+        let Ok(jobs) = state.store.due_memory_maintenance_jobs(1).await else {
+            break;
+        };
+        let Some(job) = jobs.into_iter().next() else {
+            break;
+        };
+        let Ok(Some(claimed)) = state
+            .store
+            .claim_memory_maintenance_job(job.id.clone())
+            .await
+        else {
+            continue;
+        };
+        process_maintenance_job(&state.store, &claimed).await;
+    }
 }
 
 async fn enqueue_threshold_scopes(store: &Store) {

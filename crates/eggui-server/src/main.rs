@@ -70,6 +70,7 @@ mod quotas;
 mod demonstration_capture;
 #[cfg(feature = "documents")]
 mod documents;
+mod due_work;
 mod extraction;
 mod library;
 mod local_ops;
@@ -775,7 +776,7 @@ impl AppState {
     /// (the listener, the control plane, the CSP, the search client and its
     /// readiness, the shared notifies, the preview registry and the browser
     /// manager) stay shared on purpose.
-    fn for_runtime(
+    pub(crate) fn for_runtime(
         &self,
         account_id: &str,
         role: &str,
@@ -1388,6 +1389,11 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     // this the first search-enabled run after every restart has to establish
     // it while the owner is waiting for an answer.
     state.queue_eggsearch_probe();
+    // H009: the worker loops read the control plane's due index instead of
+    // enumerating every account. An account that predates the index has no row
+    // and would never be returned, so the seeding pass runs once here, before
+    // any loop can claim.
+    state.seed_missing_schedules().await;
     // H002: the workers visit every account that may serve content. The
     // memory worker charges the bot's ledger, so it shares the workspace
     // notifier: a memory charge refreshes the sidebar and the budget panel
@@ -8112,11 +8118,14 @@ async fn consolidate_memories(
     state: AppState,
     Json(input): Json<ConsolidateMemoriesRequest>,
 ) -> Response {
-    match state
+    let queued = state
         .store
         .enqueue_memory_maintenance(input.scope, input.folder_id)
-        .await
-    {
+        .await;
+    if queued.is_ok() {
+        state.reschedule_kind(due_work::KIND_MEMORY).await;
+    }
+    match queued {
         Ok(job) => (
             StatusCode::ACCEPTED,
             Json(serde_json::json!({
@@ -20219,6 +20228,9 @@ async fn enqueue_memory_extraction(state: &AppState, run: &eggui_core::RunRecord
             model_id: run.model_id.clone(),
         })
         .await;
+    // H009: an enqueued extraction is due work, so the account's memory row is
+    // pulled to now instead of waiting for the loop's poll cadence.
+    state.reschedule_kind(due_work::KIND_MEMORY).await;
 }
 
 fn spawn_dispatch_run(state: AppState, run: eggui_core::RunRecord) {
