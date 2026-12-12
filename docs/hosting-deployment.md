@@ -318,6 +318,15 @@ stopping the server, and `GET /api/v1/admin/backups` reports when each account
 was last backed up, so an operator can see what a node failure would cost today.
 One account's backup never overwrites another account's freshness record.
 
+The accepted recovery point for a hosted account is 24 hours, because a lost node
+is restored from the last backup. The interval is a setable value rather than a
+fixed constant, and 24 hours is both the default and the accepted interval for a
+hosted account; an operator may set a shorter one for an account.
+The shipped staleness threshold is already 24 hours, so an account whose last
+backup is older than that is reported stale. Until the scheduled per-account
+backup lands, that interval is an operator habit: run the backup on it, and watch
+the report.
+
 ## The worker fleet
 
 Background work leaves the HTTP process. `eggui worker --node-id <id> --kinds

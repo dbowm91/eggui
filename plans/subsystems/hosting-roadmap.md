@@ -33,9 +33,12 @@ serve disjoint accounts, a move is quiesced and hash-verified, a request for
 the other node's account is refused before its database opens, and a drained
 node accepts no new account. **H014 is closed** (2026-12-12, with a closure record: a
 real MinIO server proved the bucket round trip, the corrupted-object refusal, the
-resumable migration and the byte-less backup) and **H015 is conditionally closed**
-(2026-12-12, with a closure record: the evidence note and the draft ADR-0049 are
-delivered and the owner's accept/reject decision on ADR-0049 is outstanding). No capacity figure in that review is
+resumable migration and the byte-less backup) and **H015 is closed**
+(2026-12-12, with a closure record: the evidence note is delivered and the owner accepted
+ADR-0049 the same day, so option C is the supported default and the per-account backup
+interval is a setable value, with 24 hours as the default and the interval ADR-0049 accepts for hosted
+accounts). **H016 is ready**: the setable interval, the scheduled per-account backup, the
+monitoring and the drill that would replace the interval with a measured RPO. No capacity figure in that review is
 measured; H006 exists to replace it.
 
 Baseline `7c58094` plus the uncommitted Integration M019 working tree.
@@ -250,16 +253,28 @@ and an `accept` header the signature did not cover, and both are now regression-
 See
 [H014](../implementation/hosting/014-attachment-object-storage.md).
 
-**H015 — Content-plane HA: a decision spike** (storage architecture; **conditionally closed** 2026-12-12, with a
-[closure record](../closure/hosting/015-status.md); H011 closed 2026-12-12 and ADR-0048 accepted 2026-12-12). Measures per-tenant SQLite with WAL shipping,
+**H015 — Content-plane HA: a decision spike** (storage architecture; **closed** 2026-12-12, with a
+[closure record](../closure/hosting/015-status.md); H011 closed 2026-12-12, ADR-0048 accepted
+2026-12-12 and ADR-0049 accepted 2026-12-12). Measures per-tenant SQLite with WAL shipping,
 a Postgres content store, and cells with backup/restore only; produces a research note
-and a draft ADR. It changes no product code. The evidence note and the draft
-[ADR-0049](../adrs/ADR-0049-content-plane-ha.md) are delivered; the owner's accept/reject
-decision on ADR-0049 is outstanding, so option C is a conservative supported default and
-not a measured RPO/RTO claim. The 10-GiB H012 import ran in 408.44 s and the 1-GiB import
+and a draft ADR. It changes no product code. The evidence note is delivered and the owner
+accepted [ADR-0049](../adrs/ADR-0049-content-plane-ha.md) on 2026-12-12: option C — per-account
+SQLite with the H012 backup/import path — is the supported default, and the per-account
+backup interval is a setable value, with 24 hours as the default and the interval ADR-0049 accepts for
+hosted accounts. The 10-GiB H012 import ran in 408.44 s and the 1-GiB import
 in 42.10 s on one host against a debug-profile synthetic corpus; those are local
 observations, not service objectives. See
 [H015](../implementation/hosting/015-content-plane-ha-spike.md).
+
+**H016 — Scheduled per-account backups and the RPO drill** (storage operations; **ready** 2026-12-12;
+ADR-0049 accepted 2026-12-12, H011, H012 and H013 closed). Turns the accepted interval into
+a fact of the running system: a setable per-account interval with a 24-hour default, a
+scheduled job that writes the account's bundle through the existing export path and
+advances its freshness record, monitoring that judges each account against its own
+interval, and a restore drill that would replace the interval with a measured RPO and RTO.
+The bundle, the freshness record, the freshness report and the 24-hour staleness threshold
+all exist from H012; the scheduler does not. See
+[H016](../implementation/hosting/016-scheduled-per-account-backups-and-rpo.md).
 
 ## The close-first items outside this subsystem
 

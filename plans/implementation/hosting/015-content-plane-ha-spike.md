@@ -1,9 +1,12 @@
 # H015 — Content-plane HA: a decision spike
 
-Status: **ready** (2026-12-12; H011 closed). ADR-0048 was accepted by owner
-decision, so the HA criteria are fixed; H011 closed on 2026-12-12, which was this plan's
-only block. Planning only. **This plan
-produces evidence and a decision, not a product change.**
+Status: **closed** (2026-12-12). ADR-0048 was accepted by owner decision, so the HA
+criteria were fixed; H011 closed on 2026-12-12, which was this plan's only block. The spike
+produced the evidence note and [ADR-0049](../../adrs/ADR-0049-content-plane-ha.md), and the
+owner accepted that ADR on 2026-12-12; the follow-on plan it opens is
+[H016](../../implementation/hosting/016-scheduled-per-account-backups-and-rpo.md). Planning
+only. **This plan produced evidence and a decision, not a product change.** Closure record:
+[closure record](../../closure/hosting/015-status.md).
 
 Source roadmap: [hosting roadmap](../../subsystems/hosting-roadmap.md).
 Decisions: the spike exists to produce the ADR; it does not presume its outcome.
