@@ -1,8 +1,10 @@
 # H011 — Shared control plane and distributed limits
 
-Status: **blocked on a shared-control-plane ADR (next free number ADR-0046), which is
-not yet written** (2026-12-11). Planning only; no code, schema or deployment change is
-implemented. Baseline `a8d7a8d`.
+Status: **blocked on H009 closure** (2026-12-12). ADR-0046 was accepted by owner
+decision, so the storage decision is made, but this plan's second hard dependency, H009
+closed unconditionally, is not met
+([closure record](../../closure/hosting/009-status.md)). Planning only; no code, schema
+or deployment change is implemented. Baseline `a8d7a8d`.
 
 Source roadmap: [hosting roadmap](../../subsystems/hosting-roadmap.md).
 Decisions: a new ADR is required because this plan makes the control database an

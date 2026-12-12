@@ -1,9 +1,12 @@
 # ADR-0045 — Account placement, generations and node lifecycle
 
-Status: **proposed**, 2026-12-11. Drafted for owner decision; **not accepted**, so
-nothing may implement it. It is the decision [H012](../implementation/hosting/012-account-placement-routing-and-node-lifecycle.md)
-needs before it can leave **blocked**, and [H013](../implementation/hosting/013-background-worker-fleet.md)
-needs it too.
+Status: **accepted**, 2026-12-12 by owner decision. It is the placement decision
+[H012](../implementation/hosting/012-account-placement-routing-and-node-lifecycle.md)
+needed before it could leave **blocked**. H012 stays blocked on
+[H011](../implementation/hosting/011-shared-control-plane-and-distributed-limits.md),
+so acceptance removes one blocker rather than starting implementation;
+[H013](../implementation/hosting/013-background-worker-fleet.md) inherits it through
+H012.
 
 Related: [ADR-0043](ADR-0043-tenant-isolation-control-plane-and-per-account-data.md)
 (the account boundary and the control plane), [ADR-0046](ADR-0046-control-plane-storage.md)
@@ -69,7 +72,7 @@ Three properties have to hold before content can live on more than one node:
 
 - **One larger machine.** The cheapest path and the one shipping today. Rejected as
   the permanent answer because it has a ceiling and one failure domain, but it stays
-  the default until this ADR is accepted and H012 lands.
+  the default until H012 lands.
 - **Shard by request.** No placement table, any node serves any account. Rejected:
   it puts one account's content on two nodes, which the scale-line invariant and
   SQLite's single-writer rule both forbid.

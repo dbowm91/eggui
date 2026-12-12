@@ -1,8 +1,8 @@
 # H015 — Content-plane HA: a decision spike
 
-Status: **blocked on a content-storage HA ADR (next free number ADR-0048), which is not
-yet written, and on H011 closure** (2026-12-11). Planning only. **This plan produces
-evidence and a decision, not a product change.**
+Status: **blocked on H011 closure** (2026-12-12). ADR-0048 was accepted by owner
+decision, so the HA criteria are fixed; H011 is not closed. Planning only. **This plan
+produces evidence and a decision, not a product change.**
 
 Source roadmap: [hosting roadmap](../../subsystems/hosting-roadmap.md).
 Decisions: the spike exists to produce the ADR; it does not presume its outcome.

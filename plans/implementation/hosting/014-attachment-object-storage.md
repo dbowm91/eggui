@@ -1,8 +1,8 @@
 # H014 — Attachment object storage
 
-Status: **blocked on an object-storage ADR (next free number ADR-0047), which is not yet
-written, and on H011 closure** (2026-12-11). Planning only; no code or schema change is
-implemented. Baseline `a8d7a8d`.
+Status: **blocked on H011 closure** (2026-12-12). ADR-0047 was accepted by owner
+decision, so the object-storage decision is made; H011 is not closed. Planning only; no
+code or schema change is implemented. Baseline `a8d7a8d`.
 
 Source roadmap: [hosting roadmap](../../subsystems/hosting-roadmap.md).
 Decisions: a new ADR is required because it adds an external hard dependency and moves

@@ -1,8 +1,10 @@
 # ADR-0047 — Attachment object storage
 
-Status: **proposed**, 2026-12-11. Drafted for owner decision; **not accepted**, so
-nothing may implement it. It is the decision [H014](../implementation/hosting/014-attachment-object-storage.md)
-needs before it can leave **blocked**.
+Status: **accepted**, 2026-12-12 by owner decision. It is the object-storage
+decision [H014](../implementation/hosting/014-attachment-object-storage.md) needed.
+H014 stays blocked on
+[H011](../implementation/hosting/011-shared-control-plane-and-distributed-limits.md),
+so acceptance removes the ADR blocker only.
 
 Related: [ADR-0043](ADR-0043-tenant-isolation-control-plane-and-per-account-data.md)
 (the per-account data root this changes), [ADR-0001](ADR-0001-local-first-rust-server-and-compiled-web-ui.md)
@@ -56,7 +58,7 @@ the attachment by id, byte length, media type, name and SHA-256.
 - **Keep attachments local and accept the copy cost.** No new dependency and no
   migration. Rejected as the permanent answer because it makes a tenant's disk
   size a placement input and a backup size a recovery time, but it stays the
-  default until this ADR is accepted.
+  default until H014 lands.
 - **Store blobs as database rows.** Simplest transactionally and inherits backup
   and integrity for free. Rejected: it inflates the content database that ADR-0043
   keeps small enough to move, and SQLite is a poor container for large binary

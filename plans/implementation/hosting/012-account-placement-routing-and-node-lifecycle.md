@@ -1,8 +1,8 @@
 # H012 — Account placement, routing and node lifecycle
 
-Status: **blocked on a multi-node placement ADR (next free number ADR-0045), which is
-not yet written, and on H011 closure** (2026-12-11). Planning only; no code, schema or
-deployment change is implemented. Baseline `a8d7a8d`.
+Status: **blocked on H011 closure** (2026-12-12). ADR-0045 was accepted by owner
+decision, so the placement decision is made; H011 is not closed. Planning only; no code,
+schema or deployment change is implemented. Baseline `a8d7a8d`.
 
 Source roadmap: [hosting roadmap](../../subsystems/hosting-roadmap.md).
 Decisions: a new ADR is required because it chooses a multi-node topology, a router

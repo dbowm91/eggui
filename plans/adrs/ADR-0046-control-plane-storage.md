@@ -1,8 +1,10 @@
 # ADR-0046 — Shared control-plane storage
 
-Status: **proposed**, 2026-12-11. Drafted for owner decision; **not accepted**, so
-nothing may implement it. It is the decision [H011](../implementation/hosting/011-shared-control-plane-and-distributed-limits.md)
-needs before it can leave **blocked**, and
+Status: **accepted**, 2026-12-12 by owner decision. It is the control-storage
+decision [H011](../implementation/hosting/011-shared-control-plane-and-distributed-limits.md)
+needed. H011 stays blocked on H009's unconditional closure
+([closure record](../closure/hosting/009-status.md)), so acceptance removes the ADR
+blocker, not the milestone's;
 [ADR-0045](ADR-0045-account-placement-routing-and-node-lifecycle.md) depends on it.
 
 Related: [ADR-0043](ADR-0043-tenant-isolation-control-plane-and-per-account-data.md)

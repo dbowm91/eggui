@@ -1,10 +1,10 @@
 # ADR-0048 — Content-plane high availability: the criteria and the default
 
-Status: **proposed**, 2026-12-11. Drafted for owner decision; **not accepted**, so
-nothing may implement it. It is the decision
-[H015](../implementation/hosting/015-content-plane-ha-spike.md) needs before it can
-leave **blocked**, and H015 is the spike that produces the evidence this ADR asks
-for.
+Status: **accepted**, 2026-12-12 by owner decision. It is the content-plane HA
+decision [H015](../implementation/hosting/015-content-plane-ha-spike.md) needed, and
+H015 is the spike that produces the evidence this ADR asks for. H015 stays blocked on
+[H011](../implementation/hosting/011-shared-control-plane-and-distributed-limits.md),
+so acceptance removes the ADR blocker only.
 
 Related: [ADR-0043](ADR-0043-tenant-isolation-control-plane-and-per-account-data.md)
 (one content database per account), [ADR-0045](ADR-0045-account-placement-routing-and-node-lifecycle.md)
