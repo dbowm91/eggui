@@ -5,7 +5,7 @@
 //! again when the least recently used one is idle and unpinned. A runtime
 //! with a live run is pinned and is never evicted under it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -42,6 +42,10 @@ struct Inner {
     /// account at the same time would race that migration and one of them
     /// would fail. The lock makes the opening of an account single-flight.
     opens: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    /// H009: the accounts whose content schema this process has already
+    /// recorded. The first open is the only one that can change the recorded
+    /// version, because the open is what runs the migration.
+    recorded: Mutex<HashSet<String>>,
 }
 
 /// The open account runtimes.
@@ -59,6 +63,7 @@ impl AccountRegistry {
                 limit: MAX_OPEN_ACCOUNTS,
                 state: Mutex::new(State::default()),
                 opens: Mutex::new(HashMap::new()),
+                recorded: Mutex::new(HashSet::new()),
             }),
         }
     }
@@ -97,6 +102,22 @@ impl AccountRegistry {
             .map_err(|error| AccountError(format!("The control plane could not be read: {error}")))
     }
 
+    /// H009: the accounts among a claimed batch that may still serve content.
+    ///
+    /// The due query decides which accounts a tick visits, so the tick reads
+    /// only those. Enumerating every account here would put back the per-account
+    /// read the due index removes, and it is the warm tick where that shows.
+    pub async fn service_accounts_among(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<Account>, AccountError> {
+        self.inner
+            .control
+            .accounts_to_service_among(ids)
+            .await
+            .map_err(|error| AccountError(format!("The control plane could not be read: {error}")))
+    }
+
     /// The path an account owns.
     pub fn paths(&self, account_id: &str) -> Result<AccountPaths, AccountError> {
         AccountPaths::new(&self.inner.data_dir, account_id)
@@ -118,19 +139,7 @@ impl AccountRegistry {
         let paths = self.paths(account_id)?;
         let started = std::time::Instant::now();
         let runtime = Arc::new(AccountRuntime::open(account_id, paths).await?);
-        // H009: the open is where the content migration runs, so the schema the
-        // account is on now is this binary's. Recording it here keeps the
-        // inventory current without a second pass over every account, and the
-        // control write is one UPDATE on an open connection.
-        let _ = self
-            .inner
-            .control
-            .record_content_schema(
-                account_id,
-                eggui_store::SCHEMA_VERSION,
-                eggui_control::now_ms(),
-            )
-            .await;
+        self.record_content_schema_once(account_id).await;
         // H006: an open is the expensive event in this registry, because the
         // content store migrates and the provider file and MCP config load.
         let metrics = eggui_core::metrics::global();
@@ -211,6 +220,42 @@ impl AccountRegistry {
         let runtime = entry.runtime.clone();
         touch(&mut state, account_id);
         Ok(Some(runtime))
+    }
+
+    /// H009: record the account content schema once per process.
+    ///
+    /// The open above is what runs the content migration, so the first open in
+    /// this process is the only one that can change what the inventory holds. A
+    /// later open of the same account, after an eviction, would write the value
+    /// already stored: one control write per open for no new information, and
+    /// one network round trip per open once H011 moves the table to Postgres.
+    /// A failed write is retried on the next open, so the inventory still
+    /// converges.
+    async fn record_content_schema_once(&self, account_id: &str) {
+        let already = {
+            let recorded = match self.inner.recorded.lock() {
+                Ok(recorded) => recorded,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            recorded.contains(account_id)
+        };
+        if already {
+            return;
+        }
+        let written = self
+            .inner
+            .control
+            .record_content_schema(
+                account_id,
+                eggui_store::SCHEMA_VERSION,
+                eggui_control::now_ms(),
+            )
+            .await;
+        if written.is_ok()
+            && let Ok(mut recorded) = self.inner.recorded.lock()
+        {
+            recorded.insert(account_id.to_owned());
+        }
     }
 
     /// The lock that makes the opening of one account single-flight.

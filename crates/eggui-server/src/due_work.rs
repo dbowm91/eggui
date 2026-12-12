@@ -114,12 +114,12 @@ impl AppState {
     /// A hosted process claims a bounded batch under a lease.
     pub(crate) async fn due_visits(&self, kind: &str) -> Vec<DueVisit> {
         let started = std::time::Instant::now();
-        let visits = self.due_visits_inner(kind).await;
+        let (due, visits) = self.due_visits_inner(kind).await;
         // H006 keeps its numbers: a due tick records how many rows were due and
         // how many accounts it opened, under the same loop label as before.
         let metrics = eggui_core::metrics::global();
         let label = loop_label(kind);
-        metrics.scheduler_due_total.add(label, visits.len() as u64);
+        metrics.scheduler_due_total.add(label, due as u64);
         metrics
             .scheduler_accounts_visited_total
             .add(label, visits.len() as u64);
@@ -129,12 +129,15 @@ impl AppState {
         visits
     }
 
-    async fn due_visits_inner(&self, kind: &str) -> Vec<DueVisit> {
+    async fn due_visits_inner(&self, kind: &str) -> (usize, Vec<DueVisit>) {
         let Some(registry) = self.auth.accounts.clone() else {
-            return vec![DueVisit {
-                state: self.clone(),
-                row: None,
-            }];
+            return (
+                1,
+                vec![DueVisit {
+                    state: self.clone(),
+                    row: None,
+                }],
+            );
         };
         let now = now_ms();
         let owner = lease_owner();
@@ -151,14 +154,19 @@ impl AppState {
             .await
         else {
             tracing::warn!(kind, "The due schedule could not be read.");
-            return Vec::new();
+            return (0, Vec::new());
         };
         if rows.is_empty() {
-            return Vec::new();
+            return (0, Vec::new());
         }
-        let Ok(accounts) = registry.service_accounts().await else {
+        // The rows the control plane said were due. A row whose account cannot
+        // be opened still counts as due: it was due, and this tick decided not
+        // to visit it.
+        let due = rows.len();
+        let claimed: Vec<String> = rows.iter().map(|row| row.account_id.clone()).collect();
+        let Ok(accounts) = registry.service_accounts_among(&claimed).await else {
             tracing::warn!(kind, "The serviceable accounts could not be read.");
-            return Vec::new();
+            return (due, Vec::new());
         };
         let mut visits = Vec::with_capacity(rows.len());
         for row in rows {
@@ -191,7 +199,7 @@ impl AppState {
                 }
             }
         }
-        visits
+        (due, visits)
     }
 
     /// When the tasks loop must see this account again.
@@ -283,5 +291,280 @@ impl AppState {
         if seeded > 0 {
             tracing::info!(seeded, kind = "all", "Account schedules seeded");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use eggui_control::{Account, SCHEDULE_KINDS};
+
+    use super::*;
+    use crate::accounts::AccountRegistry;
+
+    /// One control plane, one content store and the registry over both.
+    async fn fixture() -> (tempfile::TempDir, AppState) {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path();
+        let providers = eggui_integrations::ProviderManager::open(data.join("providers.toml"))
+            .await
+            .unwrap();
+        let store = eggui_store::Store::open(data.join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let mut state = AppState::new("127.0.0.1:1", providers, store);
+        let control = state.auth.control.clone();
+        state.auth.accounts = Some(Arc::new(AccountRegistry::new(control, data)));
+        (directory, state)
+    }
+
+    fn registry(state: &AppState) -> &AccountRegistry {
+        state
+            .auth
+            .accounts
+            .as_ref()
+            .expect("the fixture registers one")
+    }
+
+    async fn add_account(state: &AppState, id: &str, state_name: &str) -> Account {
+        let now = now_ms();
+        let account = Account {
+            id: id.to_owned(),
+            username: format!("{id}@example.test"),
+            display_name: id.to_owned(),
+            password_hash: "test-hash".into(),
+            role: "admin".into(),
+            role_id: "admin".into(),
+            state: state_name.into(),
+            data_root: String::new(),
+            disabled_at_ms: (state_name == "disabled").then_some(now),
+            must_change_password: false,
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_login_at_ms: None,
+        };
+        state.auth.control.insert_account(&account).await.unwrap();
+        account
+    }
+
+    /// The cold cost of one tick over a given number of accounts, and the
+    /// median of twenty warm ones.
+    ///
+    /// Only the first account is due; the rest are parked an hour ahead, so a
+    /// tick has one row to visit no matter how many accounts exist. The cold
+    /// tick opens that account, the warm ticks find it open, and a warm tick is
+    /// the steady state of a hosted process: the due lookup is the only work the
+    /// account count can still add. One sample would be dominated by first-query
+    /// overhead, so the warm figure is a median.
+    async fn measure(accounts: u32) -> (f64, f64, usize) {
+        let (_directory, state) = fixture().await;
+        for index in 0..accounts {
+            add_account(&state, &format!("bulk{index:03}"), "active").await;
+        }
+        let parked = now_ms() + 3_600_000;
+        for index in 1..accounts {
+            state
+                .auth
+                .control
+                .upsert_schedule(&format!("bulk{index:03}"), KIND_TASKS, parked, now_ms())
+                .await
+                .unwrap();
+        }
+
+        let started = std::time::Instant::now();
+        let visits = state.due_visits(KIND_TASKS).await;
+        let cold = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(
+            visits.len(),
+            1,
+            "{accounts} account(s) hold one due row between them"
+        );
+        let open = registry(&state).open_count();
+        for visit in visits {
+            visit.finish(now_ms()).await;
+        }
+        assert_eq!(
+            registry(&state).open_count(),
+            open,
+            "the account stays open across the warm ticks"
+        );
+
+        let mut warm = Vec::new();
+        for _ in 0..20 {
+            let started = std::time::Instant::now();
+            let visits = state.due_visits(KIND_TASKS).await;
+            warm.push(started.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(visits.len(), 1);
+            assert_eq!(
+                registry(&state).open_count(),
+                open,
+                "a warm tick opens nothing"
+            );
+            for visit in visits {
+                visit.finish(now_ms()).await;
+            }
+        }
+        assert_eq!(registry(&state).open_count(), open);
+        warm.sort_by(|left, right| left.total_cmp(right));
+        (cold, warm[warm.len() / 2], open)
+    }
+
+    #[tokio::test]
+    async fn a_tick_over_two_hundred_accounts_opens_at_most_two_runtimes() {
+        let (cold_one, warm_one, open_one) = measure(1).await;
+        let (cold_many, warm_many, open_many) = measure(200).await;
+        assert_eq!(open_one, 1);
+        assert!(
+            open_many <= 2,
+            "a due tick opens at most two runtimes, saw {open_many}"
+        );
+        eprintln!(
+            "tick, one account: cold {cold_one:.3} ms, warm {warm_one:.3} ms, open {open_one}"
+        );
+        eprintln!(
+            "tick, two hundred accounts: cold {cold_many:.3} ms, warm {warm_many:.3} ms, open {open_many}"
+        );
+        eprintln!(
+            "warm ratio over the one-account tick: {:.2}x",
+            warm_many / warm_one.max(0.000_1)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_disabled_account_is_skipped_and_an_unopenable_one_is_advanced_past() {
+        let (directory, state) = fixture().await;
+        add_account(&state, "due-one", "active").await;
+        add_account(&state, "disabled-one", "disabled").await;
+        add_account(&state, "broken-one", "active").await;
+        // The account's data root is a regular file, so its runtime cannot open.
+        std::fs::create_dir_all(directory.path().join("accounts")).unwrap();
+        std::fs::write(directory.path().join("accounts/broken-one"), "not a dir").unwrap();
+
+        let visits = state.due_visits(KIND_TASKS).await;
+        assert_eq!(visits.len(), 1, "one sound account of the three is visited");
+        assert_eq!(visits[0].state.account_id, "due-one");
+        assert_eq!(registry(&state).open_count(), 1);
+        for visit in visits {
+            visit.finish(now_ms() + SAFETY_MS * 2).await;
+        }
+
+        // The unopenable account was advanced by the safety window rather than
+        // released, so this tick does not retry it.
+        assert!(state.due_visits(KIND_TASKS).await.is_empty());
+
+        // Once the window has passed it is due again, and the disabled account
+        // still is not: being unopenable costs a retry, being disabled does not.
+        let later = now_ms() + SAFETY_MS + 1;
+        let retried = state
+            .auth
+            .control
+            .claim_due_schedules(
+                vec![KIND_TASKS.to_owned()],
+                "probe".into(),
+                later,
+                later + LEASE_MS,
+                BATCH,
+            )
+            .await
+            .unwrap();
+        assert_eq!(retried.len(), 1);
+        assert_eq!(retried[0].account_id, "broken-one");
+    }
+
+    #[tokio::test]
+    async fn the_seeding_pass_converges_at_scale_and_resumes_after_an_interruption() {
+        let (_directory, state) = fixture().await;
+        for index in 0..50u32 {
+            add_account(&state, &format!("seed{index:02}"), "active").await;
+        }
+        let path = state.auth.control.path().to_path_buf();
+        // An installation whose accounts predate the index, or a restore from
+        // before it: the accounts exist and no schedule row does.
+        {
+            let connection = rusqlite::Connection::open(&path).unwrap();
+            connection
+                .execute("DELETE FROM account_schedule", [])
+                .unwrap();
+        }
+        for kind in SCHEDULE_KINDS {
+            assert_eq!(
+                state
+                    .auth
+                    .control
+                    .accounts_without_schedule(kind)
+                    .await
+                    .unwrap()
+                    .len(),
+                50
+            );
+        }
+
+        state.seed_missing_schedules().await;
+        for kind in SCHEDULE_KINDS {
+            assert!(
+                state
+                    .auth
+                    .control
+                    .accounts_without_schedule(kind)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "{kind} is seeded for every account"
+            );
+        }
+
+        // The pass died after seventeen accounts, so the next start has to finish
+        // the rest and leave the finished ones alone.
+        {
+            let connection = rusqlite::Connection::open(&path).unwrap();
+            for index in 0..17u32 {
+                connection
+                    .execute(
+                        "DELETE FROM account_schedule WHERE account_id = ?1",
+                        [format!("seed{index:02}")],
+                    )
+                    .unwrap();
+            }
+        }
+        for kind in SCHEDULE_KINDS {
+            assert_eq!(
+                state
+                    .auth
+                    .control
+                    .accounts_without_schedule(kind)
+                    .await
+                    .unwrap()
+                    .len(),
+                17
+            );
+        }
+        state.seed_missing_schedules().await;
+        for kind in SCHEDULE_KINDS {
+            assert!(
+                state
+                    .auth
+                    .control
+                    .accounts_without_schedule(kind)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "{kind} converges on the second start"
+            );
+        }
+        let now = now_ms();
+        let due = state
+            .auth
+            .control
+            .claim_due_schedules(
+                vec![KIND_TASKS.to_owned()],
+                "probe".into(),
+                now,
+                now + LEASE_MS,
+                BATCH,
+            )
+            .await
+            .unwrap();
+        assert_eq!(due.len(), BATCH, "every account is due after the pass");
     }
 }
