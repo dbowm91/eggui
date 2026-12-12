@@ -118,6 +118,19 @@ impl AccountRegistry {
         let paths = self.paths(account_id)?;
         let started = std::time::Instant::now();
         let runtime = Arc::new(AccountRuntime::open(account_id, paths).await?);
+        // H009: the open is where the content migration runs, so the schema the
+        // account is on now is this binary's. Recording it here keeps the
+        // inventory current without a second pass over every account, and the
+        // control write is one UPDATE on an open connection.
+        let _ = self
+            .inner
+            .control
+            .record_content_schema(
+                account_id,
+                eggui_store::SCHEMA_VERSION,
+                eggui_control::now_ms(),
+            )
+            .await;
         // H006: an open is the expensive event in this registry, because the
         // content store migrates and the provider file and MCP config load.
         let metrics = eggui_core::metrics::global();

@@ -1192,6 +1192,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     runtime.block_on(run_server())
 }
 
+/// H009: bring every account's content database to this binary's schema.
+///
+/// It is the operator's lever between a deploy and the loops: an account that no
+/// loop has opened yet is migrated here, and the control plane's inventory is
+/// updated for each one. It prints the schema version before and after per
+/// account, by username, and never reads conversation content.
+async fn migrate_accounts(data_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let control = Arc::new(ControlStore::open(data_dir.join("control.sqlite3")).await?);
+    let registry = accounts::AccountRegistry::new(control.clone(), data_dir.to_path_buf());
+    let accounts = control.list_accounts().await?;
+    let current = eggui_store::SCHEMA_VERSION;
+    let mut migrated = 0usize;
+    for account in &accounts {
+        let before = control.content_schema_of(&account.id).await.ok().flatten();
+        // Opening the runtime runs the content migrations. A database newer than
+        // this binary is refused by the store, never downgraded.
+        match registry.runtime(&account.id).await {
+            Ok(_) => {
+                control
+                    .record_content_schema(&account.id, current, now_ms())
+                    .await?;
+                if before != Some(current) {
+                    migrated += 1;
+                }
+                println!(
+                    "ok  {} content schema v{} -> v{current}",
+                    account.username,
+                    before
+                        .map(|version| version.to_string())
+                        .unwrap_or_else(|| "unknown".into()),
+                );
+            }
+            Err(error) => println!("error  {} could not be opened: {error}", account.username),
+        }
+    }
+    println!(
+        "ok  {} account(s) checked, {migrated} moved to v{current}",
+        accounts.len()
+    );
+    Ok(())
+}
+
 async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
@@ -1241,6 +1283,12 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             return Ok(());
+        }
+        Command::Migrate { accounts } => {
+            if !accounts {
+                return Err("migrate requires --accounts all".into());
+            }
+            return migrate_accounts(&data_dir).await;
         }
         Command::Serve => {}
     }
@@ -6959,7 +7007,29 @@ async fn readyz(state: AppState) -> Response {
         }
     };
     let migration_state = hosting::migration_state_for_schema_version(schema_version);
-    let payload = hosting::readiness_payload(schema_version, account_count, migration_state);
+    // H009: three SUMs over the accounts table. An unreadable count reports
+    // every account as unchecked rather than failing readiness: the field is
+    // inventory, not availability.
+    let counts = state
+        .auth
+        .control
+        .content_schema_counts(eggui_store::SCHEMA_VERSION)
+        .await
+        .unwrap_or(eggui_control::ContentSchemaCounts {
+            current: 0,
+            lagging: 0,
+            unknown: account_count,
+        });
+    let payload = hosting::readiness_payload(
+        schema_version,
+        account_count,
+        migration_state,
+        hosting::ContentSchemaReadiness {
+            current: counts.current,
+            lagging: counts.lagging,
+            unknown: counts.unknown,
+        },
+    );
     if migration_state == hosting::MigrationState::Current {
         Json(payload).into_response()
     } else {
@@ -24562,8 +24632,16 @@ struct FileConfig {
 enum Command {
     Serve,
     Doctor,
-    Backup { archive: PathBuf },
-    Restore { archive: PathBuf },
+    Backup {
+        archive: PathBuf,
+    },
+    Restore {
+        archive: PathBuf,
+    },
+    /// H009: open every account and run its content migrations.
+    Migrate {
+        accounts: bool,
+    },
 }
 
 struct CliOptions {
@@ -24579,7 +24657,7 @@ struct CliOptions {
 
 fn print_help() {
     println!(
-        "Usage:\n  eggui serve [--config PATH] [--bind IP:PORT] [--public-url https://host[:port]] [--trust-proxy] [--widget-port PORT] [--data-dir PATH] [--config-dir PATH]\n  eggui doctor [--config PATH] [--bind IP:PORT] [--public-url https://host[:port]] [--trust-proxy] [--data-dir PATH] [--config-dir PATH]\n  eggui backup ARCHIVE.tar.gz [--data-dir PATH]\n  eggui restore ARCHIVE.tar.gz [--data-dir PATH]\n\nRemote binds require an HTTPS public URL and --trust-proxy; EggUI does not terminate TLS. EGGUI_BIND, EGGUI_PUBLIC_URL and EGGUI_TRUST_PROXY are overridden by CLI, which overrides the config file. The widget sandbox defaults to app port + 1 and can be set with --widget-port or EGGUI_WIDGET_PORT. CLI paths override EGGUI_DATA_DIR/EGGUI_CONFIG_DIR, which override XDG defaults."
+        "Usage:\n  eggui serve [--config PATH] [--bind IP:PORT] [--public-url https://host[:port]] [--trust-proxy] [--widget-port PORT] [--data-dir PATH] [--config-dir PATH]\n  eggui doctor [--config PATH] [--bind IP:PORT] [--public-url https://host[:port]] [--trust-proxy] [--data-dir PATH] [--config-dir PATH]\n  eggui backup ARCHIVE.tar.gz [--data-dir PATH]\n  eggui restore ARCHIVE.tar.gz [--data-dir PATH]\n  eggui migrate --accounts all [--data-dir PATH]\n\nRemote binds require an HTTPS public URL and --trust-proxy; EggUI does not terminate TLS. EGGUI_BIND, EGGUI_PUBLIC_URL and EGGUI_TRUST_PROXY are overridden by CLI, which overrides the config file. The widget sandbox defaults to app port + 1 and can be set with --widget-port or EGGUI_WIDGET_PORT. CLI paths override EGGUI_DATA_DIR/EGGUI_CONFIG_DIR, which override XDG defaults."
     );
 }
 
@@ -24636,8 +24714,12 @@ fn parse_cli(arguments: &[String]) -> Result<CliOptions, &'static str> {
                 archive: PathBuf::new(),
             }
         }
+        Some("migrate") => {
+            index = 1;
+            Command::Migrate { accounts: false }
+        }
         Some(value) if !value.starts_with('-') => {
-            return Err("expected `serve`, `doctor`, `backup`, `restore`, or `--help`");
+            return Err("expected `serve`, `doctor`, `backup`, `restore`, `migrate`, or `--help`");
         }
         _ => Command::Serve,
     };
@@ -24689,6 +24771,12 @@ fn parse_cli(arguments: &[String]) -> Result<CliOptions, &'static str> {
             }
             "--widget-port" if matches!(options.command, Command::Serve) => {
                 options.widget_port = Some(value.clone())
+            }
+            "--accounts" if matches!(options.command, Command::Migrate { .. }) => {
+                if value != "all" {
+                    return Err("migrate --accounts accepts only §all§");
+                }
+                options.command = Command::Migrate { accounts: true };
             }
             "--data-dir" => options.data_dir = Some(PathBuf::from(value)),
             "--config-dir" if matches!(options.command, Command::Serve | Command::Doctor) => {
@@ -32954,6 +33042,28 @@ Body text.
             matches!(restore.command, Command::Restore { archive } if archive == PathBuf::from("safe.tar.gz"))
         );
         assert!(parse_cli(&["backup".into()]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_migrate_accounts_and_refuses_a_bare_migrate() {
+        let parsed = parse_cli(&[
+            "migrate".into(),
+            "--accounts".into(),
+            "all".into(),
+            "--data-dir".into(),
+            "./private".into(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Migrate { accounts: true }
+        ));
+        assert_eq!(parsed.data_dir, Some(PathBuf::from("./private")));
+        assert!(matches!(
+            parse_cli(&["migrate".into()]).unwrap().command,
+            Command::Migrate { accounts: false }
+        ));
+        assert!(parse_cli(&["migrate".into(), "--accounts".into(), "one".into()]).is_err());
     }
 
     #[tokio::test]

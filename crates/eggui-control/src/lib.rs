@@ -223,6 +223,21 @@ impl ControlStore {
         }).await
     }
 
+    /// H009: the content schema recorded for one account, if it was checked.
+    pub async fn content_schema_of(&self, account_id: &str) -> Result<Option<i64>, ControlError> {
+        let account_id = account_id.to_owned();
+        self.call(move |connection| {
+            connection
+                .query_row(
+                    "SELECT content_schema_version FROM accounts WHERE id=?1",
+                    [account_id],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .map_err(ControlError::from)
+        })
+        .await
+    }
+
     /// Persist the content schema known after an account database was opened.
     pub async fn record_content_schema(
         &self,

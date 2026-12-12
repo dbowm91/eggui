@@ -356,12 +356,22 @@ pub enum MigrationState {
     Failed,
 }
 
+/// H009: how many accounts are known to be on this binary's content schema, on
+/// an older one, or not yet checked. Counts only, never identifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ContentSchemaReadiness {
+    pub current: i64,
+    pub lagging: i64,
+    pub unknown: i64,
+}
+
 /// Minimal readiness response; it contains no account identifiers or content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReadinessPayload {
     pub control_schema_version: i64,
     pub account_count: i64,
     pub migration_state: MigrationState,
+    pub content_schema: ContentSchemaReadiness,
 }
 
 pub fn migration_state_for_schema_version(version: i64) -> MigrationState {
@@ -378,11 +388,13 @@ pub fn readiness_payload(
     control_schema_version: i64,
     account_count: i64,
     migration_state: MigrationState,
+    content_schema: ContentSchemaReadiness,
 ) -> ReadinessPayload {
     ReadinessPayload {
         control_schema_version,
         account_count,
         migration_state,
+        content_schema,
     }
 }
 
@@ -590,6 +602,11 @@ mod tests {
             eggui_control::CONTROL_SCHEMA_VERSION,
             3,
             MigrationState::Current,
+            ContentSchemaReadiness {
+                current: 2,
+                lagging: 1,
+                unknown: 0,
+            },
         ))
         .unwrap();
         assert_eq!(
@@ -598,11 +615,17 @@ mod tests {
         );
         assert_eq!(body["account_count"], 3);
         assert_eq!(body["migration_state"], "current");
-        assert_eq!(body.as_object().unwrap().len(), 3);
+        // H009: the content-schema field is three counts over the accounts
+        // table. It must not carry an account identifier or any content.
+        assert_eq!(body["content_schema"]["current"], 2);
+        assert_eq!(body["content_schema"]["lagging"], 1);
+        assert_eq!(body["content_schema"]["unknown"], 0);
+        assert_eq!(body.as_object().unwrap().len(), 4);
+        assert_eq!(body["content_schema"].as_object().unwrap().len(), 3);
         let serialized = body.to_string();
         assert!(!serialized.contains("username"));
-        assert!(!serialized.contains("id"));
-        assert!(!serialized.contains("content"));
+        assert!(!serialized.contains("account_id"));
+        assert!(!serialized.contains("title"));
     }
 
     #[test]

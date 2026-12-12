@@ -63,6 +63,54 @@ async fn a_seeded_account_is_due_for_every_kind_and_missing_for_none() {
 }
 
 #[tokio::test]
+async fn content_schema_inventory_round_trips_through_the_control_plane() {
+    let (store, _directory) = store().await;
+    let now = eggui_control::now_ms();
+    store.insert_account(&account("solo")).await.unwrap();
+    // A fresh account has not been checked, so it counts as unknown.
+    assert_eq!(
+        store.content_schema_counts(71).await.unwrap(),
+        eggui_control::ContentSchemaCounts {
+            current: 0,
+            lagging: 0,
+            unknown: 1,
+        }
+    );
+    assert_eq!(store.content_schema_of("id-solo").await.unwrap(), None);
+    store
+        .record_content_schema("id-solo", 70, now)
+        .await
+        .unwrap();
+    assert_eq!(store.content_schema_of("id-solo").await.unwrap(), Some(70));
+    assert_eq!(
+        store.lagging_content_accounts(71).await.unwrap(),
+        vec![lagging_account("solo", 70)],
+        "a checked account behind this binary is reported by name"
+    );
+    store
+        .record_content_schema("id-solo", 71, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.content_schema_counts(71).await.unwrap(),
+        eggui_control::ContentSchemaCounts {
+            current: 1,
+            lagging: 0,
+            unknown: 0,
+        }
+    );
+    assert!(store.lagging_content_accounts(71).await.unwrap().is_empty());
+}
+
+fn lagging_account(username: &str, version: i64) -> eggui_control::LaggingContentAccount {
+    eggui_control::LaggingContentAccount {
+        id: format!("id-{username}"),
+        username: username.to_owned(),
+        content_schema_version: version,
+    }
+}
+
+#[tokio::test]
 async fn one_due_row_among_two_hundred_accounts_is_the_only_one_claimed() {
     let (store, _directory) = store().await;
     let now = eggui_control::now_ms();

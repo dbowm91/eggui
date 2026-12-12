@@ -360,6 +360,40 @@ fn doctor_control_accounts(data_dir: &Path, failures: &mut Vec<String>, reports:
                             "control account count could not be read; remedy: repair or restore control.sqlite3.".into(),
                         ),
                     }
+                    // H009: an account that has not been opened since an upgrade
+                    // still runs on the old content schema. Name it here, so a
+                    // deploy can finish the job before the loops reach it.
+                    match connection
+                        .prepare("SELECT username, content_schema_version FROM accounts WHERE content_checked_at_ms IS NOT NULL AND content_schema_version < ?1 ORDER BY username, id")
+                        .and_then(|mut statement| {
+                            statement
+                                .query_map([eggui_store::SCHEMA_VERSION], |row| {
+                                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                                })?
+                                .collect::<Result<Vec<_>, _>>()
+                        })
+                    {
+                        Ok(lagging) if lagging.is_empty() => println!(
+                            "ok  every checked account content schema is current (v{})",
+                            eggui_store::SCHEMA_VERSION
+                        ),
+                        Ok(lagging) => {
+                            let names = lagging
+                                .iter()
+                                .map(|(username, version)| format!("{username} (v{version})"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            println!(
+                                "ok  content schema lags this binary on {} account(s): {names}; remedy: run `eggui migrate --accounts all`.",
+                                lagging.len()
+                            );
+                            reports.push(format!(
+                                "content schema lagging on {} account(s)",
+                                lagging.len()
+                            ));
+                        }
+                        Err(_) => {}
+                    }
                 }
             }
             Err(_) => failures.push(
@@ -3125,6 +3159,36 @@ api_key = "sk-backup-secret"
         assert!(error.contains("control account count: 1"));
         assert!(error.contains("doctor-one content schema version"));
         assert!(error.contains("remedy: restart EggUI to apply the supported content migrations"));
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_an_account_whose_control_inventory_lags() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let control = ControlStore::open(data.join("control.sqlite3"))
+            .await
+            .unwrap();
+        create_test_account(&control, &data, "lagging-one").await;
+        control
+            .record_content_schema("lagging-one", SCHEMA_VERSION - 1, now_ms())
+            .await
+            .unwrap();
+        drop(control);
+
+        let mut failures = Vec::new();
+        let mut reports = Vec::new();
+        doctor_control_accounts(&data, &mut failures, &mut reports);
+
+        assert!(
+            reports
+                .iter()
+                .any(|report| report == "content schema lagging on 1 account(s)"),
+            "the laggard must be reported: {reports:?}"
+        );
+        assert!(
+            failures.is_empty(),
+            "a lagging inventory is a report, not a failure: {failures:?}"
+        );
     }
 
     #[tokio::test]
