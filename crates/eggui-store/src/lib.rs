@@ -13457,14 +13457,14 @@ impl Store {
                  WHERE p.archived_at_ms IS NULL AND e.created_at_ms>=w.created_at_ms
                    AND e.id=(SELECT newest.id FROM page_events newest
                             WHERE newest.page_id=e.page_id AND newest.created_at_ms>=w.created_at_ms
-                            ORDER BY newest.created_at_ms DESC,newest.id DESC LIMIT 1)
+                            ORDER BY newest.created_at_ms DESC,newest.rowid DESC LIMIT 1)
                    AND NOT EXISTS (SELECT 1 FROM bot_wakes sent
                                    WHERE sent.bot_id=b.id
                                      AND instr(sent.reason,'[page-event-id:'||e.id||']')>0)
                    AND NOT EXISTS (SELECT 1 FROM notifications notice
                                    WHERE notice.task_id IS NULL
                                      AND notice.dedupe_key='page-event-unavailable:'||b.id||':'||e.id)
-                 ORDER BY e.created_at_ms,e.id,b.id"
+                 ORDER BY e.created_at_ms,e.rowid,b.id"
             )?;
             let rows = statement.query_map([], |row| {
                 Ok(PageEventDispatchCandidate {
@@ -40172,7 +40172,7 @@ mod page_event_store_tests {
         store
             .call(move |connection| {
                 let mut statement = connection.prepare(
-                    "SELECT kind,revision FROM page_events WHERE page_id=?1 ORDER BY created_at_ms,id",
+                    "SELECT kind,revision FROM page_events WHERE page_id=?1 ORDER BY created_at_ms,rowid",
                 )?;
                 let rows = statement.query_map([page_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
                 Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -40586,7 +40586,7 @@ mod page_event_store_tests {
         store
             .call(move |connection| {
                 let mut statement = connection.prepare(
-                    "SELECT id,page_id,kind,revision,actor_kind,actor_run_id,item_hash,excerpt,created_at_ms FROM page_events WHERE page_id=?1 ORDER BY created_at_ms,id",
+                    "SELECT id,page_id,kind,revision,actor_kind,actor_run_id,item_hash,excerpt,created_at_ms FROM page_events WHERE page_id=?1 ORDER BY created_at_ms,rowid",
                 )?;
                 let rows = statement.query_map([page_id], |row| {
                     Ok(PageEvent {
