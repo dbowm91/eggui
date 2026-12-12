@@ -10,6 +10,10 @@ pub mod config;
 pub mod password;
 pub mod placement;
 pub use placement::{AccountMove, AccountPlacement, Node};
+pub mod attachment_objects;
+pub use attachment_objects::AttachmentObject;
+pub mod work_queue;
+pub use work_queue::{AccountLease, QueueDepth, WorkItem, WorkItemFilter, WorkItemState};
 mod postgres;
 pub use postgres::{CutoverReport, PostgresControl, TableFingerprint, cutover_to_postgres};
 pub mod provider_access;
@@ -25,7 +29,7 @@ use rusqlite::{Connection, OptionalExtension};
 use tokio::task;
 
 /// The control schema version this binary understands.
-pub const CONTROL_SCHEMA_VERSION: i64 = 7;
+pub const CONTROL_SCHEMA_VERSION: i64 = 9;
 
 /// The maximum number of live sessions one account may hold.
 pub const MAX_SESSIONS_PER_ACCOUNT: usize = 10;
@@ -1233,6 +1237,16 @@ fn initialize_for_version(path: &Path, supported_version: i64) -> Result<(), Con
                 .execute_batch(include_str!("../migrations/0007_control.sql"))
                 .map_err(|error| ControlError(format!("Control migration failed: {error}")))?;
         }
+        if version < 8 && supported_version >= 8 {
+            transaction
+                .execute_batch(include_str!("../migrations/0008_workers.sql"))
+                .map_err(|error| ControlError(format!("Control migration failed: {error}")))?;
+        }
+        if version < 9 && supported_version >= 9 {
+            transaction
+                .execute_batch(include_str!("../migrations/0009_attachments.sql"))
+                .map_err(|error| ControlError(format!("Control migration failed: {error}")))?;
+        }
         transaction.commit().map_err(|error| {
             ControlError(format!("Cannot commit the control migration: {error}"))
         })?;
@@ -1356,8 +1370,8 @@ mod tests {
         drop(connection);
         let refused = ControlStore::open(path).await.unwrap_err();
         assert!(refused.to_string().contains("newer"));
-        assert!(refused.to_string().contains("schema version 8"));
-        assert!(refused.to_string().contains("supports up to 7"));
+        assert!(refused.to_string().contains("schema version 10"));
+        assert!(refused.to_string().contains("supports up to 9"));
     }
 
     // SQLite-only: seeds the legacy SQLite migration SQL and verifies SQLite schema details.
@@ -1426,12 +1440,12 @@ mod tests {
 
     // SQLite-only: invokes the SQLite initializer's private version-compatibility path.
     #[test]
-    fn schema_seven_is_refused_by_a_version_two_binary() {
+    fn schema_nine_is_refused_by_a_version_two_binary() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("control.sqlite3");
         let _store = ControlStore::open_sync(path.clone()).unwrap();
         let refused = initialize_for_version(&path, 2).unwrap_err();
-        assert!(refused.to_string().contains("schema version 7"));
+        assert!(refused.to_string().contains("schema version 9"));
         assert!(refused.to_string().contains("supports up to 2"));
     }
 

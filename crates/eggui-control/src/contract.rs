@@ -1161,6 +1161,30 @@ const CHECKS: &[(&str, Check)] = &[
         "a_draining_node_accepts_no_new_account_and_an_unknown_node_is_refused",
         check_a_draining_node_accepts_no_new_account_and_an_unknown_node_is_refused,
     ),
+    (
+        "a_due_work_item_is_claimed_once_and_only_by_the_owning_node",
+        check_a_due_work_item_is_claimed_once_and_only_by_the_owning_node,
+    ),
+    (
+        "an_expired_work_lease_is_claimable_again",
+        check_an_expired_work_lease_is_claimable_again,
+    ),
+    (
+        "a_stale_owner_cannot_complete_a_work_item",
+        check_a_stale_owner_cannot_complete_a_work_item,
+    ),
+    (
+        "a_failed_work_item_is_retried_with_backoff_then_fails",
+        check_a_failed_work_item_is_retried_with_backoff_then_fails,
+    ),
+    (
+        "an_account_lease_is_exclusive_and_expires",
+        check_an_account_lease_is_exclusive_and_expires,
+    ),
+    (
+        "an_attachment_object_round_trips_and_is_removed",
+        check_an_attachment_object_round_trips_and_is_removed,
+    ),
 ];
 
 pub(crate) async fn run_suite<F, Fut>(mut open: F)
@@ -1460,6 +1484,237 @@ fn check_a_verified_move_is_recorded_with_its_instant(store: &ControlStore) -> C
         let moves = store.list_moves().await.unwrap();
         assert_eq!(moves.len(), 1);
         assert_eq!(moves[0].account_id, "id-alpha");
+    })
+}
+
+fn work_item(id: &str, node_id: &str, due_at_ms: i64) -> WorkItem {
+    WorkItem {
+        id: id.to_owned(),
+        kind: "task".to_owned(),
+        account_id: "account-1".to_owned(),
+        node_id: node_id.to_owned(),
+        due_at_ms,
+        state: WorkItemState::Queued,
+        attempts: 0,
+        lease_owner: None,
+        lease_until_ms: None,
+        payload_json: None,
+        last_error: None,
+        updated_at_ms: 0,
+    }
+}
+
+fn check_a_due_work_item_is_claimed_once_and_only_by_the_owning_node(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let now = now_ms();
+        store
+            .enqueue_work_item(&work_item("work-1", "n1", now))
+            .await
+            .unwrap();
+        assert!(
+            store
+                .claim_work_items("n2", "owner-2", &[], 1, now, 1_000)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let claimed = store
+            .claim_work_items("n1", "owner-1", &[], 1, now, 1_000)
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, "work-1");
+        assert_eq!(claimed[0].attempts, 1);
+        assert!(
+            store
+                .claim_work_items("n1", "owner-2", &[], 1, now, 1_000)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    })
+}
+
+fn check_an_expired_work_lease_is_claimable_again(store: &ControlStore) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let now = now_ms();
+        store
+            .enqueue_work_item(&work_item("work-1", "n1", now))
+            .await
+            .unwrap();
+        let first = store
+            .claim_work_items("n1", "owner-1", &[], 1, now, 100)
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        let second = store
+            .claim_work_items("n1", "owner-2", &[], 1, now + 101, 100)
+            .await
+            .unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].id, "work-1");
+        assert_eq!(second[0].attempts, 2);
+    })
+}
+
+fn check_a_stale_owner_cannot_complete_a_work_item(store: &ControlStore) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let now = now_ms();
+        store
+            .enqueue_work_item(&work_item("work-1", "n1", now))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .claim_work_items("n1", "owner-a", &[], 1, now, 1_000)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            !store
+                .complete_work_item("work-1", "owner-b", now)
+                .await
+                .unwrap()
+        );
+        let leased = store
+            .list_work_items(&WorkItemFilter {
+                state: Some(WorkItemState::Leased),
+                ..WorkItemFilter::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(leased.len(), 1);
+        assert_eq!(leased[0].lease_owner.as_deref(), Some("owner-a"));
+    })
+}
+
+fn check_a_failed_work_item_is_retried_with_backoff_then_fails(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let now = now_ms();
+        store
+            .enqueue_work_item(&work_item("work-1", "n1", now))
+            .await
+            .unwrap();
+        let mut claim_at_ms = now;
+        for attempt in 1..=5 {
+            let claimed = store
+                .claim_work_items("n1", "worker", &[], 1, claim_at_ms, 1_000)
+                .await
+                .unwrap();
+            assert_eq!(claimed.len(), 1);
+            assert_eq!(claimed[0].attempts, attempt);
+            assert!(
+                store
+                    .fail_work_item("work-1", "worker", "failure", now)
+                    .await
+                    .unwrap()
+            );
+            let item = store
+                .list_work_items(&WorkItemFilter::default())
+                .await
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap();
+            if attempt < 5 {
+                assert_eq!(item.state, WorkItemState::Queued);
+                if attempt == 1 {
+                    assert_eq!(item.due_at_ms, now + 1_000);
+                } else if attempt == 2 {
+                    assert_eq!(item.due_at_ms, now + 2_000);
+                }
+                claim_at_ms = item.due_at_ms;
+            } else {
+                assert_eq!(item.state, WorkItemState::Failed);
+            }
+        }
+    })
+}
+
+fn check_an_account_lease_is_exclusive_and_expires(store: &ControlStore) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let now = now_ms();
+        assert!(
+            store
+                .acquire_account_lease("account-1", "owner-a", now, 100)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .acquire_account_lease("account-1", "owner-b", now + 50, 100)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .acquire_account_lease("account-1", "owner-b", now + 100, 100)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .release_account_lease("account-1", "owner-a")
+                .await
+                .unwrap()
+        );
+        let lease = store.account_lease("account-1").await.unwrap().unwrap();
+        assert_eq!(lease.owner, "owner-b");
+        assert_eq!(lease.until_ms, now + 200);
+    })
+}
+
+fn check_an_attachment_object_round_trips_and_is_removed(store: &ControlStore) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let object = AttachmentObject {
+            account_id: "account-1".to_owned(),
+            sha256: "abc123".to_owned(),
+            bytes: 123,
+            backend: "local".to_owned(),
+            created_at_ms: 42,
+        };
+        store.record_attachment_object(&object).await.unwrap();
+        assert_eq!(
+            store
+                .attachment_object("account-1", "abc123")
+                .await
+                .unwrap(),
+            Some(object.clone())
+        );
+        assert_eq!(
+            store.list_attachment_objects("account-1").await.unwrap(),
+            vec![object]
+        );
+        assert_eq!(store.attachment_object_count("account-1").await.unwrap(), 1);
+        assert_eq!(
+            store.attachment_object_bytes("account-1").await.unwrap(),
+            123
+        );
+        assert_eq!(
+            store.attachment_backend_counts().await.unwrap(),
+            vec![("local".to_owned(), 1)]
+        );
+        assert!(
+            store
+                .delete_attachment_object("account-1", "abc123")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .attachment_object("account-1", "abc123")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(store.attachment_object_count("account-1").await.unwrap(), 0);
+        assert_eq!(store.attachment_object_bytes("account-1").await.unwrap(), 0);
     })
 }
 

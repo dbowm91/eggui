@@ -14,8 +14,9 @@
 use std::path::{Path, PathBuf};
 
 use crate::{
-    Account, AccountMove, AccountPlacement, AuditEntry, ContentSchemaCounts, ControlBackend,
-    ControlError, DueSchedule, LaggingContentAccount, Node, Role, Session, SqliteControl,
+    Account, AccountLease, AccountMove, AccountPlacement, AttachmentObject, AuditEntry,
+    ContentSchemaCounts, ControlBackend, ControlError, DueSchedule, LaggingContentAccount, Node,
+    QueueDepth, Role, Session, SqliteControl, WorkItem, WorkItemFilter,
     config::ControlConfig,
     postgres::PostgresControl,
     provider_access::{AccountQuota, GlobalProvider, ProviderAccessRefusal, ProviderGrant},
@@ -1216,6 +1217,239 @@ impl ControlStore {
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.list_moves().await,
             Inner::Postgres(postgres) => postgres.list_moves().await,
+        }
+    }
+
+    /// Insert or replace a projected work item.
+    pub async fn enqueue_work_item(&self, item: &WorkItem) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.enqueue_work_item(item).await,
+            Inner::Postgres(postgres) => postgres.enqueue_work_item(item).await,
+        }
+    }
+
+    /// Atomically claim due items assigned to this node.
+    pub async fn claim_work_items(
+        &self,
+        node_id: &str,
+        owner: &str,
+        kinds: &[String],
+        limit: i64,
+        now_ms: i64,
+        lease_ms: i64,
+    ) -> Result<Vec<WorkItem>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .claim_work_items(node_id, owner, kinds, limit, now_ms, lease_ms)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .claim_work_items(node_id, owner, kinds, limit, now_ms, lease_ms)
+                    .await
+            }
+        }
+    }
+
+    /// Complete an item only when the caller still owns its lease.
+    pub async fn complete_work_item(
+        &self,
+        id: &str,
+        owner: &str,
+        now_ms: i64,
+    ) -> Result<bool, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.complete_work_item(id, owner, now_ms).await,
+            Inner::Postgres(postgres) => postgres.complete_work_item(id, owner, now_ms).await,
+        }
+    }
+
+    /// Retry a failed attempt with bounded exponential backoff, or mark it failed.
+    pub async fn fail_work_item(
+        &self,
+        id: &str,
+        owner: &str,
+        error: &str,
+        now_ms: i64,
+    ) -> Result<bool, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.fail_work_item(id, owner, error, now_ms).await,
+            Inner::Postgres(postgres) => postgres.fail_work_item(id, owner, error, now_ms).await,
+        }
+    }
+
+    /// Return a leased item to the queue at a caller-selected due time.
+    pub async fn reschedule_work_item(
+        &self,
+        id: &str,
+        owner: &str,
+        due_at_ms: i64,
+        now_ms: i64,
+    ) -> Result<bool, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .reschedule_work_item(id, owner, due_at_ms, now_ms)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .reschedule_work_item(id, owner, due_at_ms, now_ms)
+                    .await
+            }
+        }
+    }
+
+    /// Cancel an item and clear any lease it holds.
+    pub async fn cancel_work_item(&self, id: &str) -> Result<bool, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.cancel_work_item(id).await,
+            Inner::Postgres(postgres) => postgres.cancel_work_item(id).await,
+        }
+    }
+
+    /// List work items matching the supplied equality filters.
+    pub async fn list_work_items(
+        &self,
+        filter: &WorkItemFilter,
+    ) -> Result<Vec<WorkItem>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.list_work_items(filter).await,
+            Inner::Postgres(postgres) => postgres.list_work_items(filter).await,
+        }
+    }
+
+    /// Count queued, leased, and failed items by kind.
+    pub async fn queue_depth(&self) -> Result<Vec<QueueDepth>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.queue_depth().await,
+            Inner::Postgres(postgres) => postgres.queue_depth().await,
+        }
+    }
+
+    /// Take or renew an account lease unless another owner holds a live one.
+    pub async fn acquire_account_lease(
+        &self,
+        account_id: &str,
+        owner: &str,
+        now_ms: i64,
+        lease_ms: i64,
+    ) -> Result<bool, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .acquire_account_lease(account_id, owner, now_ms, lease_ms)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .acquire_account_lease(account_id, owner, now_ms, lease_ms)
+                    .await
+            }
+        }
+    }
+
+    /// Release an account lease only when the caller owns it.
+    pub async fn release_account_lease(
+        &self,
+        account_id: &str,
+        owner: &str,
+    ) -> Result<bool, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.release_account_lease(account_id, owner).await,
+            Inner::Postgres(postgres) => postgres.release_account_lease(account_id, owner).await,
+        }
+    }
+
+    /// Read one account lease.
+    pub async fn account_lease(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<AccountLease>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.account_lease(account_id).await,
+            Inner::Postgres(postgres) => postgres.account_lease(account_id).await,
+        }
+    }
+
+    /// List all account leases in account-id order.
+    pub async fn list_account_leases(&self) -> Result<Vec<AccountLease>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.list_account_leases().await,
+            Inner::Postgres(postgres) => postgres.list_account_leases().await,
+        }
+    }
+
+    /// Insert or update attachment metadata.
+    pub async fn record_attachment_object(
+        &self,
+        object: &AttachmentObject,
+    ) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.record_attachment_object(object).await,
+            Inner::Postgres(postgres) => postgres.record_attachment_object(object).await,
+        }
+    }
+
+    /// Read one attachment object.
+    pub async fn attachment_object(
+        &self,
+        account_id: &str,
+        sha256: &str,
+    ) -> Result<Option<AttachmentObject>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.attachment_object(account_id, sha256).await,
+            Inner::Postgres(postgres) => postgres.attachment_object(account_id, sha256).await,
+        }
+    }
+
+    /// List an account's objects in hash order.
+    pub async fn list_attachment_objects(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<AttachmentObject>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.list_attachment_objects(account_id).await,
+            Inner::Postgres(postgres) => postgres.list_attachment_objects(account_id).await,
+        }
+    }
+
+    /// Delete one attachment object.
+    pub async fn delete_attachment_object(
+        &self,
+        account_id: &str,
+        sha256: &str,
+    ) -> Result<bool, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.delete_attachment_object(account_id, sha256).await,
+            Inner::Postgres(postgres) => {
+                postgres.delete_attachment_object(account_id, sha256).await
+            }
+        }
+    }
+
+    /// Count attachment objects for one account.
+    pub async fn attachment_object_count(&self, account_id: &str) -> Result<i64, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.attachment_object_count(account_id).await,
+            Inner::Postgres(postgres) => postgres.attachment_object_count(account_id).await,
+        }
+    }
+
+    /// Sum the stored object sizes for one account.
+    pub async fn attachment_object_bytes(&self, account_id: &str) -> Result<i64, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.attachment_object_bytes(account_id).await,
+            Inner::Postgres(postgres) => postgres.attachment_object_bytes(account_id).await,
+        }
+    }
+
+    /// Count objects grouped by their storage backend.
+    pub async fn attachment_backend_counts(&self) -> Result<Vec<(String, i64)>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.attachment_backend_counts().await,
+            Inner::Postgres(postgres) => postgres.attachment_backend_counts().await,
         }
     }
 }

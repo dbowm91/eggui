@@ -20,6 +20,7 @@ use sqlx::{
 use crate::{AuditEntry, ControlError, config::ControlConfig};
 
 mod accounts;
+mod attachment_objects;
 mod limits;
 mod migrate;
 mod nodes;
@@ -27,6 +28,7 @@ mod providers;
 mod roles_audit;
 mod schedule;
 mod sessions;
+mod work_queue;
 pub use migrate::{CutoverReport, TableFingerprint, cutover_to_postgres};
 
 /// The advisory lock key that serialises first-time schema creation.
@@ -46,6 +48,10 @@ const BASELINE: &str = include_str!("../../migrations/postgres/0006_control.sql"
 fn postgres_increment(version: i64) -> Option<&'static str> {
     match version {
         7 => Some(include_str!("../../migrations/postgres/0007_control.sql")),
+        8 => Some(include_str!("../../migrations/postgres/0008_workers.sql")),
+        9 => Some(include_str!(
+            "../../migrations/postgres/0009_attachments.sql"
+        )),
         _ => None,
     }
 }

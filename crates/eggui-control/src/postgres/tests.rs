@@ -232,8 +232,9 @@ async fn a_plane_at_the_older_schema_upgrades_in_place_and_keeps_its_rows() {
     .expect("the older plane should open and upgrade");
 
     let after = control.schema_version().await.unwrap();
+    // The plane opened at the version this binary ships. The literal moves
+    // with the schema, so the assertion names the constant.
     assert_eq!(after, crate::CONTROL_SCHEMA_VERSION);
-    assert_eq!(after, 7);
 
     let kept: Option<String> =
         sqlx::query_scalar("SELECT value FROM server_settings WHERE key='upgrade-proof'")
