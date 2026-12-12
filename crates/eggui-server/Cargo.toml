@@ -30,6 +30,13 @@ futures-util = "0.3"
 tokio-util = { version = "0.7", features = ["rt"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 sha2 = "0.10"
+# H014: the blob store seam. `async-trait` keeps the store trait dyn-safe,
+# so a backend is chosen at run time and never at compile time.
+async-trait = "0.1"
+# H014: the S3-compatible client. The AWS SDK for Rust currently needs a
+# newer compiler than this workspace supports, so the S3 backend signs its
+# own requests against the published SigV4 specification instead.
+hmac = "0.12"
 # Integration M015: `libc::kill(-pgid, SIGKILL)` reaps a stdio MCP server's
 # whole process group on drop, cancellation and run end. Already in the lock
 # graph as a transitive dependency; this makes the use explicit.
