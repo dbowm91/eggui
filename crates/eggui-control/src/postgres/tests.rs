@@ -35,6 +35,47 @@ impl Drop for SchemaGuard {
     }
 }
 
+/// How long a test schema may outlive the process that made it.
+///
+/// Drop is best effort: it spawns the cleanup, and a short-lived test process
+/// can exit first. A schema older than this is a leftover, and the next run
+/// removes it. The window is well above any single test and well below the
+/// gap between two runs, so a concurrent run's live schema is never touched.
+const STALE_SCHEMA_SECONDS: u64 = 300;
+
+/// Remove schemas left behind by an earlier run, once per process.
+async fn prune_stale(pool: &PgPool) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let mut run = false;
+    ONCE.call_once(|| run = true);
+    if !run {
+        return;
+    }
+    let cutoff = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+        .saturating_sub(STALE_SCHEMA_SECONDS);
+    let Ok(rows) =
+        sqlx::query("SELECT nspname FROM pg_namespace WHERE nspname LIKE 'eggui_test_%'")
+            .fetch_all(pool)
+            .await
+    else {
+        return;
+    };
+    for row in rows {
+        let name: String = row.get("nspname");
+        let stale = name
+            .strip_prefix("eggui_test_")
+            .and_then(|rest| rest.split('_').next())
+            .and_then(|epoch| epoch.parse::<u64>().ok())
+            .is_some_and(|epoch| epoch < cutoff);
+        if stale {
+            let _ = drop_schema(pool, &name).await;
+        }
+    }
+}
+
 async fn drop_schema(pool: &PgPool, schema: &str) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
         .execute(pool)
@@ -46,7 +87,11 @@ async fn drop_schema(pool: &PgPool, schema: &str) -> Result<(), sqlx::Error> {
 /// database to run against.
 pub(crate) async fn isolated() -> Option<SchemaGuard> {
     let dsn = configured_dsn()?;
-    let schema = format!("eggui_test_{}", uuid::Uuid::new_v4().simple());
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let schema = format!("eggui_test_{started}_{}", uuid::Uuid::new_v4().simple());
     let directory = std::env::temp_dir().join("eggui-control-tests");
     std::fs::create_dir_all(&directory).ok()?;
     // The schema has to exist before a connection can select it as its search
@@ -56,6 +101,7 @@ pub(crate) async fn isolated() -> Option<SchemaGuard> {
         .connect(&dsn)
         .await
         .expect("the control test database should accept a connection");
+    prune_stale(&admin).await;
     sqlx::raw_sql(&format!("CREATE SCHEMA \"{schema}\""))
         .execute(&admin)
         .await

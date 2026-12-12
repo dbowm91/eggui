@@ -118,6 +118,16 @@ Postgres. Acceptance item 1 says "both backends pass the same control contract
 suite"; that is the work of a dedicated parity fixture, and until it exists this
 status file says *partly* met rather than met.
 
+## A wart in the test fixture
+
+The Postgres fixture creates one schema per test and drops it from a `Drop`
+guard. A short-lived test process can exit before the spawned cleanup runs, so a
+run leaves its own schemas behind; the next run prunes any schema older than five
+minutes, which is well above one test and well below the gap between two runs.
+The window is deliberate: a shorter one could drop a schema a concurrent run is
+still using. It is recorded because a test database that accumulates residue
+between runs is a fact an operator should not have to discover.
+
 ## Environment
 
 The owner approved installing Postgres 17 and MinIO on 2026-12-12, because three
