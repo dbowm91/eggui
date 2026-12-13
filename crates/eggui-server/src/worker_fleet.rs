@@ -328,15 +328,20 @@ pub struct WorkerReadiness {
 }
 
 /// Build readiness fields. stalled becomes true when a kind holds queued
-/// work more than five minutes overdue and holds no leased item: overdue
-/// work that nothing is claiming is a stalled queue, and the HTTP owner
-/// maps that to 503.
+/// work more than five minutes overdue and holds no unexpired lease:
+/// overdue work that nothing is claiming is a stalled queue, and the HTTP
+/// owner maps that to 503.
 ///
-/// A kind with leased work is being drained, so an overdue backlog behind
-/// it is progress in flight rather than a stall. The scheduled per-account
-/// backup is exactly such a backlog: the first projection after an upgrade
-/// arms every due account at once, and draining it takes far longer than
-/// the stall window.
+/// A kind with an unexpired lease is being drained, so an overdue backlog
+/// behind it is progress in flight rather than a stall. The scheduled
+/// per-account backup is exactly such a backlog: the first projection
+/// after an upgrade arms every due account at once, and draining it takes
+/// far longer than the stall window.
+///
+/// A lease that has run out is not a claimant. The claim path reclaims an
+/// expired item only for a worker that asks for its kind, so a kind whose
+/// worker died keeps its rows in the leased state; counting those rows as
+/// a drain would hide the stall readiness exists to report.
 pub async fn readiness(
     control: &ControlStore,
     heartbeat: Option<WorkerHeartbeat>,
@@ -348,8 +353,22 @@ pub async fn readiness(
         .filter_map(|depth| depth.oldest_due_at_ms)
         .min();
     let oldest_due_age_ms = oldest_due_at_ms.map(|instant| now_ms.saturating_sub(instant).max(0));
+    let leased_items = control
+        .list_work_items(&WorkItemFilter {
+            node_id: None,
+            kind: None,
+            account_id: None,
+            state: Some(WorkItemState::Leased),
+            limit: None,
+        })
+        .await?;
+    let draining: std::collections::BTreeSet<&str> = leased_items
+        .iter()
+        .filter(|item| item.lease_until_ms.is_some_and(|until| until > now_ms))
+        .map(|item| item.kind.as_str())
+        .collect();
     let stalled = depths.iter().any(|depth| {
-        depth.leased == 0
+        !draining.contains(depth.kind.as_str())
             && depth
                 .oldest_due_at_ms
                 .is_some_and(|due| now_ms.saturating_sub(due).max(0) > STALLED_QUEUE_MS)

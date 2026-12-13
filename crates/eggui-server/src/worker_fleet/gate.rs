@@ -460,9 +460,9 @@ async fn worker_fleet_drain_finishes_current_item_and_stops_claiming() {
 ///
 /// The scheduled per-account backup arms every due account at once, and
 /// draining that backlog takes far longer than the stall window. A kind
-/// that holds leased work is being worked on, so its overdue backlog must
-/// not turn readiness red; a kind with overdue work and nothing leased is
-/// still a stall.
+/// that holds a lease that has not run out is being worked on, so its
+/// overdue backlog must not turn readiness red; a lease that has run out is
+/// not a claimant, so a kind whose worker died is still a stall.
 #[tokio::test]
 async fn worker_fleet_readiness_is_not_stalled_by_a_drained_backlog() {
     let (control, _directory) = test_control().await;
@@ -488,10 +488,15 @@ async fn worker_fleet_readiness_is_not_stalled_by_a_drained_backlog() {
     assert_eq!(tasks.queued, 1);
     assert_eq!(tasks.leased, 1);
 
-    // A kind with overdue work and nothing leased is still a stall.
-    let mut stalled_item = work_item("stalled-item", "account-3", "node-a", overdue);
-    stalled_item.kind = crate::worker_fleet::KIND_MEMORY.to_owned();
-    control.enqueue_work_item(&stalled_item).await.unwrap();
-    let (_readiness, stalled) = readiness(&control, None, now).await.unwrap();
-    assert!(stalled, "overdue work nothing is claiming is a stall");
+    // A lease that ran out is not a claimant: the claim path reclaims the
+    // row only for a worker that asks for its kind, so a dead worker's
+    // backlog is a stall again.
+    let mut expired = leased.clone();
+    expired.lease_until_ms = Some(now - 1);
+    control.enqueue_work_item(&expired).await.unwrap();
+    let (_snapshot, stalled) = readiness(&control, None, now).await.unwrap();
+    assert!(
+        stalled,
+        "an expired lease is not a worker claiming the work"
+    );
 }
