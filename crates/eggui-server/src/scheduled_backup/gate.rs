@@ -137,6 +137,11 @@ async fn place(control: &ControlStore, account_id: &str, node_id: &str) {
         .expect("place account");
 }
 
+/// The kinds a worker that claims backups holds.
+fn backup_kinds() -> Vec<String> {
+    vec![KIND_BACKUP.to_owned()]
+}
+
 /// The queue item one scheduled backup runs.
 fn backup_item(account_id: &str, node_id: &str, due_at_ms: i64) -> WorkItem {
     WorkItem {
@@ -306,7 +311,7 @@ async fn the_projection_enqueues_only_the_accounts_whose_own_interval_elapsed() 
         .await
         .expect("record the backup time");
 
-    let projected = project_due_backups(&fixture.control, "node-a", now, 100)
+    let projected = project_due_backups(&fixture.control, &backup_kinds(), "node-a", now, 100)
         .await
         .expect("project the due backups");
     assert_eq!(projected, 1, "only the due account is projected");
@@ -329,10 +334,51 @@ async fn the_projection_enqueues_only_the_accounts_whose_own_interval_elapsed() 
     assert_eq!(items[0].due_at_ms, now - hour);
 
     // A second projection is idempotent: the account is already armed.
-    let projected = project_due_backups(&fixture.control, "node-a", now, 100)
+    let projected = project_due_backups(&fixture.control, &backup_kinds(), "node-a", now, 100)
         .await
         .expect("project the due backups");
     assert_eq!(projected, 0, "an armed account is not projected twice");
+}
+
+#[tokio::test]
+async fn a_worker_without_the_backup_kind_queues_no_backup() {
+    // H016: a worker that does not claim the backup kind enqueues nothing.
+    // A queued backup nobody claims is a stalled queue to readiness, so it
+    // would turn the node's readiness red with nothing wrong with the
+    // account.
+    let fixture = fixture().await;
+    register_node(fixture.control.clone(), "node-a").await;
+    place(&fixture.control, "acct-due", "node-a").await;
+
+    let now = eggui_control::now_ms();
+    let projected = project_due_backups(
+        &fixture.control,
+        &[crate::worker_fleet::KIND_TASKS.to_owned()],
+        "node-a",
+        now,
+        100,
+    )
+    .await
+    .expect("project the due backups");
+    assert_eq!(projected, 0, "a worker without the kind projects nothing");
+    let items = fixture
+        .control
+        .list_work_items(&WorkItemFilter {
+            node_id: None,
+            kind: Some(KIND_BACKUP.to_owned()),
+            account_id: None,
+            state: None,
+            limit: None,
+        })
+        .await
+        .expect("read the queue");
+    assert!(items.is_empty(), "no backup item was queued");
+
+    // The same node with the kind projects the account.
+    let projected = project_due_backups(&fixture.control, &backup_kinds(), "node-a", now, 100)
+        .await
+        .expect("project the due backups");
+    assert_eq!(projected, 1, "the claiming worker projects the account");
 }
 
 #[tokio::test]

@@ -1617,16 +1617,19 @@ async fn run_worker(
     // H016: the backup projection is seeded at startup and then repeats, so
     // an account placed after the worker started is picked up, and an
     // account whose interval was shortened becomes due at its own new
-    // interval. The projection is scoped to this node, so a deployment
-    // that does not claim backups is never left with due work nobody
-    // claims.
+    // interval. The projection is scoped to this node and to the kinds this
+    // worker claims, so a worker that does not claim the backup kind
+    // enqueues nothing and a deployment that does not claim backups is
+    // never left with due work nobody claims.
     let projection_task = {
         let control = control.clone();
         let node_id = node_id.to_owned();
+        let kinds = kinds.to_vec();
         tokio::spawn(async move {
             loop {
                 match scheduled_backup::project_due_backups(
                     &control,
+                    &kinds,
                     &node_id,
                     eggui_control::now_ms(),
                     WORKER_PROJECTION_LIMIT,
@@ -8200,9 +8203,12 @@ async fn readyz(state: AppState) -> Response {
     };
     // H013: the queue's depth by kind, the age of its oldest due item, the
     // number of leased items and the heartbeat of the worker that serves
-    // this node. A queue whose oldest due item is more than five minutes
-    // overdue means work is due and nothing is claiming it, so the node is
-    // not ready.
+    // this node. A kind whose oldest due item is more than five minutes
+    // overdue and that holds no leased item means work is due and nothing
+    // is claiming it, so the node is not ready. A kind that holds leased
+    // work is being drained, so an overdue backlog behind it is progress
+    // and not a stall: H016's scheduled backup arms every due account at
+    // once, so its first sweep is exactly such a backlog.
     let (workers, stalled) =
         match worker_fleet::readiness(&state.auth.control, None, now_ms()).await {
             Ok((readiness, stalled)) => (Some(worker_readiness(readiness, &state).await), stalled),
@@ -26592,9 +26598,10 @@ mod tests {
         (directory, state)
     }
 
-    /// H013: readiness reports the durable work queue, and a queue whose
-    /// oldest due item is more than five minutes overdue makes the node not
-    /// ready: work is due and nothing is claiming it.
+    /// H013: readiness reports the durable work queue, and a kind whose
+    /// oldest due item is more than five minutes overdue and that holds no
+    /// leased item makes the node not ready: work is due and nothing is
+    /// claiming it.
     #[tokio::test]
     async fn readiness_reports_the_queue_and_fails_when_it_stalls() {
         use axum::body::to_bytes;

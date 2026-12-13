@@ -393,9 +393,12 @@ current item finish within ten seconds and releases its lease.
 
 Readiness reports the queue: `GET /api/v1/readyz` carries the depth by kind,
 the age of the oldest due item, the number of leased items and the heartbeat of
-the worker that serves the node. A queue whose oldest due item is more than
-five minutes overdue means work is due and nothing is claiming it, so the node
-answers 503. `GET /api/v1/admin/work-items` lists the queue and
+the worker that serves the node. A kind whose oldest due item is more than
+five minutes overdue and that holds no leased item means work is due and nothing
+is claiming it, so the node answers 503. A kind that holds leased work is being
+drained, so an overdue backlog behind it is progress and not a stall: the
+scheduled per-account backup arms every due account at once and drains far
+longer than the stall window. `GET /api/v1/admin/work-items` lists the queue and
 `GET /api/v1/admin/work-items/depth` reports its depth;
 `POST /api/v1/admin/work-items/{id}/retry` puts a failed item back on the queue
 and `DELETE /api/v1/admin/work-items/{id}` cancels a queued one.

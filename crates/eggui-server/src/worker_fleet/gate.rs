@@ -19,8 +19,8 @@ use tower::ServiceExt;
 
 use super::{
     DRAIN_TIMEOUT, KIND_TASKS, KindRegistry, WORKER_KINDS, WorkDisposition, WorkerFleet,
-    WorkersMode, in_process_loops_enabled, reconcile_due_schedules, validate_startup_mode,
-    workers_enabled,
+    WorkersMode, in_process_loops_enabled, readiness, reconcile_due_schedules,
+    validate_startup_mode, workers_enabled,
 };
 use crate::node_agent::{NoCapacity, NodeAgent, NodeIdentity};
 
@@ -454,4 +454,44 @@ async fn worker_fleet_drain_finishes_current_item_and_stops_claiming() {
             .is_none()
     );
     assert!(drain_started.elapsed() < DRAIN_TIMEOUT);
+}
+
+/// H016: an overdue backlog a worker is draining is not a stall.
+///
+/// The scheduled per-account backup arms every due account at once, and
+/// draining that backlog takes far longer than the stall window. A kind
+/// that holds leased work is being worked on, so its overdue backlog must
+/// not turn readiness red; a kind with overdue work and nothing leased is
+/// still a stall.
+#[tokio::test]
+async fn worker_fleet_readiness_is_not_stalled_by_a_drained_backlog() {
+    let (control, _directory) = test_control().await;
+    let now = eggui_control::now_ms();
+    let overdue = now - 10 * 60 * 1000;
+
+    let mut leased = work_item("leased-item", "account-1", "node-a", overdue);
+    leased.state = WorkItemState::Leased;
+    leased.lease_owner = Some("worker-a".into());
+    leased.lease_until_ms = Some(now + 60_000);
+    control.enqueue_work_item(&leased).await.unwrap();
+    let backlog = work_item("backlog-item", "account-2", "node-a", overdue);
+    control.enqueue_work_item(&backlog).await.unwrap();
+
+    let (snapshot, stalled) = readiness(&control, None, now).await.unwrap();
+    assert!(!stalled, "a backlog a worker is draining is not a stall");
+    assert_eq!(snapshot.leased_count, 1);
+    let tasks = snapshot
+        .queue_depth
+        .iter()
+        .find(|depth| depth.kind == KIND_TASKS)
+        .expect("the task kind is reported");
+    assert_eq!(tasks.queued, 1);
+    assert_eq!(tasks.leased, 1);
+
+    // A kind with overdue work and nothing leased is still a stall.
+    let mut stalled_item = work_item("stalled-item", "account-3", "node-a", overdue);
+    stalled_item.kind = crate::worker_fleet::KIND_MEMORY.to_owned();
+    control.enqueue_work_item(&stalled_item).await.unwrap();
+    let (_readiness, stalled) = readiness(&control, None, now).await.unwrap();
+    assert!(stalled, "overdue work nothing is claiming is a stall");
 }

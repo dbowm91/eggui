@@ -54,18 +54,24 @@ pub fn bundle_file_name(now_ms: i64) -> String {
 /// moving, or whose node is unreachable, are left alone: a backup runs
 /// only where the account is placed.
 ///
-/// The projection is scoped to the node that runs it. A node that does not
-/// claim backups never enqueues one, so a deployment that has not enabled
-/// the backup kind is never left with due work nobody claims.
+/// The projection is scoped to the node that runs it and to the kinds the
+/// worker claims. A worker that does not claim the backup kind enqueues
+/// nothing: a queued backup nobody claims would be a stalled queue to
+/// readiness, so the node would answer 503 without anything being wrong
+/// with the account.
 ///
 /// The projection reads the control plane only. It never opens an account
 /// directory, so a projection may run while the cluster is busy.
 pub async fn project_due_backups(
     control: &ControlStore,
+    kinds: &[String],
     node_id: &str,
     now_ms: i64,
     limit: usize,
 ) -> Result<usize, ControlError> {
+    if !kinds.iter().any(|kind| kind == KIND_BACKUP) {
+        return Ok(0);
+    }
     let accounts = control.list_accounts().await?;
     let intervals = backup_interval::read_interval_settings(control).await?;
     let times = backup_freshness::read_backup_times(control).await?;

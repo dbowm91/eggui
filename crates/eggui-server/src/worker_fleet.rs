@@ -61,7 +61,8 @@ const ACCOUNT_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(15);
 /// Graceful shutdown stops claiming immediately and allows at most ten seconds
 /// for current handlers before aborting them and releasing their account leases.
 pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
-/// A queue whose oldest due item is older than this makes readiness stalled.
+/// A kind whose oldest queued due item is older than this, and that holds no
+/// leased item, makes readiness stalled.
 pub const STALLED_QUEUE_MS: i64 = 5 * 60 * 1_000;
 
 /// Result of running one claimed work item.
@@ -326,8 +327,16 @@ pub struct WorkerReadiness {
     pub worker_heartbeat: Option<WorkerHeartbeat>,
 }
 
-/// Build readiness fields. stalled becomes true only when queued work is
-/// more than five minutes overdue; the HTTP owner maps that to 503.
+/// Build readiness fields. stalled becomes true when a kind holds queued
+/// work more than five minutes overdue and holds no leased item: overdue
+/// work that nothing is claiming is a stalled queue, and the HTTP owner
+/// maps that to 503.
+///
+/// A kind with leased work is being drained, so an overdue backlog behind
+/// it is progress in flight rather than a stall. The scheduled per-account
+/// backup is exactly such a backlog: the first projection after an upgrade
+/// arms every due account at once, and draining it takes far longer than
+/// the stall window.
 pub async fn readiness(
     control: &ControlStore,
     heartbeat: Option<WorkerHeartbeat>,
@@ -339,7 +348,12 @@ pub async fn readiness(
         .filter_map(|depth| depth.oldest_due_at_ms)
         .min();
     let oldest_due_age_ms = oldest_due_at_ms.map(|instant| now_ms.saturating_sub(instant).max(0));
-    let stalled = oldest_due_age_ms.is_some_and(|age| age > STALLED_QUEUE_MS);
+    let stalled = depths.iter().any(|depth| {
+        depth.leased == 0
+            && depth
+                .oldest_due_at_ms
+                .is_some_and(|due| now_ms.saturating_sub(due).max(0) > STALLED_QUEUE_MS)
+    });
     let leased_count = depths.iter().map(|depth| depth.leased).sum();
     Ok((
         WorkerReadiness {
