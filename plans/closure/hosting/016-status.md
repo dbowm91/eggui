@@ -107,7 +107,7 @@ spike's was, and it is not representative of tenant content.
 | Scheduled backup | 68,727 ms wall; bundle 3,495,683 bytes | The scheduled worker claimed the account on its node and wrote the bundle. The H015 spike's operator-command backup of the same corpus took 126.15 s in a debug build; this is a release build. It excludes network transfer and second-host variance. |
 | Bundle contents | `manifest.json`, `account/eggui.sqlite3` | No database sidecar. The manifest names one file and hashes it. |
 | Restore (RTO) | 2,672 ms wall into a second directory | The whole `eggui account import` of the 1-GiB bundle: verification, staging and install. The H015 spike's debug-build import of the same corpus took 42.10 s. Local same-host, local disk, warm page cache; it excludes network transfer, failure detection and service restart, and it is not a service objective. |
-| Data loss window (RPO) | 68,077 ms | From the instant the bundle was taken to the last committed write. It is the window the drill created deliberately, not a property of the system. |
+| Data loss window (RPO) | at most 69,430 ms | The bundle holds every write up to the snapshot and lost every write after it. The snapshot instant lies between the newest write the bundle holds (1797121606387) and the oldest write it lost (1797121675817), so the window is bounded above by the difference. The freshness record reports 68,077 ms, from the backup's start to the last committed write; it stores the start rather than the snapshot, so the recorded restore point looks older than the data it holds. That direction is the safe one. |
 | Exact loss | 16 messages, 16 run events, 7,200,664 message bytes | Measured by identity, not by timestamp. See below. |
 | What the restore holds | 1,177 messages, 1,176 run events, 529,251,538 content bytes | Exactly what the source held when the snapshot was taken. Nothing was lost or reverted in the restore itself. |
 
@@ -120,13 +120,15 @@ lost. The loss was measured by diffing the message identifiers and the
 `(run_id, sequence)` event identities between the source database and the restored
 database, because a timestamp cannot measure it: the freshness record stores the
 instant the backup began, while the snapshot is taken during the export, so a write
-that lands in between is inside the bundle by neither measure.
+that lands in between is inside the bundle by neither measure. The same distinction
+bounds the window: the drill can say the loss window was at most 69,430 ms, and
+cannot narrow it further without instrumenting the export itself.
 
 ## Acceptance items
 
 | # | Acceptance item | State |
 | --- | --- | --- |
-| 1 | An administrator sets an interval for an account and reads it back; an account with no interval reports the 24-hour default. | **Met**: `backup_interval.rs` holds the route handlers, the default, the refusal above the maximum and the clamping, with eight unit tests, and the route contract and permission entries ship with it. |
+| 1 | An administrator sets an interval for an account and reads it back; an account with no interval reports the 24-hour default. | **Met**: `backup_interval.rs` holds the route handlers, the default, the refusal above the maximum and the clamping, with eight unit tests, and the route contract and permission entries ship with it. Proved live against the shipped server: an account with no interval reported 86,400,000 ms with the source `default`, a `PUT` of 3,600,000 ms was accepted and read back, and a `PUT` of 172,800,000 ms was refused with HTTP 400 and the code `backup_interval_too_long`, naming the accepted 24-hour value; the refusal left the stored interval unchanged. |
 | 2 | The scheduled job writes that account's bundle on the interval and the freshness time moves with it; a failed backup moves neither the bundle nor the time. | **Met**: the drill ran the shipped `eggui worker --kinds backup` against a live node and it wrote the bundle and moved the freshness record; the queue item was re-armed one interval later. A failure returns a disposition that records the reason and re-arms the item a full interval later, and the freshness time moves only after the bundle is written and verified. |
 | 3 | The report marks an account stale against its own interval, and readiness carries the stale count. | **Met**: `freshness_report` judges each account against its own interval, the admin view shows that interval beside the last backup, and readiness carries `stale_backup_accounts`. |
 | 4 | A real drill restores a real bundle into a second directory and states the measured RPO, the measured RTO and the exact loss. | **Met**: the drill above restored a 1-GiB bundle into a second directory with the server stopped and states all three. |
@@ -159,7 +161,7 @@ The drill is a local observation on one host, not a service objective.
   node. Point `EGGUI_BACKUP_DIR` at a shared volume when the bundle has to survive
   the node. No shared-volume or second-host restore was measured.
 - The drill wrote 8 runs inside the loss window. The window was created by the
-  drill, so the 68,077 ms figure measures the window the drill opened, not the
+  drill, so the 69,430 ms bound measures the window the drill opened, not the
   system's behaviour under a real outage, and it does not bound the loss for an
   account of another size or a different write rate.
 - One drill run on one host. No repeated trial, no variance figure, and no

@@ -339,7 +339,10 @@ value: changing that limit takes an owner decision, not a configuration value.
 A worker started with the `backup` kind runs the schedule. Each account is
 backed up on its own interval, on the node that owns it, under the account
 lease, and through the same export path the operator's backup command uses, so
-one bundle writer and one restore path serve both. The bundle is written to a
+one bundle writer and one restore path serve both. The backup is a queue kind,
+so the worker process claims it: an installation that runs only `eggui serve`
+has no claimant, and its accounts stay stale and are counted as such in
+readiness. The remedy is a worker on the node that owns the account. The bundle is written to a
 temporary path and published by a rename, so a half-written bundle is never
 visible as a restore point, and the freshness time moves only after the bundle
 is written and verified: a failed backup advances neither the bundle nor the
