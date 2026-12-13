@@ -1090,7 +1090,7 @@ fn archive_relative_path(path: &Path) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
-fn is_sqlite_sidecar(relative: &str) -> bool {
+pub(crate) fn is_sqlite_sidecar(relative: &str) -> bool {
     matches!(
         relative,
         "eggui.sqlite3-wal" | "eggui.sqlite3-shm" | "eggui.sqlite3-journal"

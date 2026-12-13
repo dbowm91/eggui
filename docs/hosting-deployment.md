@@ -274,7 +274,9 @@ are stale by construction.
 |---|---|---|
 | `GET /api/v1/admin/nodes` | ServerRead | Every node, its state, its capacity and its heartbeat age |
 | `GET /api/v1/admin/placements` | ServerRead | Every account's node, generation and state |
-| `GET /api/v1/admin/backups` | ServerRead | The last backup time of every account |
+| `GET /api/v1/admin/backups` | ServerRead | The last backup time of every account, and the interval it was judged against |
+| `GET /api/v1/admin/accounts/{id}/backup-interval` | ServerRead | The interval this account is backed up on |
+| `PUT /api/v1/admin/accounts/{id}/backup-interval` | ServerManage | Sets that interval, in milliseconds |
 | `POST /api/v1/admin/nodes/{id}/state` | ServerManage | Sets a node to `ready`, `draining` or `unreachable` |
 | `POST /api/v1/admin/nodes/{id}/drain` | ServerManage | Drains a node and names the accounts an operator must move |
 | `POST /api/v1/admin/accounts/{id}/placement` | ServerManage | Places an account on a node, optionally with an expected generation |
@@ -322,15 +324,52 @@ The accepted recovery point for a hosted account is 24 hours, because a lost nod
 is restored from the last backup. The interval is a setable value rather than a
 fixed constant, and 24 hours is both the default and the accepted interval for a
 hosted account; an operator may set a shorter one for an account.
-The shipped staleness threshold is already 24 hours, so an account whose last
-backup is older than that is reported stale. Until the scheduled per-account
-backup lands, that interval is an operator habit: run the backup on it, and watch
-the report.
+
+The interval is set per account:
+
+| Route | Permission | What it does |
+|---|---|---|
+| `GET /api/v1/admin/accounts/{id}/backup-interval` | ServerRead | The interval this account is backed up on |
+| `PUT /api/v1/admin/accounts/{id}/backup-interval` | ServerManage | Sets it, in milliseconds |
+
+An account with no interval of its own reports the 24-hour default. An interval
+longer than the accepted one is refused, and the refusal names the accepted
+value: changing that limit takes an owner decision, not a configuration value.
+
+A worker started with the `backup` kind runs the schedule. Each account is
+backed up on its own interval, on the node that owns it, under the account
+lease, and through the same export path the operator's backup command uses, so
+one bundle writer and one restore path serve both. The bundle is written to a
+temporary path and published by a rename, so a half-written bundle is never
+visible as a restore point, and the freshness time moves only after the bundle
+is written and verified: a failed backup advances neither the bundle nor the
+time. The next attempt is one interval away, and the reason stays on the queue
+item.
+
+A bundle carries the account tree and a manifest of every file with its
+SHA-256. It never carries the account database's write-ahead log or its
+shared-memory index: those belong to the live database, and a stale log
+recovered over a newer snapshot reverts the pages it holds. The snapshot
+itself is taken through the SQLite backup API, so it is a consistent image of
+the account whatever the live database was doing at the time.
+
+The bundles are written under `EGGUI_BACKUP_DIR`, which defaults to
+`<data-dir>/backups`. The default lives on the node's own disk, so it protects
+against corruption and operator error rather than against the loss of the node:
+point `EGGUI_BACKUP_DIR` at a shared volume when the bundle has to survive the
+node. The newest three bundles of an account are kept, and an older one is
+removed only after a newer bundle has been published.
+
+Staleness is judged per account, so an account on a one-hour interval goes stale
+after an hour. `GET /api/v1/admin/backups` shows the interval it judged each
+account against beside the last backup and its age, and `GET /api/v1/readyz`
+carries `stale_backup_accounts`: the number of accounts that do not meet their
+own interval, including the accounts that have never been backed up.
 
 ## The worker fleet
 
 Background work leaves the HTTP process. `eggui worker --node-id <id> --kinds
-tasks,bots,memory,library,coding` claims work for the accounts placed on that
+tasks,bots,memory,library,coding,backup` claims work for the accounts placed on that
 node and serves no request; the web nodes of the same installation run `eggui
 serve --no-workers`, so an account never has two schedulers. Without the flag,
 or without a worker, a single-host install keeps today's behaviour exactly.

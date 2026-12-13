@@ -38,14 +38,17 @@ pub const KIND_MEMORY: &str = due_work::KIND_MEMORY;
 pub const KIND_LIBRARY: &str = due_work::KIND_LIBRARY;
 /// The due-work index's coding kind.
 pub const KIND_CODING: &str = due_work::KIND_CODING;
+/// H016: the scheduled per-account backup kind.
+pub const KIND_BACKUP: &str = crate::scheduled_backup::KIND_BACKUP;
 
 /// All kinds understood by the H013 queue projection.
-pub const WORKER_KINDS: [&str; 5] = [
+pub const WORKER_KINDS: [&str; 6] = [
     KIND_TASKS,
     KIND_BOTS,
     KIND_MEMORY,
     KIND_LIBRARY,
     KIND_CODING,
+    KIND_BACKUP,
 ];
 
 /// Worker lease length; crashed work becomes claimable after this interval.
@@ -62,12 +65,21 @@ pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 pub const STALLED_QUEUE_MS: i64 = 5 * 60 * 1_000;
 
 /// Result of running one claimed work item.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkDisposition {
     /// The occurrence is complete and will not be scheduled again by this item.
     Complete,
     /// Return the item to the queue and advance the H009 due instant.
     RescheduleAt(i64),
+    /// H016: the work failed. The error is recorded on the item and the
+    /// item is armed again for the given instant, rather than retried on
+    /// the queue's short backoff.
+    Fail {
+        /// What went wrong.
+        error: String,
+        /// When the item should be tried again.
+        retry_at_ms: i64,
+    },
 }
 
 type WorkFuture = Pin<Box<dyn Future<Output = Result<WorkDisposition, String>> + Send + 'static>>;
@@ -192,6 +204,26 @@ impl KindRegistry {
             }
         })?;
         Ok(())
+    }
+
+    /// Register the scheduled per-account backup.
+    ///
+    /// H016: the handler writes the account's bundle through the same
+    /// export path the operator's backup command uses, so a bundle written
+    /// by the scheduler restores exactly like one written by hand.
+    pub fn register_backup_handler(
+        &mut self,
+        base_state: AppState,
+        backup_dir: std::path::PathBuf,
+    ) -> Result<(), String> {
+        let base_state = Arc::new(base_state);
+        self.register(KIND_BACKUP, move |item| {
+            let base_state = base_state.clone();
+            let backup_dir = backup_dir.clone();
+            async move {
+                crate::scheduled_backup::run_account_backup(&base_state, backup_dir, item).await
+            }
+        })
     }
 }
 
@@ -345,9 +377,21 @@ pub async fn project_due_schedules(
     now_ms: i64,
     limit: usize,
 ) -> Result<usize, ControlError> {
+    // H016: the queue carries a backup kind that the H009 schedule index
+    // does not hold. The index claims only the kinds it keeps, so a kind
+    // outside it is never claimed as a schedule row.
+    let schedule_kinds: Vec<String> = kinds
+        .iter()
+        .filter(|kind| SCHEDULE_KINDS.contains(&kind.as_str()))
+        .cloned()
+        .collect();
+    if schedule_kinds.is_empty() {
+        // A worker that claims no schedule kind projects no schedule.
+        return Ok(0);
+    }
     let rows = control
         .claim_due_schedules(
-            kinds.to_vec(),
+            schedule_kinds,
             lease_owner.to_owned(),
             now_ms,
             now_ms.saturating_add(WORK_LEASE_MS),
@@ -759,6 +803,24 @@ impl WorkerFleet {
                         .await
                 {
                     tracing::warn!(item_id = %item.id, error = %error, "Could not advance H009 schedule after worker run");
+                }
+            }
+            Ok(WorkDisposition::Fail { error, retry_at_ms }) => {
+                // H016: a failed backup keeps its error on the item and
+                // waits a full interval before the next attempt. The item
+                // is re-armed rather than failed, so a broken account keeps
+                // trying at its own interval and stays visible in the
+                // queue view with the reason it failed.
+                let mut failed = item.clone();
+                failed.state = WorkItemState::Queued;
+                failed.due_at_ms = retry_at_ms;
+                failed.attempts = 0;
+                failed.lease_owner = None;
+                failed.lease_until_ms = None;
+                failed.last_error = Some(error);
+                failed.updated_at_ms = now;
+                if let Err(error) = self.control.enqueue_work_item(&failed).await {
+                    tracing::warn!(item_id = %failed.id, error = %error, "The failed work item could not be re-armed");
                 }
             }
             Err(error) => {

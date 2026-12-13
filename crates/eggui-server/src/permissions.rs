@@ -215,6 +215,21 @@ const ROUTE_POLICY_TABLE: &[RouteRule] = &[
         prefix: "/api/v1/admin/accounts/",
         policy: need(Permission::ServerManage),
     },
+    // H016: the per-account backup interval. Reading it is a server read
+    // and setting it is a server management, like the freshness report it
+    // sits beside. These rules come before the account rules below,
+    // because the prefix "/api/v1/admin/accounts" would otherwise answer
+    // this route first.
+    RouteRule {
+        method: Some("GET"),
+        prefix: "/api/v1/admin/accounts/",
+        policy: need(Permission::ServerRead),
+    },
+    RouteRule {
+        method: Some("PUT"),
+        prefix: "/api/v1/admin/accounts/",
+        policy: need(Permission::ServerManage),
+    },
     RouteRule {
         method: Some("GET"),
         prefix: "/api/v1/admin/accounts",
@@ -536,6 +551,26 @@ mod tests {
         assert!(!user.contains(&"accounts.read".to_owned()));
         assert!(user.contains(&"chat.use".to_owned()));
     }
+    #[test]
+    fn the_backup_interval_route_is_admin_only() {
+        // H016: reading an account's backup interval is a server read and
+        // setting it is a server management, like the freshness report it
+        // sits beside.
+        assert_eq!(
+            policy_for("GET", "/api/v1/admin/accounts/acct-a/backup-interval"),
+            Some(need(Permission::ServerRead))
+        );
+        assert_eq!(
+            policy_for("PUT", "/api/v1/admin/accounts/acct-a/backup-interval"),
+            Some(need(Permission::ServerManage))
+        );
+        // The account list keeps the permission it always had.
+        assert_eq!(
+            policy_for("GET", "/api/v1/admin/accounts"),
+            Some(need(Permission::AccountsRead))
+        );
+    }
+
     #[tokio::test]
     async fn the_seeded_builtin_roles_match_the_permission_catalogue() {
         let directory = tempfile::tempdir().expect("a temporary directory");

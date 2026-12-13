@@ -60,6 +60,8 @@ mod admin;
 mod agents;
 mod auth;
 mod backup_freshness;
+// H016: the per-account backup interval and the admin route that sets it.
+mod backup_interval;
 // H014: the blob store is a library surface. Its public API is reached by
 // the upload and read paths and by the migration, the doctor and the backup,
 // so it is public rather than crate-private.
@@ -113,6 +115,8 @@ mod research_paper;
 mod router;
 mod sandbox;
 mod schedule;
+// H016: the scheduled per-account backup.
+mod scheduled_backup;
 mod scheduled_tasks;
 mod search_worker;
 #[cfg(test)]
@@ -1500,7 +1504,14 @@ async fn run_worker(
         .node_by_id(node_id)
         .await?
         .ok_or_else(|| format!("the node {node_id:?} is not registered in the control plane"))?;
-    if !matches!(node.state.as_str(), "healthy" | "draining") {
+    // A worker runs only on a node that can still serve accounts. The
+    // control plane's vocabulary is ready, draining and unreachable: a
+    // ready node takes work, a draining node finishes what it has and
+    // takes no more, and an unreachable node stopped answering.
+    if !matches!(
+        node.state.as_str(),
+        eggui_control::placement::NODE_STATE_READY | eggui_control::placement::NODE_STATE_DRAINING
+    ) {
         return Err(format!("the node {node_id:?} is {}", node.state).into());
     }
     let registry = Arc::new(accounts::AccountRegistry::new(
@@ -1536,6 +1547,11 @@ async fn run_worker(
     worker_fleet::validate_startup_mode(worker_fleet::WorkersMode::Fleet, false, &[])?;
     let mut registry_of_kinds = worker_fleet::KindRegistry::new();
     registry_of_kinds.register_existing_server_entrypoints(state.clone())?;
+    // H016: the scheduled backup writes bundles into the backup directory.
+    // The handler is registered whatever kinds this worker claims, so a
+    // worker started with the backup kind never runs without one.
+    let backup_dir = resolve_backup_dir(data_dir)?;
+    registry_of_kinds.register_backup_handler(state.clone(), backup_dir)?;
     let fleet = Arc::new(worker_fleet::WorkerFleet::new(
         control.clone(),
         node_id.to_owned(),
@@ -1598,13 +1614,75 @@ async fn run_worker(
         projected,
         "the worker fleet is claiming work"
     );
+    // H016: the backup projection is seeded at startup and then repeats, so
+    // an account placed after the worker started is picked up, and an
+    // account whose interval was shortened becomes due at its own new
+    // interval. The projection is scoped to this node, so a deployment
+    // that does not claim backups is never left with due work nobody
+    // claims.
+    let projection_task = {
+        let control = control.clone();
+        let node_id = node_id.to_owned();
+        tokio::spawn(async move {
+            loop {
+                match scheduled_backup::project_due_backups(
+                    &control,
+                    &node_id,
+                    eggui_control::now_ms(),
+                    WORKER_PROJECTION_LIMIT,
+                )
+                .await
+                {
+                    Ok(projected) if projected > 0 => {
+                        tracing::info!(node_id = %node_id, projected, "The backup projection queued due accounts");
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(node_id = %node_id, error = %error, "The backup projection failed");
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(
+                    BACKUP_PROJECTION_INTERVAL_SECONDS,
+                ))
+                .await;
+            }
+        })
+    };
     shutdown_signal().await;
     // H013: the drain stops the claim loop and gives the current item its
     // ten seconds before the leases are released.
     fleet.drain().await;
     heartbeat_writer.abort();
+    projection_task.abort();
     tracing::info!(node_id, "the worker fleet stopped");
     Ok(())
+}
+
+/// H016: how often the backup projection runs.
+///
+/// The projection reads the control plane and never opens an account
+/// directory, so a minute is cheap. It is short enough that an account
+/// placed or created today is picked up today.
+const BACKUP_PROJECTION_INTERVAL_SECONDS: u64 = 60;
+
+/// H016: where the scheduled backups are written.
+///
+/// The directory holds the bundles of every account, one directory each.
+/// `EGGUI_BACKUP_DIR` points it at a shared volume when the bundle has to
+/// survive the loss of the node; the default lives on the node's own disk,
+/// so it protects against corruption and operator error rather than
+/// against the loss of the node.
+fn resolve_backup_dir(data_dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    match std::env::var("EGGUI_BACKUP_DIR") {
+        Ok(value) if !value.trim().is_empty() => {
+            let directory = PathBuf::from(value.trim());
+            if !directory.is_absolute() {
+                return Err("EGGUI_BACKUP_DIR must be an absolute path".into());
+            }
+            Ok(directory)
+        }
+        _ => Ok(data_dir.join("backups")),
+    }
 }
 
 /// H012: back up one account into its own bundle.
@@ -1620,7 +1698,10 @@ async fn backup_one_account(
     let control_config = eggui_control::ControlConfig::resolve_in(data_dir, config_dir)
         .map_err(|error| format!("the control plane could not be configured: {error}"))?;
     let control = ControlStore::open_configured(&control_config).await?;
-    let report = account_move::export_account(&control, data_dir, account, archive).await?;
+    // H016: the operator's backup and the scheduled backup share one
+    // bundle writer, so both produce the same bytes and the same
+    // verification.
+    let report = account_move::write_account_bundle(&control, data_dir, account, archive).await?;
     // H012: a bundle that was written is the account's restore point, so
     // the administrator's freshness report moves forward.
     backup_freshness::record_backup(&control, &report.account_id, now_ms()).await?;
@@ -2533,6 +2614,12 @@ fn app(state: AppState) -> Router {
         .route(
             "/api/v1/admin/backups",
             get(backup_freshness::backup_freshness),
+        )
+        // H016: the per-account backup interval. It is configuration, so
+        // the route never opens an account directory.
+        .route(
+            "/api/v1/admin/accounts/{id}/backup-interval",
+            get(backup_interval::get_backup_interval).put(backup_interval::set_backup_interval),
         )
         // H013: the durable work queue. Reading it is a server read;
         // retrying or cancelling an item is a server management.
@@ -8121,6 +8208,14 @@ async fn readyz(state: AppState) -> Response {
             Ok((readiness, stalled)) => (Some(worker_readiness(readiness, &state).await), stalled),
             Err(_) => (None, false),
         };
+    // H016: the count of accounts that do not meet their own backup
+    // interval, including the accounts that have never been backed up. A
+    // control plane that cannot answer has already failed readiness above.
+    let stale_backup_accounts =
+        match backup_freshness::freshness_report(&state.auth.control, now_ms()).await {
+            Ok(report) => report.accounts_stale,
+            Err(_) => 0,
+        };
     let payload = hosting::readiness_payload(
         schema_version,
         account_count,
@@ -8134,6 +8229,7 @@ async fn readyz(state: AppState) -> Response {
         Some(control_round_trip_ms),
         node,
         workers,
+        stale_backup_accounts,
     );
     if migration_state == hosting::MigrationState::Current && !stalled {
         Json(payload).into_response()
@@ -25927,7 +26023,7 @@ struct CliOptions {
 
 fn print_help() {
     println!(
-        "Usage:\n  eggui serve [--config PATH] [--bind IP:PORT] [--public-url https://host[:port]] [--trust-proxy] [--widget-port PORT] [--data-dir PATH] [--config-dir PATH] [--role single|content|router] [--node-id ID] [--endpoint URL] [--no-workers]\n  eggui worker --node-id ID --kinds tasks,bots,memory,library,coding [--data-dir PATH] [--config-dir PATH]\n  eggui doctor [--config PATH] [--bind IP:PORT] [--public-url https://host[:port]] [--trust-proxy] [--data-dir PATH] [--config-dir PATH]\n  eggui backup ARCHIVE.tar.gz [--data-dir PATH]\n  eggui backup --account ID --out BUNDLE.tar.gz [--data-dir PATH]\n  eggui restore ARCHIVE.tar.gz [--data-dir PATH]\n  eggui migrate --accounts all [--data-dir PATH] [--config-dir PATH]\n  eggui control migrate --to postgres [--dsn DSN] [--flip] [--data-dir PATH] [--config-dir PATH]\n  eggui control rollback-check [--receipt PATH] [--data-dir PATH]\n  eggui account export --account ID --out BUNDLE.tar.gz [--data-dir PATH] [--config-dir PATH]\n  eggui account import --bundle BUNDLE.tar.gz [--account ID] [--data-dir PATH] [--config-dir PATH]\n  eggui account place --account ID --node NODE [--data-dir PATH] [--config-dir PATH]\n  eggui account list [--data-dir PATH] [--config-dir PATH]\n  eggui attachments migrate --account ID --to s3 [--data-dir PATH] [--config-dir PATH]\n  eggui attachments doctor [--account ID] [--data-dir PATH] [--config-dir PATH]\n\nThe serve role selects what the process is: single (the default) serves every account it owns, content serves only the accounts placed on this node, and router serves none of them and forwards each request to the node that owns the account. A worker process (`eggui worker --node-id ID --kinds ...`) claims durable background work for the accounts placed on its node and serves no request; a web node of the same installation runs `eggui serve --no-workers`, so an account never has two schedulers. Remote binds require an HTTPS public URL and --trust-proxy; EggUI does not terminate TLS. EGGUI_BIND, EGGUI_PUBLIC_URL and EGGUI_TRUST_PROXY are overridden by CLI, which overrides the config file. The widget sandbox defaults to app port + 1 and can be set with --widget-port or EGGUI_WIDGET_PORT. CLI paths override EGGUI_DATA_DIR/EGGUI_CONFIG_DIR, which override XDG defaults."
+        "Usage:\n  eggui serve [--config PATH] [--bind IP:PORT] [--public-url https://host[:port]] [--trust-proxy] [--widget-port PORT] [--data-dir PATH] [--config-dir PATH] [--role single|content|router] [--node-id ID] [--endpoint URL] [--no-workers]\n  eggui worker --node-id ID --kinds tasks,bots,memory,library,coding,backup [--data-dir PATH] [--config-dir PATH]\n  eggui doctor [--config PATH] [--bind IP:PORT] [--public-url https://host[:port]] [--trust-proxy] [--data-dir PATH] [--config-dir PATH]\n  eggui backup ARCHIVE.tar.gz [--data-dir PATH]\n  eggui backup --account ID --out BUNDLE.tar.gz [--data-dir PATH]\n  eggui restore ARCHIVE.tar.gz [--data-dir PATH]\n  eggui migrate --accounts all [--data-dir PATH] [--config-dir PATH]\n  eggui control migrate --to postgres [--dsn DSN] [--flip] [--data-dir PATH] [--config-dir PATH]\n  eggui control rollback-check [--receipt PATH] [--data-dir PATH]\n  eggui account export --account ID --out BUNDLE.tar.gz [--data-dir PATH] [--config-dir PATH]\n  eggui account import --bundle BUNDLE.tar.gz [--account ID] [--data-dir PATH] [--config-dir PATH]\n  eggui account place --account ID --node NODE [--data-dir PATH] [--config-dir PATH]\n  eggui account list [--data-dir PATH] [--config-dir PATH]\n  eggui attachments migrate --account ID --to s3 [--data-dir PATH] [--config-dir PATH]\n  eggui attachments doctor [--account ID] [--data-dir PATH] [--config-dir PATH]\n\nThe serve role selects what the process is: single (the default) serves every account it owns, content serves only the accounts placed on this node, and router serves none of them and forwards each request to the node that owns the account. A worker process (`eggui worker --node-id ID --kinds ...`) claims durable background work for the accounts placed on its node and serves no request; a web node of the same installation runs `eggui serve --no-workers`, so an account never has two schedulers. Remote binds require an HTTPS public URL and --trust-proxy; EggUI does not terminate TLS. EGGUI_BIND, EGGUI_PUBLIC_URL and EGGUI_TRUST_PROXY are overridden by CLI, which overrides the config file. The widget sandbox defaults to app port + 1 and can be set with --widget-port or EGGUI_WIDGET_PORT. CLI paths override EGGUI_DATA_DIR/EGGUI_CONFIG_DIR, which override XDG defaults."
     );
 }
 
@@ -26215,7 +26311,7 @@ fn parse_cli(arguments: &[String]) -> Result<CliOptions, &'static str> {
                 for kind in &kinds {
                     if !worker_fleet::WORKER_KINDS.contains(&kind.as_str()) {
                         return Err(
-                            "worker --kinds accepts tasks, bots, memory, library or coding",
+                            "worker --kinds accepts tasks, bots, memory, library, coding or backup",
                         );
                     }
                 }

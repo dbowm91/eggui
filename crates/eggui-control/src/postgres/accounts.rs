@@ -1,5 +1,7 @@
 //! Postgres implementations: accounts.
 
+use std::collections::BTreeMap;
+
 use sqlx::{Row, postgres::PgRow};
 
 use super::PostgresControl;
@@ -315,6 +317,29 @@ impl PostgresControl {
             .fetch_optional(self.pool())
             .await?;
         Ok(row.map(|row| row.get::<String, _>("value")))
+    }
+
+    /// Read every server setting whose key starts with the given prefix.
+    ///
+    /// The prefix is compared as a literal, not as a wildcard pattern, so an
+    /// account id can never widen the match.
+    pub async fn server_settings_with_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<BTreeMap<String, String>, ControlError> {
+        let rows = sqlx::query(
+            "SELECT key, value FROM server_settings WHERE substr(key, 1, length($1)) = $1 ORDER BY key",
+        )
+        .bind(prefix)
+        .fetch_all(self.pool())
+        .await?;
+        let mut settings = BTreeMap::new();
+        for row in rows {
+            let key: String = row.get("key");
+            let value: String = row.get("value");
+            settings.insert(key, value);
+        }
+        Ok(settings)
     }
 
     /// Write a server setting.

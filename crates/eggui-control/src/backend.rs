@@ -11,6 +11,7 @@
 //! contract is fixed when the crate is compiled, and dynamic dispatch would buy
 //! an allocation and nothing else.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::{
@@ -513,6 +514,16 @@ impl ControlStore {
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.set_server_setting(key, value).await,
             Inner::Postgres(postgres) => postgres.set_server_setting(key, value).await,
+        }
+    }
+    /// Read every server setting whose key starts with the given prefix.
+    pub async fn server_settings_with_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<BTreeMap<String, String>, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.server_settings_with_prefix(prefix).await,
+            Inner::Postgres(postgres) => postgres.server_settings_with_prefix(prefix).await,
         }
     }
     pub async fn list_roles(&self) -> Result<Vec<Role>, ControlError> {

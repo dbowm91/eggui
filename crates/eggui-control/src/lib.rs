@@ -23,6 +23,7 @@ pub use backend::ControlStore;
 mod role_audit;
 pub mod token;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension};
@@ -878,6 +879,35 @@ impl SqliteControl {
                 )
                 .optional()?;
             Ok(value)
+        })
+        .await
+    }
+
+    /// Read every server setting whose key starts with the given prefix.
+    ///
+    /// One query answers a whole family of per-account settings, so a report
+    /// over many accounts does not become one round trip per account. The
+    /// prefix is compared as a literal, not as a wildcard pattern, so an
+    /// account id can never widen the match.
+    pub async fn server_settings_with_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<BTreeMap<String, String>, ControlError> {
+        let prefix = prefix.to_owned();
+        let length = prefix.chars().count() as i64;
+        self.call(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT key, value FROM server_settings WHERE substr(key, 1, ?1) = ?2 ORDER BY key",
+            )?;
+            let rows = statement.query_map(rusqlite::params![length, prefix], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut settings = BTreeMap::new();
+            for row in rows {
+                let (key, value) = row?;
+                settings.insert(key, value);
+            }
+            Ok(settings)
         })
         .await
     }

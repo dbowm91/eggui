@@ -123,6 +123,14 @@ impl AccountRegistry {
         AccountPaths::new(&self.inner.data_dir, account_id)
     }
 
+    /// The data directory this registry serves.
+    ///
+    /// H016: a scheduled backup reads one account's directory through the
+    /// export path, which is rooted at the data directory.
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.inner.data_dir
+    }
+
     /// The account's runtime, opening it when it is not open yet.
     pub async fn runtime(&self, account_id: &str) -> Result<Arc<AccountRuntime>, AccountError> {
         if let Some(runtime) = self.open_runtime(account_id)? {

@@ -384,6 +384,9 @@ pub struct ReadinessPayload {
     /// plane cannot answer, so an unreadable queue never fails readiness on
     /// its own.
     pub workers: Option<WorkerReadiness>,
+    /// H016: how many accounts do not meet their own backup interval,
+    /// including the accounts that have never been backed up.
+    pub stale_backup_accounts: usize,
 }
 
 /// H013: what the durable work queue reports at readiness.
@@ -453,6 +456,7 @@ pub fn readiness_payload(
     control_round_trip_ms: Option<u64>,
     node: Option<NodeReadiness>,
     workers: Option<WorkerReadiness>,
+    stale_backup_accounts: usize,
 ) -> ReadinessPayload {
     ReadinessPayload {
         control_schema_version,
@@ -463,6 +467,7 @@ pub fn readiness_payload(
         control_round_trip_ms,
         node,
         workers,
+        stale_backup_accounts,
     }
 }
 
@@ -679,6 +684,7 @@ mod tests {
             Some(4),
             None,
             None,
+            2,
         ))
         .unwrap();
         assert_eq!(
@@ -696,12 +702,15 @@ mod tests {
         // operator can tell which store answered without opening a shell.
         assert_eq!(body["control_backend"], "postgres");
         assert_eq!(body["control_round_trip_ms"], 4);
+        // H016: readiness carries the count of accounts that do not meet
+        // their own backup interval.
+        assert_eq!(body["stale_backup_accounts"], 2);
         // H012: readiness names the node this process is, when it is one.
         assert!(body["node"].is_null());
         // H013: readiness names the work queue, when the control plane could
         // answer it.
         assert!(body["workers"].is_null());
-        assert_eq!(body.as_object().unwrap().len(), 8);
+        assert_eq!(body.as_object().unwrap().len(), 9);
         assert_eq!(body["content_schema"].as_object().unwrap().len(), 3);
         let serialized = body.to_string();
         assert!(!serialized.contains("username"));

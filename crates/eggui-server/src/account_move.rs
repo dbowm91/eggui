@@ -323,6 +323,101 @@ pub async fn export_account(
     })
 }
 
+/// What a bundle verification found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleSummary {
+    /// The account the bundle carries.
+    pub account_id: String,
+    /// How many files the bundle carries.
+    pub files: usize,
+    /// The content schema version of the bundled database.
+    pub content_schema_version: i64,
+}
+
+/// Verify a bundle without restoring it.
+///
+/// The manifest is the first entry in the bundle, so this reads the head of
+/// the archive and stops there. It proves the bundle is a readable archive
+/// carrying the expected account, which is what a backup has to show before
+/// it is published and recorded as the account's restore point.
+pub fn verify_bundle(bundle: &Path, expected_account: &str) -> Result<BundleSummary, MoveError> {
+    let input = File::open(bundle).map_err(io_error)?;
+    let mut archive = Archive::new(GzDecoder::new(input));
+    let entries = archive.entries().map_err(io_error)?;
+    for entry_result in entries {
+        let mut entry = entry_result.map_err(io_error)?;
+        let archive_path = entry
+            .path()
+            .map_err(io_error)?
+            .to_str()
+            .ok_or_else(|| MoveError::Io("Bundle contains a non-UTF-8 path.".into()))?
+            .to_owned();
+        if archive_path != MANIFEST_NAME {
+            continue;
+        }
+        if !entry.header().entry_type().is_file() {
+            return Err(MoveError::Io(
+                "Bundle has an invalid manifest entry.".into(),
+            ));
+        }
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).map_err(io_error)?;
+        let manifest: Manifest = serde_json::from_slice(&bytes).map_err(io_error)?;
+        if manifest.account_id != expected_account {
+            return Err(MoveError::WrongAccount {
+                bundle: manifest.account_id,
+                expected: expected_account.to_owned(),
+            });
+        }
+        return Ok(BundleSummary {
+            account_id: manifest.account_id,
+            files: manifest.files.len(),
+            content_schema_version: manifest.content_schema_version,
+        });
+    }
+    Err(MoveError::Io(
+        "Bundle does not contain manifest.json.".into(),
+    ))
+}
+
+/// Write one account's bundle and publish it only when it is complete.
+///
+/// This is the one bundle writer. The scheduled backup and the operator's
+/// backup command both come through here, so both produce the same bytes
+/// and the same verification. The bundle is written to a temporary path
+/// beside its destination and published by a rename, so a half-written
+/// bundle is never visible as a restore point and a failed export leaves
+/// nothing behind.
+pub async fn write_account_bundle(
+    control: &ControlStore,
+    data_dir: &Path,
+    account_id: &str,
+    out: &Path,
+) -> Result<ExportReport, MoveError> {
+    let parent = match out.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    fs::create_dir_all(&parent).map_err(io_error)?;
+    let staging = parent.join(format!(".eggui-bundle-{}.partial", Uuid::new_v4()));
+    let report = match export_account(control, data_dir, account_id, &staging).await {
+        Ok(report) => report,
+        Err(error) => {
+            let _ = fs::remove_file(&staging);
+            return Err(error);
+        }
+    };
+    if let Err(error) = verify_bundle(&staging, account_id) {
+        let _ = fs::remove_file(&staging);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&staging, out) {
+        let _ = fs::remove_file(&staging);
+        return Err(io_error(error));
+    }
+    Ok(report)
+}
+
 /// Import one bundle into a data directory.
 ///
 /// Every file is verified against the manifest before anything is written
@@ -630,6 +725,14 @@ fn copy_directory_contents(
             }
             continue;
         }
+        // The write-ahead log and its shared-memory index belong to the
+        // live database, not to the snapshot. The export writes a
+        // consistent snapshot of the database, and a sidecar carried
+        // beside it would be recovered over that snapshot on the next
+        // open and would revert the pages the snapshot holds.
+        if crate::local_ops::is_sqlite_sidecar(&relative_string) {
+            continue;
+        }
         if file_type.is_dir() {
             let destination_directory = destination_root.join(&relative);
             fs::create_dir_all(&destination_directory).map_err(io_error)?;
@@ -665,7 +768,13 @@ fn collect_files(root: &Path, directory: &Path, files: &mut Vec<String>) -> Resu
         if file_type.is_dir() {
             collect_files(root, &entry.path(), files)?;
         } else if file_type.is_file() {
-            files.push(relative_string);
+            // A bundle never carries a SQLite sidecar. The sidecars belong
+            // to a live database, and a write-ahead log that was copied
+            // beside a newer snapshot is recovered over that snapshot on
+            // the next open, which reverts the pages it holds.
+            if !crate::local_ops::is_sqlite_sidecar(&relative_string) {
+                files.push(relative_string);
+            }
         } else {
             return Err(MoveError::Io(format!(
                 "Staging directory contains an unsupported entry: {relative_string}"
@@ -1023,6 +1132,80 @@ mod tests {
         assert_eq!(report.account_id, "acct-good");
         assert_eq!(report.files, manifest.files.len());
         assert_eq!(report.content_schema_version, eggui_store::SCHEMA_VERSION);
+    }
+
+    /// A WAL-mode account must restore with every row it held.
+    ///
+    /// The account directory of a live account carries the database
+    /// sidecars: the write-ahead log and its shared-memory index. Those
+    /// sidecars belong to the live database, not to the snapshot the
+    /// export writes. A bundle that carried them would restore a
+    /// database whose pages the stale log overwrites, so the restore
+    /// would silently lose the rows the snapshot holds.
+    ///
+    /// The fixture keeps the writer open, so the rows live in the
+    /// write-ahead log and the snapshot is taken through it.
+    #[tokio::test]
+    async fn export_omits_the_database_sidecars_so_a_restore_keeps_every_row() {
+        let control_directory = tempfile::tempdir().unwrap();
+        let control = control_store(&control_directory).await;
+        let source_data = tempfile::tempdir().unwrap();
+        let account_root = make_account(source_data.path(), "acct-wal");
+
+        // A live account holds a write-ahead log beside its database.
+        let live = Connection::open(account_root.join("eggui.sqlite3")).unwrap();
+        live.pragma_update(None, "journal_mode", "WAL").unwrap();
+        live.execute_batch("CREATE TABLE rows(value TEXT);")
+            .unwrap();
+        live.execute_batch("INSERT INTO rows VALUES ('one');")
+            .unwrap();
+        live.execute_batch("INSERT INTO rows VALUES ('two');")
+            .unwrap();
+        assert!(
+            account_root.join("eggui.sqlite3-wal").exists(),
+            "the fixture holds a write-ahead log"
+        );
+        let expected_rows: i64 = live
+            .query_row("SELECT COUNT(*) FROM rows", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(expected_rows, 2);
+
+        // The export copies the tree, so the sidecars are in reach of the
+        // copy, and then snapshots the database through the live log.
+        let bundle = control_directory.path().join("wal-account.tar.gz");
+        export_account(&control, source_data.path(), "acct-wal", &bundle)
+            .await
+            .unwrap();
+        let (manifest, files) = read_bundle(&bundle);
+        assert!(
+            !files
+                .keys()
+                .any(|path| path.ends_with("-wal") || path.ends_with("-shm")),
+            "a bundle carries no database sidecar: {:?}",
+            files.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !manifest
+                .files
+                .iter()
+                .any(|file| file.path.ends_with("-wal") || file.path.ends_with("-shm")),
+            "the manifest names no database sidecar"
+        );
+
+        // The restore holds every row the snapshot held.
+        let target_data = tempfile::tempdir().unwrap();
+        import_account(&bundle, target_data.path(), "acct-wal")
+            .await
+            .unwrap();
+        let restored =
+            Connection::open(target_data.path().join("accounts/acct-wal/eggui.sqlite3")).unwrap();
+        let restored_rows: i64 = restored
+            .query_row("SELECT COUNT(*) FROM rows", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            restored_rows, expected_rows,
+            "the restore holds every row the snapshot held"
+        );
     }
 
     #[tokio::test]
