@@ -1,8 +1,10 @@
 # H016 — Scheduled per-account backups and the RPO drill
 
-Status: **ready** (2026-12-12). [ADR-0049](../../adrs/ADR-0049-content-plane-ha.md) was
+Status: **closed** (2026-12-13). [ADR-0049](../../adrs/ADR-0049-content-plane-ha.md) was
 accepted by owner decision on 2026-12-12, and H011, H012 and H013 are closed, so every
-hard dependency holds.
+hard dependency holds. The implementation and the drill shipped together; the
+[closure record](../../closure/hosting/016-status.md) carries the measured RPO, the
+measured RTO and the exact loss.
 
 Source roadmap: [hosting roadmap](../../subsystems/hosting-roadmap.md).
 Decisions: [ADR-0049](../../adrs/ADR-0049-content-plane-ha.md) — option C is the supported
@@ -131,3 +133,12 @@ The closure record gives the implementation commit, the commands and their resul
 drill's corpus, host, measured RPO, measured RTO and exact loss, and the mapping from each
 acceptance item to its evidence. It also records what the drill still does not cover, so
 the measured RPO is not read as a service objective for every account size.
+
+The closure record is [plans/closure/hosting/016-status.md](../../closure/hosting/016-status.md).
+It was written on 2026-12-13. The drill ran against a real 1-GiB account on a real node
+and restored a real bundle into a second directory: the scheduled backup took 68.7 s, the
+restore took 2.7 s, and the exact loss was 16 messages and 16 run events, measured by
+identity rather than by timestamp. The work also found and fixed three defects, which
+the record describes: a worker that could never start against a live node, a bundle that
+carried the account database's write-ahead log and could therefore revert rows on a
+restore, and a drill harness that never finished a run.

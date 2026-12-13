@@ -37,8 +37,11 @@ resumable migration and the byte-less backup) and **H015 is closed**
 (2026-12-12, with a closure record: the evidence note is delivered and the owner accepted
 ADR-0049 the same day, so option C is the supported default and the per-account backup
 interval is a setable value, with 24 hours as the default and the interval ADR-0049 accepts for hosted
-accounts). **H016 is ready**: the setable interval, the scheduled per-account backup, the
-monitoring and the drill that would replace the interval with a measured RPO. No capacity figure in that review is
+accounts) and **H016 is closed** (2026-12-13, with a closure record: the setable
+per-account interval with a 24-hour default, the scheduled backup that writes the
+account's bundle through the existing export path, per-account staleness with the
+stale count in readiness, and a real drill that restored a 1-GiB bundle into a second
+directory and measured the RPO, the RTO and the exact loss). No capacity figure in that review is
 measured; H006 exists to replace it.
 
 Baseline `7c58094` plus the uncommitted Integration M019 working tree.
@@ -266,14 +269,20 @@ in 42.10 s on one host against a debug-profile synthetic corpus; those are local
 observations, not service objectives. See
 [H015](../implementation/hosting/015-content-plane-ha-spike.md).
 
-**H016 — Scheduled per-account backups and the RPO drill** (storage operations; **ready** 2026-12-12;
-ADR-0049 accepted 2026-12-12, H011, H012 and H013 closed). Turns the accepted interval into
+**H016 — Scheduled per-account backups and the RPO drill** (storage operations; **closed** 2026-12-13,
+with a [closure record](../closure/hosting/016-status.md); ADR-0049 accepted 2026-12-12,
+H011, H012 and H013 closed). Turns the accepted interval into
 a fact of the running system: a setable per-account interval with a 24-hour default, a
 scheduled job that writes the account's bundle through the existing export path and
 advances its freshness record, monitoring that judges each account against its own
-interval, and a restore drill that would replace the interval with a measured RPO and RTO.
-The bundle, the freshness record, the freshness report and the 24-hour staleness threshold
-all exist from H012; the scheduler does not. See
+interval, and a restore drill that replaced the interval with a measured RPO and RTO.
+The drill ran against a real 1-GiB account and restored a real bundle into a second
+directory: the scheduled backup took 68.7 s, the restore took 2.7 s, and the exact
+loss was 16 messages and 16 run events, measured by identity rather than by timestamp.
+The control-plane schema stayed at 9 and the content schema did not move. The work
+also found and fixed three defects — a worker that could never start against a live
+node, a bundle that carried the database's write-ahead log and could revert rows on a
+restore, and a drill harness that never finished a run. See
 [H016](../implementation/hosting/016-scheduled-per-account-backups-and-rpo.md).
 
 ## The close-first items outside this subsystem

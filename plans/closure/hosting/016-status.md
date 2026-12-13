@@ -1,0 +1,187 @@
+# H016 — implementation status: scheduled per-account backups and the RPO drill are closed
+
+Status: **closed**, 2026-12-13. Implementation commit: `9345198`. Every acceptance
+item is proved by a gate that runs the shipped code; the drill ran against a real
+account on a real node and restored a real bundle into a second directory. The control-plane schema did not move: the
+interval rides the existing server-settings table, so no migration and no content
+schema change ship with this work.
+
+Related: [H016 plan](../../implementation/hosting/016-scheduled-per-account-backups-and-rpo.md),
+[ADR-0049](../../adrs/ADR-0049-content-plane-ha.md), [H015 closure record](015-status.md),
+[H012 closure record](012-status.md), [H013 closure record](013-status.md),
+[hosting guide](../../../docs/hosting-deployment.md).
+
+## What landed
+
+**1. The interval** (`crates/eggui-server/src/backup_interval.rs`). A per-account
+interval in the control plane, under the server setting
+`account_backup_interval/<account_id>`, holding milliseconds. An absent interval
+means 86,400,000 ms — 24 hours, the value ADR-0049 accepts. `GET` and `PUT`
+`/api/v1/admin/accounts/<id>/backup-interval` read and write it, with ServerRead
+and ServerManage. A longer interval is refused and the refusal names the accepted
+value, because raising the ceiling takes an owner decision and not a configuration
+value. A stored interval outside the accepted range is clamped to the nearest bound
+and an unparseable one falls back to the default, so a bad value cannot make an
+account un-backable. The interval is configuration and never content: it enters no
+bundle, no export and no log line.
+
+**2. The scheduled job** (`crates/eggui-server/src/scheduled_backup.rs`). A sixth
+work kind, `backup`, in the H013 queue. `project_due_backups` enqueues an account
+when its own interval has elapsed — an account that was never backed up is due
+immediately — and the projection is scoped to the node that runs it, so a
+deployment that does not claim the `backup` kind is never left with due work
+nobody claims. The handler writes the bundle through
+`account_move::write_account_bundle`, the same writer the operator's
+`eggui backup --account` uses, so a scheduled bundle and a hand-written bundle are
+the same bytes with the same manifest and one restore path serves both. The bundle
+is written to a temporary path and published by a rename, so a half-written bundle
+is never visible as a restore point, and the freshness time moves only after the
+bundle is written and verified: a failed backup advances neither the bundle nor
+the time. A failure is recorded on the queue item with the reason and re-arms the
+item one full interval later rather than the queue's generic short backoff, which
+would contradict the interval the operator set.
+
+**3. The monitoring** (`crates/eggui-server/src/backup_freshness.rs`,
+`crates/eggui-server/src/hosting.rs`). Staleness is judged per account against its
+own interval, so an account on a one-hour interval goes stale after an hour and one
+on the default goes stale after 24 hours. The freshness report shows the interval it
+judged each account against beside the last backup and the age, and readiness
+carries `stale_backup_accounts`: the number of accounts that do not meet their own
+interval, including the accounts never backed up.
+
+## Three defects the work found and fixed
+
+The implementation was proved against the running product rather than only against
+its own tests, and that found three defects that the unit tests did not. All three
+are fixed and all three are covered by a gate.
+
+**A. The worker could never start against a live node** (pre-existing, from H013).
+`crates/eggui-server/src/main.rs` refused a worker unless the node state was
+`healthy` or `draining`. No such state exists: the control plane's vocabulary is
+`ready`, `draining` and `unreachable` (`eggui_control::placement`). A worker started
+against a node the server had registered therefore exited with `Error: the node
+node-a is ready` — it read the real state and compared it against a name that no
+node can hold. The H013 gate had only exercised the fleet in process, so the
+command-line path was never run. The check now accepts `ready` and `draining` and
+refuses `unreachable`, using the constants the control plane defines.
+
+**B. A bundle carried the database's write-ahead log, and a restore could silently
+revert rows.** `account_move::copy_directory_contents` skipped the account database
+itself but copied the `eggui.sqlite3-wal` and `eggui.sqlite3-shm` sidecars beside
+it. Those sidecars belong to the live database, not to the snapshot the export
+writes. The hazard is not theoretical: with the log copied before the snapshot and
+the account written to in between, SQLite recovers the older log over the newer
+snapshot and the restored database reverts to the older pages. A standalone
+reproduction showed a six-row snapshot restored with the stale log as two rows, and
+the same snapshot restored without the sidecars as six rows. The export now excludes
+the sidecars from the copy and from the manifest, reusing the helper the
+whole-installation backup path already used. The regression test
+`export_omits_the_database_sidecars_so_a_restore_keeps_every_row` fails when either
+filter is removed.
+
+**C. The drill harness never finished a run.** The harness wrote a `TextDelta` and
+no terminal event, so the conversation kept an active generation and the next
+`begin_run` was refused with `StoreError("This conversation already has an active
+generation.")`. The harness now writes a terminal `Completed` event, so each seeded
+message is a complete run and the same conversation can be written to repeatedly.
+This was a defect in the drill harness, which lives under `target/` and is not
+product code.
+
+## What was measured
+
+The drill ran by hand against a real account and a real node, and it is not a unit
+test. The harness is disposable and lives under `target/h016-drill`; the script is
+`target/h016-drill/run.sh` and its transcript is `target/h016-drill-run/drill.log`.
+
+Host: Apple M4 Pro, Darwin 25.6.0 arm64, macOS 26.6.2. The binary was the release
+build of the shipped `eggui` (`target/release/eggui`, built 2026-12-13 00:24:54).
+
+The corpus matches the H015 spike's 1-GiB corpus so the backup cost is comparable:
+588 runs of a 900,000-character body over 256 conversations, 1,066,430,464 bytes of
+account database. It is synthetic and exceptionally compressible, exactly as the
+spike's was, and it is not representative of tenant content.
+
+| Measurement | Observed | Interpretation and limit |
+| --- | --- | --- |
+| Corpus | 1,066,430,464 bytes; 1,177 messages; 1,176 run events | 588 runs of 900 KB over 256 conversations, matching the H015 spike's 1-GiB corpus. |
+| Scheduled backup | 68,727 ms wall; bundle 3,495,683 bytes | The scheduled worker claimed the account on its node and wrote the bundle. The H015 spike's operator-command backup of the same corpus took 126.15 s in a debug build; this is a release build. It excludes network transfer and second-host variance. |
+| Bundle contents | `manifest.json`, `account/eggui.sqlite3` | No database sidecar. The manifest names one file and hashes it. |
+| Restore (RTO) | 2,672 ms wall into a second directory | The whole `eggui account import` of the 1-GiB bundle: verification, staging and install. The H015 spike's debug-build import of the same corpus took 42.10 s. Local same-host, local disk, warm page cache; it excludes network transfer, failure detection and service restart, and it is not a service objective. |
+| Data loss window (RPO) | 68,077 ms | From the instant the bundle was taken to the last committed write. It is the window the drill created deliberately, not a property of the system. |
+| Exact loss | 16 messages, 16 run events, 7,200,664 message bytes | Measured by identity, not by timestamp. See below. |
+| What the restore holds | 1,177 messages, 1,176 run events, 529,251,538 content bytes | Exactly what the source held when the snapshot was taken. Nothing was lost or reverted in the restore itself. |
+
+The exact loss is 16 messages and 16 run events, and the arithmetic is exact: the
+drill wrote 8 runs after the bundle was taken, and each run is one user message,
+one assistant message, one `text_delta` event and one `completed` event. The source
+held 1,193 messages and 1,192 run events; the restore holds 1,177 and 1,176. Every
+lost identity is one of those 8 runs, and nothing before the bundle was taken was
+lost. The loss was measured by diffing the message identifiers and the
+`(run_id, sequence)` event identities between the source database and the restored
+database, because a timestamp cannot measure it: the freshness record stores the
+instant the backup began, while the snapshot is taken during the export, so a write
+that lands in between is inside the bundle by neither measure.
+
+## Acceptance items
+
+| # | Acceptance item | State |
+| --- | --- | --- |
+| 1 | An administrator sets an interval for an account and reads it back; an account with no interval reports the 24-hour default. | **Met**: `backup_interval.rs` holds the route handlers, the default, the refusal above the maximum and the clamping, with eight unit tests, and the route contract and permission entries ship with it. |
+| 2 | The scheduled job writes that account's bundle on the interval and the freshness time moves with it; a failed backup moves neither the bundle nor the time. | **Met**: the drill ran the shipped `eggui worker --kinds backup` against a live node and it wrote the bundle and moved the freshness record; the queue item was re-armed one interval later. A failure returns a disposition that records the reason and re-arms the item a full interval later, and the freshness time moves only after the bundle is written and verified. |
+| 3 | The report marks an account stale against its own interval, and readiness carries the stale count. | **Met**: `freshness_report` judges each account against its own interval, the admin view shows that interval beside the last backup, and readiness carries `stale_backup_accounts`. |
+| 4 | A real drill restores a real bundle into a second directory and states the measured RPO, the measured RTO and the exact loss. | **Met**: the drill above restored a 1-GiB bundle into a second directory with the server stopped and states all three. |
+| 5 | No content schema change and no bundle format change, and the existing import path restores a scheduler-written bundle. | **Met**: the control-plane schema stayed at 9 and the content schema was untouched; the drill's restore used the unchanged `eggui account import` path on a bundle the scheduler wrote. |
+
+## Gates
+
+| Gate | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | clean |
+| `cargo clippy --workspace --all-targets -- -D warnings` | clean |
+| `cargo test -p eggui-server --bin eggui -- --test-threads=4` | 1,431 passed, 0 failed, 10 ignored |
+| `cargo test -p eggui-control --lib` | 57 passed, 0 failed |
+| `EGGUI_TEST_POSTGRES=postgres://localhost/eggui_test cargo test -p eggui-control --lib -- --test-threads=1` | 57 passed, 0 failed |
+| `EGGUI_TEST_S3=1 EGGUI_TEST_S3_ENDPOINT=http://127.0.0.1:9000 cargo test -p eggui-server --bin eggui -- blob --test-threads=1` | 32 passed, 0 failed, against a real MinIO server |
+| The drill itself | the transcript in the table above |
+
+## Limits and omissions
+
+The drill is a local observation on one host, not a service objective.
+
+- The corpus is synthetic repeated-x content and is exceptionally compressible, so
+  the bundle is 3.5 MB for a 1-GiB account and the archive size is not
+  representative of tenant content. No high-entropy or attachment corpus was run.
+- The restore is local, same-host, local disk, with a warm page cache. It measures
+  no network transfer, no failure detection and no service restart, and it is not
+  the time to restore a service.
+- The default bundle destination is the node's own disk (`<data-dir>/backups`), so a
+  bundle protects against corruption and operator error, not against the loss of the
+  node. Point `EGGUI_BACKUP_DIR` at a shared volume when the bundle has to survive
+  the node. No shared-volume or second-host restore was measured.
+- The drill wrote 8 runs inside the loss window. The window was created by the
+  drill, so the 68,077 ms figure measures the window the drill opened, not the
+  system's behaviour under a real outage, and it does not bound the loss for an
+  account of another size or a different write rate.
+- One drill run on one host. No repeated trial, no variance figure, and no
+  release-profile capacity run for the backup kind against many accounts at once.
+- The `backup` kind was claimed by one worker on one node. The two-node case — a
+  move in flight while a backup projects, or a node lost mid-backup — was not
+  drilled.
+
+The measured RPO replaces the accepted 24-hour interval for this corpus on this
+host and is not a service objective for every account size. The 24-hour default
+remains the accepted interval ADR-0049 names.
+
+## What was not done
+
+No automatic failover, no WAL shipping, no Postgres content store and no second
+writer ship with this work, and none of them is in scope. The content schema did not
+move. The interval ceiling was not raised: 24 hours is the accepted value, and
+raising it takes an owner decision.
+
+## Follow-on work
+
+Nothing from this plan is outstanding. The measured RPO and RTO above are the
+baseline a later scale line can compare against; a shared-volume or second-host
+restore, and a drill against high-entropy content, are the measurements the limits
+above name and are not claimed here.
