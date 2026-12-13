@@ -28,18 +28,20 @@ bundle, no export and no log line.
 **2. The scheduled job** (`crates/eggui-server/src/scheduled_backup.rs`). A sixth
 work kind, `backup`, in the H013 queue. `project_due_backups` enqueues an account
 when its own interval has elapsed — an account that was never backed up is due
-immediately — and the projection is scoped to the node that runs it, so a
-deployment that does not claim the `backup` kind is never left with due work
-nobody claims. The handler writes the bundle through
+immediately — and the projection is scoped to the node that runs it and to the
+kinds its worker claims, so a deployment that does not claim the `backup` kind
+enqueues nothing. The handler writes the bundle through
 `account_move::write_account_bundle`, the same writer the operator's
 `eggui backup --account` uses, so a scheduled bundle and a hand-written bundle are
 the same bytes with the same manifest and one restore path serves both. The bundle
 is written to a temporary path and published by a rename, so a half-written bundle
 is never visible as a restore point, and the freshness time moves only after the
 bundle is written and verified: a failed backup advances neither the bundle nor
-the time. A failure is recorded on the queue item with the reason and re-arms the
-item one full interval later rather than the queue's generic short backoff, which
-would contradict the interval the operator set.
+the time. A failed export is recorded on the queue item with the reason and
+re-arms the item one full interval later rather than the queue's generic short
+backoff, which would contradict the interval the operator set. The interval read
+and the freshness write return an error and take that backoff; the corrective
+pass below records it as an open finding.
 
 **3. The monitoring** (`crates/eggui-server/src/backup_freshness.rs`,
 `crates/eggui-server/src/hosting.rs`). Staleness is judged per account against its
@@ -86,6 +88,52 @@ generation.")`. The harness now writes a terminal `Completed` event, so each see
 message is a complete run and the same conversation can be written to repeatedly.
 This was a defect in the drill harness, which lives under `target/` and is not
 product code.
+
+## Corrective pass: two availability defects the audit found
+
+An audit of `9345198` after closure found two defects that the gates and the drill
+did not reach. Both are fixed in `18cda63`, and each has a gate of its own.
+
+**D. The projection queued work that no worker may claim.** `project_due_backups`
+took no kinds, and `run_worker` spawned it whatever `--kinds` the worker was given.
+A worker started with the kinds an existing installation already had
+(`tasks,bots,memory,library,coding`) therefore armed every due account on its node,
+nothing claimed those items, and `worker_fleet::readiness` — which took the oldest
+queued item across every kind and every node — reported the queue stalled five
+minutes later, so `GET /api/v1/readyz` answered 503 for the whole installation.
+The claim above that a deployment which does not claim the `backup` kind is never
+left with due work nobody claims was true only for `serve --no-workers`. The
+projection now takes the worker's kinds and enqueues nothing when the worker does
+not claim `backup`; `a_worker_without_the_backup_kind_queues_no_backup` fails when
+the guard is removed.
+
+**E. The first sweep tripped the stall rule even with the kind claimed.** The
+projection arms up to 256 accounts at once with a due time in the past — an account
+last backed up two days ago on a one-day interval is armed a day overdue — and
+draining that backlog takes far longer than the five-minute window: four workers at
+68.7 s per 1 GiB account drain about 17 accounts in five minutes. Readiness counted
+that backlog as a stall from the first second of the sweep and stayed 503 until it
+drained, for as long as 73 minutes on 256 drill-sized accounts. The rule now judges
+each kind: a kind whose oldest due item is more than five minutes overdue **and that
+holds no leased item** is stalled. A kind a worker is draining is progress rather
+than a stall, and a kind whose worker died still turns readiness red once its
+leases expire. `worker_fleet_readiness_is_not_stalled_by_a_drained_backlog` fails
+when the leased-item condition is removed.
+
+Three smaller findings are follow-on here and are not claims of the closure:
+
+- `run_account_backup` returns `Err` when the interval read or the freshness write
+  fails, and the fleet answers `Err` with the queue's 1 s–1 h backoff. A bundle
+  whose freshness write failed once is therefore re-exported up to four more times
+  within minutes instead of one interval later.
+- A stored interval below the floor is clamped up to 1,000 ms rather than to the
+  24-hour default, so a hand-written `0` asks for one backup per second, the rate
+  the floor exists to prevent. A stored value that does not parse does fall back to
+  the default.
+- The guide's sentence says the snapshot is a consistent image of the account. The
+  database is; the tree is not, because `export_account` copies the tree before it
+  takes the snapshot, so an attachment written in between is referenced by the
+  restored database and absent from the bundle.
 
 ## What was measured
 
@@ -177,11 +225,16 @@ and the restore does not.
 | --- | --- |
 | `cargo fmt --all -- --check` | clean |
 | `cargo clippy --workspace --all-targets -- -D warnings` | clean |
-| `cargo test -p eggui-server --bin eggui -- --test-threads=4` | 1,431 passed, 0 failed, 10 ignored |
+| `cargo test -p eggui-server --bin eggui -- --test-threads=4` | 1,433 passed, 0 failed, 10 ignored (1,431 before the corrective pass below) |
 | `cargo test -p eggui-control --lib` | 57 passed, 0 failed |
 | `EGGUI_TEST_POSTGRES=postgres://localhost/eggui_test cargo test -p eggui-control --lib -- --test-threads=1` | 57 passed, 0 failed |
 | `EGGUI_TEST_S3=1 EGGUI_TEST_S3_ENDPOINT=http://127.0.0.1:9000 cargo test -p eggui-server --bin eggui -- blob --test-threads=1` | 32 passed, 0 failed, against a real MinIO server |
 | The drill itself | the transcript in the table above |
+
+Every row above was re-run on `18cda63` after the corrective pass: fmt and clippy
+are clean again and the server suite is 1,433 passed, because the two new gates
+join it. The control and MinIO rows were not re-run there: no change reaches
+`eggui-control` or the blob store.
 
 ## Limits and omissions
 
