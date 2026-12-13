@@ -92,7 +92,8 @@ product code.
 ## Corrective pass: two availability defects the audit found
 
 An audit of `9345198` after closure found two defects that the gates and the drill
-did not reach. Both are fixed in `18cda63`, and each has a gate of its own.
+did not reach. Both are fixed in `18cda63` and `59d05ba`, and each has a gate of
+its own.
 
 **D. The projection queued work that no worker may claim.** `project_due_backups`
 took no kinds, and `run_worker` spawned it whatever `--kinds` the worker was given.
@@ -115,10 +116,12 @@ draining that backlog takes far longer than the five-minute window: four workers
 that backlog as a stall from the first second of the sweep and stayed 503 until it
 drained, for as long as 73 minutes on 256 drill-sized accounts. The rule now judges
 each kind: a kind whose oldest due item is more than five minutes overdue **and that
-holds no leased item** is stalled. A kind a worker is draining is progress rather
-than a stall, and a kind whose worker died still turns readiness red once its
-leases expire. `worker_fleet_readiness_is_not_stalled_by_a_drained_backlog` fails
-when the leased-item condition is removed.
+holds no unexpired lease** is stalled. A kind a worker is draining is progress
+rather than a stall, and a kind whose worker died still turns readiness red once
+its last lease expires: the claim path reclaims an expired item only for a worker
+that asks for its kind, so counting the stale rows as a drain would hide the stall
+readiness exists to report. `worker_fleet_readiness_is_not_stalled_by_a_drained_backlog`
+fails when the lease is counted without its expiry.
 
 Three smaller findings are follow-on here and are not claims of the closure:
 
@@ -231,7 +234,7 @@ and the restore does not.
 | `EGGUI_TEST_S3=1 EGGUI_TEST_S3_ENDPOINT=http://127.0.0.1:9000 cargo test -p eggui-server --bin eggui -- blob --test-threads=1` | 32 passed, 0 failed, against a real MinIO server |
 | The drill itself | the transcript in the table above |
 
-Every row above was re-run on `18cda63` after the corrective pass: fmt and clippy
+Every row above was re-run on `59d05ba` after the corrective pass: fmt and clippy
 are clean again and the server suite is 1,433 passed, because the two new gates
 join it. The control and MinIO rows were not re-run there: no change reaches
 `eggui-control` or the blob store.
