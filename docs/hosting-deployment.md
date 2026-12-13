@@ -342,12 +342,15 @@ lease, and through the same export path the operator's backup command uses, so
 one bundle writer and one restore path serve both. The backup is a queue kind,
 so the worker process claims it: an installation that runs only `eggui serve`
 has no claimant, and its accounts stay stale and are counted as such in
-readiness. The remedy is a worker on the node that owns the account. The bundle is written to a
-temporary path and published by a rename, so a half-written bundle is never
-visible as a restore point, and the freshness time moves only after the bundle
-is written and verified: a failed backup advances neither the bundle nor the
-time. The next attempt is one interval away, and the reason stays on the queue
-item.
+readiness. A worker started without the `backup` kind enqueues nothing either,
+because the projection enqueues only the kinds its worker claims, so an upgrade
+that adds this build keeps the queue empty until the kind is added. The remedy
+is a worker with the kind on the node that owns the account. The bundle is
+written to a temporary path and published by a rename, so a half-written bundle
+is never visible as a restore point, and the freshness time moves only after
+the bundle is written and verified: a failed backup advances neither the bundle
+nor the time. The next attempt is one interval away, and the reason stays on the
+queue item.
 
 A bundle carries the account tree and a manifest of every file with its
 SHA-256. It never carries the account database's write-ahead log or its
