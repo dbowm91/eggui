@@ -37,11 +37,15 @@ resumable migration and the byte-less backup) and **H015 is closed**
 (2026-12-12, with a closure record: the evidence note is delivered and the owner accepted
 ADR-0049 the same day, so option C is the supported default and the per-account backup
 interval is a setable value, with 24 hours as the default and the interval ADR-0049 accepts for hosted
-accounts) and **H016 is closed** (2026-12-13, with a closure record: the setable
-per-account interval with a 24-hour default, the scheduled backup that writes the
-account's bundle through the existing export path, per-account staleness with the
-stale count in readiness, and a real drill that restored a 1-GiB bundle into a second
-directory and measured the RPO, the RTO and the exact loss). No capacity figure in that review is
+accounts) and **H016 is conditionally closed** (2026-12-13, with a closure record:
+the setable per-account interval with a 24-hour default, the scheduled backup that
+writes the account's bundle through the existing export path, per-account staleness
+with the stale count in readiness, and a real drill that restored a 1-GiB bundle into
+a second directory and measured the RPO, the RTO and the exact loss; three follow-on
+findings remain — a failed backup takes the queue's short backoff instead of its own
+interval, a stored out-of-range interval is held to a bound rather than to the
+default, and the guide's "consistent image of the account" is true of the database
+and not of the tree — and no corrective plan is drafted yet). No capacity figure in that review is
 measured; H006 exists to replace it.
 
 Baseline `7c58094` plus the uncommitted Integration M019 working tree.

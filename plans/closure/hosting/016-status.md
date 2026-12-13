@@ -1,10 +1,18 @@
-# H016 — implementation status: scheduled per-account backups and the RPO drill are closed
+# H016 — implementation status: scheduled per-account backups and the RPO drill are conditionally closed
 
-Status: **closed**, 2026-12-13. Implementation commit: `9345198`. Every acceptance
+Status: **conditionally closed**, 2026-12-13. Implementation commit: `9345198`. Every acceptance
 item is proved by a gate that runs the shipped code; the drill ran against a real
 account on a real node and restored a real bundle into a second directory. The control-plane schema did not move: the
 interval rides the existing server-settings table, so no migration and no content
 schema change ship with this work.
+
+The recommendation is conditional on three follow-on findings recorded below. They
+are defects in shipped behaviour that the audit found after the gates above had
+run: a failed backup takes the queue's short backoff instead of its own interval, a
+stored interval outside the accepted range is held to a bound rather than to the
+default, and the guide's "consistent image of the account" is true of the database
+and not of the tree. No corrective plan is drafted yet. Until one is, this
+milestone is not closed.
 
 Related: [H016 plan](../../implementation/hosting/016-scheduled-per-account-backups-and-rpo.md),
 [ADR-0049](../../adrs/ADR-0049-content-plane-ha.md), [H015 closure record](015-status.md),
@@ -123,7 +131,8 @@ that asks for its kind, so counting the stale rows as a drain would hide the sta
 readiness exists to report. `worker_fleet_readiness_is_not_stalled_by_a_drained_backlog`
 fails when the lease is counted without its expiry.
 
-Three smaller findings are follow-on here and are not claims of the closure:
+Three smaller findings are follow-on here, and the recommendation above is
+conditional on them:
 
 - `run_account_backup` returns `Err` when the interval read or the freshness write
   fails, and the fleet answers `Err` with the queue's 1 s–1 h backoff. A bundle
@@ -137,6 +146,17 @@ Three smaller findings are follow-on here and are not claims of the closure:
   database is; the tree is not, because `export_account` copies the tree before it
   takes the snapshot, so an attachment written in between is referenced by the
   restored database and absent from the bundle.
+
+Reading the code for this status corrected two of those sentences. 1,000 ms is
+`MIN_BACKUP_INTERVAL_MS` and the shortest interval the route accepts, so a stored
+`0` is held to the fastest accepted interval, and what a one-second interval
+produces is back-to-back backups rather than one per second: the worker polls once
+a second and an export takes as long as it takes. And `account export` does
+quiesce the account, because `begin_move` runs before the export reads anything
+and the router answers 503 while the move is in flight, so the third finding is
+about `eggui backup --account` and the scheduled job, which run against a live
+account, and about the guide's sentence in the per-account section rather than the
+one in the move section.
 
 ## What was measured
 
@@ -276,7 +296,15 @@ raising it takes an owner decision.
 
 ## Follow-on work
 
-Nothing from this plan is outstanding. The measured RPO and RTO above are the
+Three findings are outstanding, and they are the condition on the status above:
+the short backoff a failed backup takes, the bound a stored out-of-range interval
+is held to, and the guide's sentence about a consistent image. Closing each one
+needs a change, a gate that fails without it, and the corrected sentence. None of
+the gates in this record exercises the two error paths, and the clamp test asserts
+the clamp as designed, so none of them would fail today. A corrective plan is not
+drafted yet.
+
+Everything else in this plan is done. The measured RPO and RTO above are the
 baseline a later scale line can compare against; a shared-volume or second-host
 restore, and a drill against high-entropy content, are the measurements the limits
 above name and are not claimed here.
