@@ -124,6 +124,43 @@ that lands in between is inside the bundle by neither measure. The same distinct
 bounds the window: the drill can say the loss window was at most 69,430 ms, and
 cannot narrow it further without instrumenting the export itself.
 
+## How the drill was run
+
+The harness is disposable and lives under `target/h016-drill`; it is not product
+code and it is not committed, exactly as the H015 spike's harness was not. The
+commands below are the drill, and the transcript is `target/h016-drill-run/drill.log`.
+
+```sh
+# 1. the installation starts and seeds its first account; the web node runs no
+#    worker of its own, so the worker below is the only claimant
+target/release/eggui serve --data-dir DATA --config-dir CONFIG \
+  --bind 127.0.0.1:8791 --role single --node-id node-a --no-workers
+
+# 2. the corpus: 588 runs of 900 KB over 256 conversations, each run finished by a
+#    terminal event
+target/release/h016-drill seed --data-dir DATA --account ACCOUNT \
+  --messages 588 --bytes 900000 --label corpus --conversations 256
+
+# 3. the scheduled backup runs on the node that owns the account
+EGGUI_BACKUP_DIR=BACKUPS target/release/eggui worker --node-id node-a \
+  --kinds backup --data-dir DATA --config-dir CONFIG
+
+# 4. the loss: eight more runs, written after the bundle was taken
+target/release/h016-drill seed --data-dir DATA --account ACCOUNT \
+  --messages 8 --bytes 900000 --label loss --conversation CONVERSATION
+
+# 5. the server stops, and the bundle is restored into a second directory
+target/release/eggui account import --bundle BUNDLE --account ACCOUNT \
+  --data-dir RESTORE --config-dir CONFIG
+
+# 6. the exact loss, measured by identity rather than by timestamp
+target/release/h016-drill diff --source-dir DATA --restored-dir RESTORE --account ACCOUNT
+```
+
+The `diff` compares the message identifiers and the `(run_id, sequence)` event
+identities of the two databases, and reports how many identities the source holds
+and the restore does not.
+
 ## Acceptance items
 
 | # | Acceptance item | State |
