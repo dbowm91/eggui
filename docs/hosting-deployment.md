@@ -357,7 +357,14 @@ SHA-256. It never carries the account database's write-ahead log or its
 shared-memory index: those belong to the live database, and a stale log
 recovered over a newer snapshot reverts the pages it holds. The snapshot
 itself is taken through the SQLite backup API, so it is a consistent image of
-the account whatever the live database was doing at the time.
+the account database whatever the live database was doing at the time. The
+tree is copied before the snapshot is taken, so the two are not one image: a
+file written between the copy and the snapshot is absent from the bundle, and
+a file deleted between them is in the bundle and referenced by nothing. A
+restored database can therefore reference bytes the bundle does not carry.
+`account export` marks the account moving and answers its requests with 503,
+so a move's export cannot hit that window; `eggui backup --account` and the
+scheduled job take no such step.
 
 The bundles are written under `EGGUI_BACKUP_DIR`, which defaults to
 `<data-dir>/backups`. The default lives on the node's own disk, so it protects

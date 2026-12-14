@@ -191,6 +191,13 @@ impl From<ControlError> for MoveError {
 /// The bundle is a gzipped tar holding the account directory and a manifest
 /// of every file with its SHA-256. The export is refused when the account
 /// has no directory.
+///
+/// The snapshot is a consistent image of the account database, not of the
+/// account: the tree is copied before the snapshot is taken, so a file written
+/// between the two is absent from the bundle and a file deleted between them
+/// is referenced by nothing. A restored database can therefore reference bytes
+/// the bundle does not carry. A caller that needs one image of the whole
+/// account quiesces it first.
 pub async fn export_account(
     control: &ControlStore,
     data_dir: &Path,
