@@ -351,6 +351,60 @@ struct AccountFixture {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ServerRateLimits {
+    account_requests_per_minute: u32,
+    account_burst: u32,
+    address_requests_per_minute: u32,
+    address_burst: u32,
+    _max_sse_streams_per_account: usize,
+}
+
+impl ServerRateLimits {
+    fn from_settings(settings: &Value) -> io::Result<Self> {
+        fn read_u32(settings: &Value, key: &str) -> io::Result<u32> {
+            settings
+                .get(key)
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or_else(|| invalid_input(&format!("admin server settings missing valid {key}")))
+        }
+
+        let max_sse_streams_per_account = settings
+            .get("max_sse_streams_per_account")
+            .and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or_else(|| {
+                invalid_input("admin server settings missing valid max_sse_streams_per_account")
+            })?;
+        Ok(Self {
+            account_requests_per_minute: read_u32(settings, "account_requests_per_minute")?,
+            account_burst: read_u32(settings, "account_burst")?,
+            address_requests_per_minute: read_u32(settings, "address_requests_per_minute")?,
+            address_burst: read_u32(settings, "address_burst")?,
+            _max_sse_streams_per_account: max_sse_streams_per_account,
+        })
+    }
+
+    fn restore_request_budgets(self) -> Value {
+        json!({
+            "account_requests_per_minute": self.account_requests_per_minute,
+            "account_burst": self.account_burst,
+            "address_requests_per_minute": self.address_requests_per_minute,
+            "address_burst": self.address_burst
+        })
+    }
+}
+
+fn fixture_setup_budget_payload() -> Value {
+    json!({
+        "account_requests_per_minute": 60000,
+        "account_burst": 10000,
+        "address_requests_per_minute": 60000,
+        "address_burst": 10000
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ServerRole {
     Single,
     Content,
@@ -1066,6 +1120,45 @@ impl ApiClient {
         Ok(response.json().await?)
     }
 
+    async fn setup_json(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        expected: StatusCode,
+    ) -> Result<Value, BenchError> {
+        let response = self
+            .send_setup_with_retry(|| {
+                let mut request = self.request(method.clone(), path);
+                if let Some(body) = body.clone() {
+                    request = request.json(&body);
+                }
+                request
+            })
+            .await?;
+        let response = expect_status(response, expected).await?;
+        Ok(response.json().await?)
+    }
+
+    async fn send_setup_with_retry(
+        &self,
+        mut build_request: impl FnMut() -> reqwest::RequestBuilder,
+    ) -> Result<HttpResponse, BenchError> {
+        for attempt in 0..MAX_SETUP_ATTEMPTS {
+            let response = build_request().send().await?;
+            self.capture_cookie(response.headers());
+            if response.status() != StatusCode::TOO_MANY_REQUESTS
+                || attempt + 1 == MAX_SETUP_ATTEMPTS
+            {
+                return Ok(response);
+            }
+            let delay = setup_retry_delay(response.headers());
+            drop(response);
+            tokio::time::sleep(delay).await;
+        }
+        Err(io::Error::other("setup request retry loop ended unexpectedly").into())
+    }
+
     async fn text(&self, path: &str, expected: StatusCode) -> Result<String, BenchError> {
         let response = self.send_json(Method::GET, path, None).await?;
         Ok(expect_status(response, expected).await?.text().await?)
@@ -1083,11 +1176,12 @@ impl ApiClient {
 
     async fn upload_attachment(&self, filename: &str, body: Vec<u8>) -> Result<Value, BenchError> {
         let response = self
-            .request(Method::POST, "/api/v1/attachments")
-            .header(header::CONTENT_TYPE, "application/octet-stream")
-            .header("x-eggui-filename", filename)
-            .body(body)
-            .send()
+            .send_setup_with_retry(|| {
+                self.request(Method::POST, "/api/v1/attachments")
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header("x-eggui-filename", filename)
+                    .body(body.clone())
+            })
             .await?;
         let response = expect_status(response, StatusCode::CREATED).await?;
         Ok(response.json().await?)
@@ -1152,6 +1246,16 @@ async fn scrape_metrics_once(admin: &ApiClient) -> bool {
     )
 }
 
+fn setup_retry_delay(headers: &HeaderMap) -> Duration {
+    let seconds = headers
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(1)
+        .clamp(1, MAX_SETUP_RETRY_AFTER_SECS);
+    Duration::from_secs(seconds)
+}
+
 async fn expect_status(
     response: HttpResponse,
     expected: StatusCode,
@@ -1169,6 +1273,8 @@ async fn expect_status(
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const CORPUS_CHUNK_BYTES: usize = 24 * 1024 * 1024;
+const MAX_SETUP_ATTEMPTS: usize = 5;
+const MAX_SETUP_RETRY_AFTER_SECS: u64 = 5;
 const FIXTURE_CONCURRENCY: usize = 8;
 const MAX_PROBE_IN_FLIGHT: usize = 256;
 const BENCH_NODE_ID: &str = "eggui-bench-node";
@@ -1671,6 +1777,25 @@ fn make_run_metadata(
     }
 }
 
+async fn patch_server_rate_limits(
+    admin: &ApiClient,
+    payload: Value,
+    action: &str,
+) -> Result<(), BenchError> {
+    if let Err(error) = admin
+        .setup_json(
+            Method::PATCH,
+            "/api/v1/admin/server",
+            Some(payload),
+            StatusCode::OK,
+        )
+        .await
+    {
+        return Err(io::Error::other(format!("failed to {action}: {error}")).into());
+    }
+    Ok(())
+}
+
 async fn run_benchmark(options: Options) -> Result<(), BenchError> {
     let server_binary = sibling_server_binary()?;
     let scratch = Scratch::create()?;
@@ -1714,7 +1839,7 @@ async fn run_benchmark(options: Options) -> Result<(), BenchError> {
     }
     let admin = ApiClient::new(provisioner_base.clone())?;
     admin
-        .json(
+        .setup_json(
             Method::POST,
             "/api/v1/auth/login",
             Some(json!({ "username": "admin", "password": ADMIN_PASSWORD })),
@@ -1723,42 +1848,83 @@ async fn run_benchmark(options: Options) -> Result<(), BenchError> {
         .await?;
     refuse_nonempty_scratch(&admin).await?;
 
+    let current_settings = admin
+        .setup_json(Method::GET, "/api/v1/admin/server", None, StatusCode::OK)
+        .await
+        .map_err(|error| {
+            io::Error::other(format!(
+                "failed to read original admin server settings: {error}"
+            ))
+        })?;
+    let original_limits = ServerRateLimits::from_settings(&current_settings).map_err(|error| {
+        io::Error::other(format!(
+            "failed to capture original admin request budgets: {error}"
+        ))
+    })?;
+    patch_server_rate_limits(
+        &admin,
+        fixture_setup_budget_payload(),
+        "raise admin request budgets for fixture setup",
+    )
+    .await?;
+
     let tag = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos()
         % 100_000_000;
-    let fixture = create_accounts(
+    let fixture_setup: Result<(AccountFixture, Vec<String>, Option<CorpusFixture>), BenchError> =
+        async {
+            let fixture = create_accounts(
+                &admin,
+                options.stored_accounts,
+                options.active_accounts,
+                tag,
+                options.topology == Topology::Router,
+                BENCH_NODE_ID,
+            )
+            .await?;
+            let mut connections = Vec::new();
+            if let Some(mock) = mock.as_ref()
+                && options.scenario.has_runs()
+            {
+                let mock_base = format!("http://{}/v1", mock.address());
+                for user in &fixture.active_users {
+                    login_user(user).await?;
+                    connections.push(create_connection(&user.api, &mock_base).await?);
+                }
+            } else {
+                for user in &fixture.active_users {
+                    login_user(user).await?;
+                }
+            }
+            let corpus = if options.corpus_bytes > 0 {
+                let user = fixture.active_users.first().ok_or_else(|| {
+                    invalid_input("a corpus requires at least one active account")
+                })?;
+                Some(create_corpus(&user.api, options.corpus_bytes).await?)
+            } else {
+                None
+            };
+            Ok((fixture, connections, corpus))
+        }
+        .await;
+    let restore_result = patch_server_rate_limits(
         &admin,
-        options.stored_accounts,
-        options.active_accounts,
-        tag,
-        options.topology == Topology::Router,
-        BENCH_NODE_ID,
+        original_limits.restore_request_budgets(),
+        "restore original admin request budgets before benchmark measurement",
     )
-    .await?;
-    let mut connections = Vec::new();
-    if let Some(mock) = mock.as_ref()
-        && options.scenario.has_runs()
-    {
-        let mock_base = format!("http://{}/v1", mock.address());
-        for user in &fixture.active_users {
-            login_user(user).await?;
-            connections.push(create_connection(&user.api, &mock_base).await?);
+    .await;
+    let (fixture, connections, corpus) = match (fixture_setup, restore_result) {
+        (Ok(fixture_setup), Ok(())) => fixture_setup,
+        (Err(setup_error), Ok(())) => return Err(setup_error),
+        (Ok(_), Err(restore_error)) => return Err(restore_error),
+        (Err(setup_error), Err(restore_error)) => {
+            return Err(io::Error::other(format!(
+                "fixture setup failed: {setup_error}; additionally, {restore_error}"
+            ))
+            .into());
         }
-    } else {
-        for user in &fixture.active_users {
-            login_user(user).await?;
-        }
-    }
-    let corpus = if options.corpus_bytes > 0 {
-        let user = fixture
-            .active_users
-            .first()
-            .ok_or_else(|| invalid_input("a corpus requires at least one active account"))?;
-        Some(create_corpus(&user.api, options.corpus_bytes).await?)
-    } else {
-        None
     };
 
     let mut final_base = provisioner_base.clone();
@@ -2054,7 +2220,7 @@ async fn stop_server(child: &mut Child) {
 
 async fn refuse_nonempty_scratch(admin: &ApiClient) -> Result<(), BenchError> {
     let accounts = admin
-        .json(Method::GET, "/api/v1/admin/accounts", None, StatusCode::OK)
+        .setup_json(Method::GET, "/api/v1/admin/accounts", None, StatusCode::OK)
         .await?;
     let Some(accounts) = accounts.get("accounts").and_then(Value::as_array) else {
         return Err(io::Error::other("account list response had no accounts array").into());
@@ -2089,7 +2255,7 @@ async fn create_accounts(
             let node_id = node_id.to_owned();
             tasks.spawn(async move {
                 let response = admin
-                    .json(
+                    .setup_json(
                         Method::POST,
                         "/api/v1/admin/accounts",
                         Some(json!({
@@ -2109,7 +2275,7 @@ async fn create_accounts(
                     .to_owned();
                 if place_accounts {
                     admin
-                        .json(
+                        .setup_json(
                             Method::POST,
                             &format!("/api/v1/admin/accounts/{account_id}/placement"),
                             Some(json!({ "node_id": node_id, "expected_generation": null })),
@@ -2142,7 +2308,7 @@ async fn create_accounts(
 async fn login_user(user: &BenchUser) -> Result<(), BenchError> {
     let session = user
         .api
-        .json(
+        .setup_json(
             Method::POST,
             "/api/v1/auth/login",
             Some(json!({
@@ -2154,7 +2320,7 @@ async fn login_user(user: &BenchUser) -> Result<(), BenchError> {
         .await?;
     if session["account"]["must_change_password"] == true {
         user.api
-            .json(
+            .setup_json(
                 Method::POST,
                 "/api/v1/auth/password",
                 Some(json!({
@@ -2170,7 +2336,7 @@ async fn login_user(user: &BenchUser) -> Result<(), BenchError> {
 
 async fn create_connection(api: &ApiClient, base_url: &str) -> Result<String, BenchError> {
     let connection = api
-        .json(
+        .setup_json(
             Method::POST,
             "/api/v1/connections",
             Some(json!({
@@ -2733,6 +2899,66 @@ mod tests {
         assert_eq!(value["latency_ms"]["p50"], 2.0);
         assert_eq!(value["latency_ms"]["p95"], 4.0);
         assert_eq!(value["latency_ms"]["p99"], 4.0);
+    }
+
+    #[test]
+    fn fixture_budget_payload_uses_maxima_and_restores_saved_limits() {
+        let original = ServerRateLimits::from_settings(&json!({
+            "account_requests_per_minute": 1200,
+            "account_burst": 90,
+            "address_requests_per_minute": 1800,
+            "address_burst": 100,
+            "max_sse_streams_per_account": 12
+        }))
+        .unwrap();
+        assert_eq!(original._max_sse_streams_per_account, 12);
+        assert_eq!(
+            fixture_setup_budget_payload(),
+            json!({
+                "account_requests_per_minute": 60000,
+                "account_burst": 10000,
+                "address_requests_per_minute": 60000,
+                "address_burst": 10000
+            })
+        );
+        assert_eq!(
+            original.restore_request_budgets(),
+            json!({
+                "account_requests_per_minute": 1200,
+                "account_burst": 90,
+                "address_requests_per_minute": 1800,
+                "address_burst": 100
+            })
+        );
+        assert!(
+            ServerRateLimits::from_settings(&json!({
+                "account_requests_per_minute": 1200
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn setup_retry_after_is_numeric_and_bounded() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "retry-after",
+            reqwest::header::HeaderValue::from_static("3"),
+        );
+        assert_eq!(setup_retry_delay(&headers), Duration::from_secs(3));
+        headers.insert(
+            "retry-after",
+            reqwest::header::HeaderValue::from_static("99"),
+        );
+        assert_eq!(
+            setup_retry_delay(&headers),
+            Duration::from_secs(MAX_SETUP_RETRY_AFTER_SECS)
+        );
+        headers.insert(
+            "retry-after",
+            reqwest::header::HeaderValue::from_static("unknown"),
+        );
+        assert_eq!(setup_retry_delay(&headers), Duration::from_secs(1));
     }
 
     #[test]
