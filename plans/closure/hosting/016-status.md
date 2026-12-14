@@ -1,19 +1,19 @@
-# H016 — implementation status: scheduled per-account backups and the RPO drill are conditionally closed
+# H016 — implementation status: scheduled per-account backups and the RPO drill are closed
 
-Status: **conditionally closed**, 2026-12-13. Implementation commit: `9345198`. Every acceptance
+Status: **closed**, 2026-12-14. Implementation commit: `9345198`. Every acceptance
 item is proved by a gate that runs the shipped code; the drill ran against a real
 account on a real node and restored a real bundle into a second directory. The control-plane schema did not move: the
 interval rides the existing server-settings table, so no migration and no content
 schema change ship with this work.
 
-The recommendation is conditional on three follow-on findings recorded below. They
-are defects in shipped behaviour that the audit found after the gates above had
-run: a failed backup takes the queue's short backoff instead of its own interval, a
-stored interval outside the accepted range is held to a bound rather than to the
-default, and the guide's "consistent image of the account" is true of the database
-and not of the tree. The corrective plan is
-[H017](../../implementation/hosting/017-h016-corrective-backup-retry-and-export-truth.md), drafted on 2026-12-14 and `ready`. Until it closes, this
-milestone is not closed.
+The condition that made this record conditional is discharged. The three follow-on
+findings the audit found after the gates above ran are closed by
+[H017](../../implementation/hosting/017-h016-corrective-backup-retry-and-export-truth.md) and its [closure record](017-status.md), which changed no
+acceptance item in this record: a failed backup took the queue's short backoff
+instead of its own interval, a stored interval outside the accepted range was held
+to a bound rather than to the default, and the guide claimed the account was
+consistent rather than the database. The findings below are kept as the audit
+recorded them.
 
 Related: [H016 plan](../../implementation/hosting/016-scheduled-per-account-backups-and-rpo.md),
 [ADR-0049](../../adrs/ADR-0049-content-plane-ha.md), [H015 closure record](015-status.md),
@@ -297,19 +297,17 @@ raising it takes an owner decision.
 
 ## Follow-on work
 
-Three findings are outstanding, and they are the condition on the status above:
-the short backoff a failed backup takes, the bound a stored out-of-range interval
-is held to, and the guide's sentence about a consistent image. Closing each one
-needs a change, a gate that fails without it, and the corrected sentence. None of
-the gates in this record exercises the two error paths, and the clamp test asserts
-the clamp as designed, so none of them would fail today. The corrective plan is
-[H017](../../implementation/hosting/017-h016-corrective-backup-retry-and-export-truth.md), drafted on 2026-12-14 and `ready`: a failed backup retries on
-its own interval, a stored interval outside the accepted range is the default, and
-the guide says what the export copies. Its freshness-write gate holds a write
-transaction on a second connection, so the interval read still succeeds while the
-freshness write fails: the control database is in WAL mode, and that is the ordering
-the gate needs. It replaced the failpoint the plan first named, because a
-`#[cfg(test)]` switch in `eggui-control` is not compiled into the server's tests.
+The three findings above are closed by
+[H017](../../implementation/hosting/017-h016-corrective-backup-retry-and-export-truth.md) and its [closure record](017-status.md): a failed backup now
+retries on its own interval, a stored interval outside the accepted range is the
+default rather than the nearest bound, and the guide and `export_account`'s doc say
+the snapshot is a consistent image of the database rather than of the account. The
+017 record carries the two gates, their negative proofs and the migration impact, and
+this record's acceptance items did not move.
+
+A bundle that is complete for a `local` account under a live backup, and the
+attachment barrier or repair pass that would provide it, are the next step in this
+line and are not started.
 
 Everything else in this plan is done. The measured RPO and RTO above are the
 baseline a later scale line can compare against; a shared-volume or second-host

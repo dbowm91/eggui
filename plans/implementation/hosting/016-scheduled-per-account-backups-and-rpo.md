@@ -1,11 +1,13 @@
 # H016 — Scheduled per-account backups and the RPO drill
 
-Status: **conditionally closed** (2026-12-13). [ADR-0049](../../adrs/ADR-0049-content-plane-ha.md) was
+Status: **closed** (2026-12-14). [ADR-0049](../../adrs/ADR-0049-content-plane-ha.md) was
 accepted by owner decision on 2026-12-12, and H011, H012 and H013 are closed, so every
 hard dependency holds. The implementation and the drill shipped together; the
 [closure record](../../closure/hosting/016-status.md) carries the measured RPO, the
-measured RTO and the exact loss. The recommendation is conditional: that record
-holds three follow-on findings open, and [H017](017-h016-corrective-backup-retry-and-export-truth.md) is drafted to close them.
+measured RTO and the exact loss. The recommendation's condition is discharged:
+[H017](017-h016-corrective-backup-retry-and-export-truth.md) and its
+[closure record](../../closure/hosting/017-status.md) closed the three follow-on
+findings, and no acceptance item above changed.
 
 Source roadmap: [hosting roadmap](../../subsystems/hosting-roadmap.md).
 Decisions: [ADR-0049](../../adrs/ADR-0049-content-plane-ha.md) — option C is the supported

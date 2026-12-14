@@ -1,10 +1,11 @@
 # Hosting H017 — H016 corrective: a retry at the interval, a corrupt value at the default, and an export that says what it copies
 
-Status: **ready** (2026-12-14). Corrective to [H016](016-scheduled-per-account-backups-and-rpo.md),
-drafted from the 2026-12-13 audit of `9345198` against the H016 plan and its closure
-record. It closes the three follow-on findings that record leaves open and changes no
-acceptance item H016 already met. H016 is recorded `conditionally closed` pending this
-plan, and its closure record is annotated by this plan rather than rewritten.
+Status: **closed** (2026-12-14, with a [closure record](../../closure/hosting/017-status.md)).
+Corrective to [H016](016-scheduled-per-account-backups-and-rpo.md), drafted from the
+2026-12-13 audit of `9345198` against the H016 plan and its closure record. It closed
+the three follow-on findings that record left open and changed no acceptance item H016
+already met. H016 is recorded `closed`, its condition discharged by this plan, and its
+closure record annotates the findings rather than rewriting them.
 
 Repository baseline: `bc8cad3` (branch `feat/reconcile-agent-web-memory-20261122`,
 clean tree on 2026-12-14).
@@ -47,9 +48,10 @@ count, the bundle format or the schema.
 
 ## 2. Readiness and dependencies
 
-- **HARD:** Hosting H016 — the three findings reproduce at `9345198` and still at
-  `bc8cad3`, because no code changed after them; H016 is recorded `conditionally closed`
-  pending this plan. H012 closed (the bundle, its manifest and `export_account`); H013
+- **HARD:** Hosting H016 — the three findings reproduced at `9345198` and still at
+  `bc8cad3`, because no code changed after them; H016 was recorded `conditionally closed`
+  pending this plan, and this plan is what discharged it. H012 closed (the bundle, its
+  manifest and `export_account`); H013
   closed (the queue, the account lease and `WorkDisposition`); H014 closed (the
   content-addressed objects and the bucket backend).
 - **INTERFACE:** `run_account_backup` and `WorkDisposition`
@@ -143,7 +145,9 @@ snapshot references.
 
 ### 6.1 A failure waits one interval
 
-`run_account_backup` keeps its signature and never returns `Err`. The interval
+`run_account_backup` keeps its signature and no longer returns `Err` for a
+control-plane failure; a worker without the account registry is still an `Err`, and that
+is a misconfigured worker rather than an account failure. The interval
 lookup falls back to `DEFAULT_BACKUP_INTERVAL_MS` when it fails, and both control-plane
 failure arms return `Ok(WorkDisposition::Fail { error, retry_at_ms: now + interval })`, so
 the fleet's `Fail` branch re-arms the item at that instant with attempts reset and the

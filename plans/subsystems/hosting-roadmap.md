@@ -37,18 +37,18 @@ resumable migration and the byte-less backup) and **H015 is closed**
 (2026-12-12, with a closure record: the evidence note is delivered and the owner accepted
 ADR-0049 the same day, so option C is the supported default and the per-account backup
 interval is a setable value, with 24 hours as the default and the interval ADR-0049 accepts for hosted
-accounts) and **H016 is conditionally closed** (2026-12-13, with a closure record:
+accounts) and **H016 is closed** (2026-12-13, with a closure record:
 the setable per-account interval with a 24-hour default, the scheduled backup that
 writes the account's bundle through the existing export path, per-account staleness
 with the stale count in readiness, and a real drill that restored a 1-GiB bundle into
 a second directory and measured the RPO, the RTO and the exact loss; three follow-on
-findings remain — a failed backup takes the queue's short backoff instead of its own
-interval, a stored out-of-range interval is held to a bound rather than to the
-default, and the guide's "consistent image of the account" is true of the database
-and not of the tree — and H017 is ready to close them). No capacity figure in that review is
+findings — a failed backup took the queue's short backoff instead of its own interval,
+a stored out-of-range interval was held to a bound rather than to the default, and the
+guide's "consistent image of the account" was true of the database and not of the
+tree — were closed by H017 on 2026-12-14). No capacity figure in that review is
 measured; H006 exists to replace it.
 
-**H017 — H016 corrective: a retry at the interval, a corrupt value at the default, and an export that says what it copies** (storage operations; **ready** 2026-12-14, corrective to H016, which is conditionally closed pending it). A failed backup retries on its own interval instead of the queue's 1 s–8 s backoff, so a bundle whose freshness write failed once is not re-exported four more times within seconds. A stored interval outside the accepted range falls back to the 24-hour default instead of the nearest bound, so a hand-written `0` cannot ask for back-to-back backups. The guide and `export_account`'s doc say the snapshot is a consistent image of the database rather than of the account, because the tree is copied before it, and a live backup is not quiesced. No schema, no migration, no bundle format and no route move, so the drill's measured RPO and RTO stand. See
+**H017 — H016 corrective: a retry at the interval, a corrupt value at the default, and an export that says what it copies** (storage operations; **closed** 2026-12-14, with a closure record, corrective to H016, whose condition it discharged). A failed backup retries on its own interval instead of the queue's 1 s–8 s backoff, so a bundle whose freshness write failed once is not re-exported four more times within seconds. A stored interval outside the accepted range falls back to the 24-hour default instead of the nearest bound, so a hand-written `0` cannot ask for back-to-back backups. The guide and `export_account`'s doc say the snapshot is a consistent image of the database rather than of the account, because the tree is copied before it, and a live backup is not quiesced. No schema, no migration, no bundle format and no route move, so the drill's measured RPO and RTO stand. See
 [H017](../implementation/hosting/017-h016-corrective-backup-retry-and-export-truth.md).
 
 Baseline `7c58094` plus the uncommitted Integration M019 working tree.
