@@ -11,7 +11,8 @@ are defects in shipped behaviour that the audit found after the gates above had
 run: a failed backup takes the queue's short backoff instead of its own interval, a
 stored interval outside the accepted range is held to a bound rather than to the
 default, and the guide's "consistent image of the account" is true of the database
-and not of the tree. No corrective plan is drafted yet. Until one is, this
+and not of the tree. The corrective plan is
+[H017](../../implementation/hosting/017-h016-corrective-backup-retry-and-export-truth.md), drafted on 2026-12-14 and `ready`. Until it closes, this
 milestone is not closed.
 
 Related: [H016 plan](../../implementation/hosting/016-scheduled-per-account-backups-and-rpo.md),
@@ -301,8 +302,11 @@ the short backoff a failed backup takes, the bound a stored out-of-range interva
 is held to, and the guide's sentence about a consistent image. Closing each one
 needs a change, a gate that fails without it, and the corrected sentence. None of
 the gates in this record exercises the two error paths, and the clamp test asserts
-the clamp as designed, so none of them would fail today. A corrective plan is not
-drafted yet.
+the clamp as designed, so none of them would fail today. The corrective plan is
+[H017](../../implementation/hosting/017-h016-corrective-backup-retry-and-export-truth.md), drafted on 2026-12-14 and `ready`: a failed backup retries on
+its own interval, a stored interval outside the accepted range is the default, and
+the guide says what the export copies. It also needs a test-only failpoint, because
+the interval read and the freshness write read the same table.
 
 Everything else in this plan is done. The measured RPO and RTO above are the
 baseline a later scale line can compare against; a shared-volume or second-host

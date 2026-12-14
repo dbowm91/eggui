@@ -5,7 +5,7 @@ accepted by owner decision on 2026-12-12, and H011, H012 and H013 are closed, so
 hard dependency holds. The implementation and the drill shipped together; the
 [closure record](../../closure/hosting/016-status.md) carries the measured RPO, the
 measured RTO and the exact loss. The recommendation is conditional: that record
-holds three follow-on findings open, and no corrective plan is drafted yet.
+holds three follow-on findings open, and [H017](017-h016-corrective-backup-retry-and-export-truth.md) is drafted to close them.
 
 Source roadmap: [hosting roadmap](../../subsystems/hosting-roadmap.md).
 Decisions: [ADR-0049](../../adrs/ADR-0049-content-plane-ha.md) — option C is the supported
