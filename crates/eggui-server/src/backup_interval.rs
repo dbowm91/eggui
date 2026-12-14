@@ -56,7 +56,7 @@ pub fn interval_key(account_id: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntervalSource {
-    /// No interval is set, so the accepted default applies.
+    /// No accepted interval is set, so the default applies.
     Default,
     /// An administrator set this account's interval.
     Account,
@@ -122,10 +122,11 @@ impl IntervalRefusal {
 
 /// One account's interval, read out of a map of stored settings.
 ///
-/// A missing key is the accepted default and an unreadable value is also the
-/// default: a corrupt setting must never stop an account being backed up. A
-/// stored value outside the accepted range is held to the nearest bound, so
-/// a hand-written setting cannot lengthen an interval past the policy.
+/// A missing key is the accepted default, an unreadable value is also the
+/// default, and a stored value outside the accepted range is the default too:
+/// a corrupt setting must never stop an account being backed up, and a
+/// hand-written one must never make an account's backups run more often than
+/// the accepted default.
 pub fn interval_from_settings(
     settings: &BTreeMap<String, String>,
     account_id: &str,
@@ -134,13 +135,17 @@ pub fn interval_from_settings(
         .get(&interval_key(account_id))
         .and_then(|value| value.trim().parse::<i64>().ok());
     match stored {
-        None => BackupInterval {
+        Some(interval_ms)
+            if (MIN_BACKUP_INTERVAL_MS..=MAX_BACKUP_INTERVAL_MS).contains(&interval_ms) =>
+        {
+            BackupInterval {
+                interval_ms,
+                source: IntervalSource::Account,
+            }
+        }
+        _ => BackupInterval {
             interval_ms: DEFAULT_BACKUP_INTERVAL_MS,
             source: IntervalSource::Default,
-        },
-        Some(interval_ms) => BackupInterval {
-            interval_ms: interval_ms.clamp(MIN_BACKUP_INTERVAL_MS, MAX_BACKUP_INTERVAL_MS),
-            source: IntervalSource::Account,
         },
     }
 }
@@ -338,21 +343,21 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_interval_outside_the_accepted_range_is_held_to_the_bound() {
+    fn a_stored_interval_outside_the_accepted_range_is_the_default() {
         let mut settings = BTreeMap::new();
+        // A hand-written zero asks for one backup per worker poll. Nothing
+        // accepts it, so the account is backed up on the default instead.
+        settings.insert(interval_key("acct-a"), "0".to_owned());
+        let interval = interval_from_settings(&settings, "acct-a");
+        assert_eq!(interval.interval_ms, DEFAULT_BACKUP_INTERVAL_MS);
+        assert_eq!(interval.source, IntervalSource::Default);
         settings.insert(
-            interval_key("acct-a"),
+            interval_key("acct-b"),
             (MAX_BACKUP_INTERVAL_MS * 4).to_string(),
         );
-        assert_eq!(
-            interval_from_settings(&settings, "acct-a").interval_ms,
-            MAX_BACKUP_INTERVAL_MS
-        );
-        settings.insert(interval_key("acct-b"), "1".to_owned());
-        assert_eq!(
-            interval_from_settings(&settings, "acct-b").interval_ms,
-            MIN_BACKUP_INTERVAL_MS
-        );
+        let interval = interval_from_settings(&settings, "acct-b");
+        assert_eq!(interval.interval_ms, DEFAULT_BACKUP_INTERVAL_MS);
+        assert_eq!(interval.source, IntervalSource::Default);
     }
 
     #[tokio::test]
