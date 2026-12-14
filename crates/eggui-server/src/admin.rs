@@ -190,6 +190,7 @@ pub async fn update_account(
         if let Err(e) = outcome {
             return control_failure(&e);
         }
+        state.auth.authorization.invalidate_account(&account_id);
     }
     if let Some(password) = payload.password.as_deref() {
         let hash = match eggui_control::password::hash_password(password) {
@@ -214,6 +215,7 @@ pub async fn update_account(
         {
             return control_failure(&e);
         }
+        state.auth.authorization.invalidate_account(&account_id);
     }
     if payload.state.as_deref() == Some("disabled") {
         if let Err(e) = control
@@ -304,6 +306,7 @@ pub async fn create_role(
     {
         return control_failure(&e);
     }
+    state.auth.authorization.invalidate_all();
     (
         StatusCode::CREATED,
         Json(client_dto::AdminRoleResponse {
@@ -340,16 +343,19 @@ pub async fn update_role(
         )
         .await
     {
-        Ok(()) => match state.auth.control.list_roles().await {
-            Ok(roles) => match roles.iter().find(|r| r.id == id) {
-                Some(role) => Json(client_dto::AdminRoleResponse {
-                    role: role_dto(role),
-                })
-                .into_response(),
-                None => not_found("role_not_found", "That role does not exist."),
-            },
-            Err(e) => control_failure(&e),
-        },
+        Ok(()) => {
+            state.auth.authorization.invalidate_all();
+            match state.auth.control.list_roles().await {
+                Ok(roles) => match roles.iter().find(|r| r.id == id) {
+                    Some(role) => Json(client_dto::AdminRoleResponse {
+                        role: role_dto(role),
+                    })
+                    .into_response(),
+                    None => not_found("role_not_found", "That role does not exist."),
+                },
+                Err(e) => control_failure(&e),
+            }
+        }
         Err(e) => control_failure(&e),
     }
 }
@@ -373,14 +379,17 @@ pub async fn delete_role(
         )
         .await
     {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(client_dto::AdminRevokeResponse {
-                revoked: true,
-                revoked_count: 0,
-            }),
-        )
-            .into_response(),
+        Ok(()) => {
+            state.auth.authorization.invalidate_all();
+            (
+                StatusCode::OK,
+                Json(client_dto::AdminRevokeResponse {
+                    revoked: true,
+                    revoked_count: 0,
+                }),
+            )
+                .into_response()
+        }
         Err(e) => control_failure(&e),
     }
 }

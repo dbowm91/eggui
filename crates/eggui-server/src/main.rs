@@ -61,6 +61,7 @@ mod accounts;
 mod admin;
 mod agents;
 mod auth;
+mod authorization_cache;
 mod backup_freshness;
 // H016: the per-account backup interval and the admin route that sets it.
 mod backup_interval;
@@ -125,6 +126,7 @@ mod search_worker;
 #[cfg(test)]
 mod secret_absence;
 mod session_cache;
+mod session_touch;
 mod tools;
 #[cfg(test)]
 mod two_node;
@@ -1358,7 +1360,13 @@ async fn run_router(
             },
         ))
         .await?;
-    tracing::info!(%bound, role = options.role.as_str(), "EggUI router listening");
+    tracing::info!(
+        %bound,
+        role = options.role.as_str(),
+        control_backend = control.backend().as_str(),
+        control_pool_size = control.connection_pool_size(),
+        "EggUI router listening"
+    );
     shutdown_signal().await;
     handle.shutdown();
     handle.wait().await;
@@ -2209,7 +2217,12 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     // H005: the shutdown sequence needs the state after the router takes it.
     let shutdown_state = state.clone();
     let app = app(state);
-    tracing::info!(%bound, "EggUI listening");
+    tracing::info!(
+        %bound,
+        control_backend = control.backend().as_str(),
+        control_pool_size = control.connection_pool_size(),
+        "EggUI listening"
+    );
     let runtime = RuntimeConfig::builder()
         .bind(bound)
         .max_request_body_bytes(ATTACHMENT_REQUEST_LIMIT as u64)

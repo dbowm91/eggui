@@ -97,6 +97,7 @@ impl super::PostgresControl {
         .bind(role.updated_at_ms)
         .execute(&mut *tx)
         .await?;
+        Self::bump_epoch_in(&mut tx).await?;
         Self::audit_in(
             &mut *tx,
             &AuditEntry {
@@ -162,6 +163,7 @@ impl super::PostgresControl {
         .bind(expected_updated_at_ms)
         .execute(&mut *tx)
         .await?;
+        Self::bump_epoch_in(&mut tx).await?;
         Self::audit_in(
             &mut *tx,
             &AuditEntry {
@@ -214,6 +216,7 @@ impl super::PostgresControl {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        Self::bump_epoch_in(&mut tx).await?;
         Self::audit_in(
             &mut *tx,
             &AuditEntry {
@@ -432,6 +435,7 @@ impl super::PostgresControl {
         .bind(now)
         .execute(&mut *tx)
         .await?;
+        Self::bump_epoch_in(&mut tx).await?;
         let action = if target_state != old_state {
             if target_state == "disabled" {
                 "account.disable"
@@ -496,9 +500,7 @@ impl super::PostgresControl {
         .execute(&mut *tx)
         .await?
         .rows_affected();
-        if revoked > 0 {
-            Self::bump_epoch_in(&mut tx).await?;
-        }
+        Self::bump_epoch_in(&mut tx).await?;
         Self::audit_in(
             &mut *tx,
             &AuditEntry {
@@ -536,7 +538,8 @@ impl super::PostgresControl {
         .bind(now)
         .execute(&mut *tx)
         .await?;
-        let revoked = sqlx::query(
+        Self::bump_epoch_in(&mut tx).await?;
+        let _revoked = sqlx::query(
             "UPDATE sessions SET revoked_at_ms = $2 WHERE account_id = $1 AND revoked_at_ms IS NULL",
         )
         .bind(id)
@@ -544,9 +547,6 @@ impl super::PostgresControl {
         .execute(&mut *tx)
         .await?
         .rows_affected();
-        if revoked > 0 {
-            Self::bump_epoch_in(&mut tx).await?;
-        }
         Self::audit_in(
             &mut *tx,
             &AuditEntry {

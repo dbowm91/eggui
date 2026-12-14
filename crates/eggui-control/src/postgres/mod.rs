@@ -60,6 +60,7 @@ fn postgres_increment(version: i64) -> Option<&'static str> {
 #[derive(Debug, Clone)]
 pub struct PostgresControl {
     pool: PgPool,
+    max_connections: u32,
     /// The directory holding this node's local control files: provider
     /// journals and their locks stay local even when the plane is shared.
     local_root: PathBuf,
@@ -71,8 +72,9 @@ impl PostgresControl {
     /// Connect to the configured database and bring its schema up to date.
     pub async fn connect(config: &ControlConfig) -> Result<Self, ControlError> {
         let options = connect_options(config)?;
+        let max_connections = crate::configured_control_pool_size(8) as u32;
         let pool = PgPoolOptions::new()
-            .max_connections(8)
+            .max_connections(max_connections)
             .acquire_timeout(Duration::from_secs(5))
             .connect_with(options)
             .await
@@ -83,6 +85,7 @@ impl PostgresControl {
             })?;
         let control = Self {
             pool,
+            max_connections,
             local_root: config.local_root.clone(),
             schema: None,
         };
@@ -104,13 +107,15 @@ impl PostgresControl {
             options = options.password(password);
         }
         options = options.options([("search_path", schema)]);
+        let max_connections = crate::configured_control_pool_size(4) as u32;
         let pool = PgPoolOptions::new()
-            .max_connections(4)
+            .max_connections(max_connections)
             .acquire_timeout(Duration::from_secs(5))
             .connect_with(options)
             .await?;
         let control = Self {
             pool,
+            max_connections,
             local_root: local_root.into(),
             schema: Some(schema.to_owned()),
         };
@@ -188,6 +193,11 @@ impl PostgresControl {
     /// The schema this backend was opened in, if a test isolated it.
     pub fn schema(&self) -> Option<&str> {
         self.schema.as_deref()
+    }
+
+    /// The configured upper bound for this process's Postgres pool.
+    pub fn connection_pool_size(&self) -> usize {
+        self.max_connections as usize
     }
 
     /// The schema version, read through the metadata row.

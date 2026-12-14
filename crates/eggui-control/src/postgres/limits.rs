@@ -13,11 +13,14 @@ use crate::ControlError;
 impl PostgresControl {
     /// Charge one request against a token bucket shared by the installation.
     ///
-    /// `rate_per_minute` refills the bucket and `burst` caps it: the two
-    /// settings the server already exposes. The refill and the charge are one
-    /// transaction, so two processes cannot both spend the last token. The
-    /// level is in thousandths of a token, and refills are capped at the
-    /// burst exactly as the in-process limiter capped them.
+    /// `rate_per_minute` refills the bucket and `burst` caps it. One upsert
+    /// refills and conditionally spends a token atomically, so concurrent
+    /// callers cannot spend the same last token. The level is stored in
+    /// thousandths of a token. The returned outcome is tagged in
+    /// `updated_at_ms`: refusals use a value distinct from `now_ms` (normally
+    /// one millisecond earlier; `i64::MIN` uses `i64::MIN + 1` to avoid
+    /// overflow). The column is metadata only here; token and refill state keep
+    /// their existing semantics.
     /// `None` means the bucket is empty.
     pub async fn charge_rate_bucket(
         &self,
@@ -26,33 +29,29 @@ impl PostgresControl {
         burst: u32,
         now_ms: i64,
     ) -> Result<Option<i64>, ControlError> {
-        let mut transaction = self.pool().begin().await?;
         let burst_milli = i64::from(burst) * 1_000;
+        let denied_updated_at_ms = if now_ms == i64::MIN {
+            i64::MIN + 1
+        } else {
+            now_ms - 1
+        };
         let row = sqlx::query(
-            "INSERT INTO rate_buckets(key,refilled_at_ms,tokens_milli,updated_at_ms) VALUES($1,$2,$3,$2) ON CONFLICT(key) DO UPDATE SET tokens_milli=LEAST($3,rate_buckets.tokens_milli + (GREATEST(0,$2 - rate_buckets.refilled_at_ms) * $4) / 60),refilled_at_ms=$2,updated_at_ms=$2 RETURNING tokens_milli",
+            "INSERT INTO rate_buckets(key,refilled_at_ms,tokens_milli,updated_at_ms) VALUES($1,$2,CASE WHEN $3 >= 1000 THEN $3 - 1000 ELSE $3 END,CASE WHEN $3 >= 1000 THEN $2 ELSE $5 END) ON CONFLICT(key) DO UPDATE SET tokens_milli=CASE WHEN LEAST($3,rate_buckets.tokens_milli + (GREATEST(0,$2 - rate_buckets.refilled_at_ms) * $4) / 60) >= 1000 THEN LEAST($3,rate_buckets.tokens_milli + (GREATEST(0,$2 - rate_buckets.refilled_at_ms) * $4) / 60) - 1000 ELSE LEAST($3,rate_buckets.tokens_milli + (GREATEST(0,$2 - rate_buckets.refilled_at_ms) * $4) / 60) END,refilled_at_ms=$2,updated_at_ms=CASE WHEN LEAST($3,rate_buckets.tokens_milli + (GREATEST(0,$2 - rate_buckets.refilled_at_ms) * $4) / 60) >= 1000 THEN $2 ELSE $5 END RETURNING tokens_milli,updated_at_ms = $2 AS charged",
         )
         .bind(key)
         .bind(now_ms)
         .bind(burst_milli)
         .bind(i64::from(rate_per_minute))
-        .fetch_one(&mut *transaction)
+        .bind(denied_updated_at_ms)
+        .fetch_one(self.pool())
         .await?;
         let remaining: i64 = row.get("tokens_milli");
-        if remaining < 1_000 {
-            // The refill instant is kept: the caller waits for one token
-            // to accumulate from this instant, not from the last charge.
-            transaction.commit().await?;
-            return Ok(None);
+        let charged: bool = row.get("charged");
+        if charged {
+            Ok(Some(remaining))
+        } else {
+            Ok(None)
         }
-        let row = sqlx::query(
-            "UPDATE rate_buckets SET tokens_milli=tokens_milli-1000,updated_at_ms=$2 WHERE key=$1 RETURNING tokens_milli",
-        )
-        .bind(key)
-        .bind(now_ms)
-        .fetch_one(&mut *transaction)
-        .await?;
-        transaction.commit().await?;
-        Ok(Some(row.get("tokens_milli")))
     }
 
     /// Delete one bounded batch of stale, fully refilled rate buckets.

@@ -497,6 +497,26 @@ fn check_the_bucket_allows_the_burst_then_refuses_and_refills(
     })
 }
 
+fn check_concurrent_bucket_charges_do_not_double_spend(store: &ControlStore) -> CheckFuture<'_> {
+    Box::pin(async move {
+        assert_eq!(
+            store
+                .charge_rate_bucket("account:race", 0, 2, 5_000)
+                .await
+                .unwrap(),
+            Some(1_000)
+        );
+        let (first, second) = tokio::join!(
+            store.charge_rate_bucket("account:race", 0, 2, 5_000),
+            store.charge_rate_bucket("account:race", 0, 2, 5_000),
+        );
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert_eq!(first.is_some() as u8 + second.is_some() as u8, 1);
+        assert!(first == Some(0) || second == Some(0));
+    })
+}
+
 fn check_the_stream_cap_counts_nodes_and_a_killed_nodes_lease_expires(
     store: &ControlStore,
 ) -> CheckFuture<'_> {
@@ -1084,6 +1104,10 @@ const CHECKS: &[(&str, Check)] = &[
     (
         "the_bucket_allows_the_burst_then_refuses_and_refills",
         check_the_bucket_allows_the_burst_then_refuses_and_refills,
+    ),
+    (
+        "concurrent_bucket_charges_do_not_double_spend",
+        check_concurrent_bucket_charges_do_not_double_spend,
     ),
     (
         "the_stream_cap_counts_nodes_and_a_killed_nodes_lease_expires",

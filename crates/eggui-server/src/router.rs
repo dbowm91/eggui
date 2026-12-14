@@ -152,58 +152,79 @@ const ROUTER_HOP_HEADERS: &[&str] = &[
     "upgrade",
 ];
 
+#[derive(Clone)]
+struct CachedRoute {
+    placement: AccountPlacement,
+    node: Option<Node>,
+    fetched_at_ms: i64,
+}
+
 struct RouterInner {
     state: RouterState,
     client: reqwest::Client,
-    placements: Mutex<HashMap<String, (AccountPlacement, i64)>>,
+    placements: Mutex<HashMap<String, CachedRoute>>,
 }
 
 impl RouterInner {
-    fn lock_placements(&self) -> MutexGuard<'_, HashMap<String, (AccountPlacement, i64)>> {
+    fn lock_placements(&self) -> MutexGuard<'_, HashMap<String, CachedRoute>> {
         self.placements
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    async fn placement_for(
+    /// Resolve placement and its node together, sharing the existing short
+    /// placement TTL. Heartbeat age is still checked by each caller.
+    async fn route_for(
         &self,
         account_id: &str,
-    ) -> Result<Option<AccountPlacement>, eggui_control::ControlError> {
+    ) -> Result<Option<(AccountPlacement, Option<Node>)>, eggui_control::ControlError> {
         let now = eggui_control::now_ms();
         {
             let mut placements = self.lock_placements();
-            placements.retain(|_, (_, fetched_at)| {
-                now.saturating_sub(*fetched_at) < self.state.placement_ttl_ms
+            placements.retain(|_, cached| {
+                now.saturating_sub(cached.fetched_at_ms) < self.state.placement_ttl_ms
             });
-            if let Some((placement, fetched_at)) = placements.get(account_id)
-                && now.saturating_sub(*fetched_at) < self.state.placement_ttl_ms
+            if let Some(cached) = placements.get(account_id)
+                && now.saturating_sub(cached.fetched_at_ms) < self.state.placement_ttl_ms
             {
-                return Ok(Some(placement.clone()));
+                return Ok(Some((cached.placement.clone(), cached.node.clone())));
             }
             placements.remove(account_id);
         }
 
-        let placement = self.state.control.placement_for(account_id).await?;
-        if let Some(placement) = placement.as_ref()
-            && self.state.placement_ttl_ms > 0
-        {
-            let fetched_at = eggui_control::now_ms();
+        let Some(placement) = self.state.control.placement_for(account_id).await? else {
+            return Ok(None);
+        };
+        let node = if placement.state == "ready" {
+            self.state.control.node_by_id(&placement.node_id).await?
+        } else {
+            None
+        };
+        if self.state.placement_ttl_ms > 0 {
+            let fetched_at_ms = eggui_control::now_ms();
             let mut placements = self.lock_placements();
-            placements.retain(|_, (_, cached_at)| {
-                fetched_at.saturating_sub(*cached_at) < self.state.placement_ttl_ms
+            placements.retain(|_, cached| {
+                fetched_at_ms.saturating_sub(cached.fetched_at_ms) < self.state.placement_ttl_ms
             });
             if !placements.contains_key(account_id)
                 && placements.len() >= PLACEMENT_CACHE_CAPACITY
                 && let Some(oldest) = placements
                     .iter()
-                    .min_by_key(|(_, (_, cached_at))| *cached_at)
+                    .min_by_key(|(_, cached)| cached.fetched_at_ms)
                     .map(|(key, _)| key.clone())
             {
                 placements.remove(&oldest);
             }
-            placements.insert(account_id.to_owned(), (placement.clone(), fetched_at));
+            placements.insert(
+                account_id.to_owned(),
+                CachedRoute {
+                    placement: placement.clone(),
+                    node: node.clone(),
+                    fetched_at_ms,
+                },
+            );
         }
-        Ok(placement)
+        Ok(Some((placement, node)))
     }
 }
 
@@ -347,8 +368,8 @@ async fn proxy_request(
         Err(response) => return response,
     };
 
-    let placement = match inner.placement_for(&account_id).await {
-        Ok(Some(placement)) => placement,
+    let (placement, cached_node) = match inner.route_for(&account_id).await {
+        Ok(Some(route)) => route,
         Ok(None) => {
             return refusal_response(
                 RoutingRefusal::NoPlacement,
@@ -381,20 +402,11 @@ async fn proxy_request(
         );
     }
 
-    let node = match inner.state.control.node_by_id(&placement.node_id).await {
-        Ok(Some(node)) => node,
-        Ok(None) => {
-            return refusal_response(
-                RoutingRefusal::UnknownNode,
-                "This account's content node is not registered.",
-            );
-        }
-        Err(_) => {
-            return refusal_response(
-                RoutingRefusal::Unreachable,
-                "The routing control plane is temporarily unavailable.",
-            );
-        }
+    let Some(node) = cached_node else {
+        return refusal_response(
+            RoutingRefusal::UnknownNode,
+            "This account's content node is not registered.",
+        );
     };
     let heartbeat_age_ms = eggui_control::now_ms().saturating_sub(node.heartbeat_at_ms);
     if node.state == "unreachable" || heartbeat_age_ms > inner.state.heartbeat_grace_ms {

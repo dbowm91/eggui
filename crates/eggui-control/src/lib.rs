@@ -23,8 +23,16 @@ pub use backend::{ControlOperation, ControlStore, set_control_operation_observer
 mod role_audit;
 pub mod token;
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    ops::{Deref, DerefMut},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use rusqlite::{Connection, OptionalExtension};
 use tokio::task;
@@ -49,6 +57,27 @@ pub const DEFAULT_SESSION_IDLE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// The minimum length of a replacement password.
 pub const MIN_PASSWORD_LENGTH: usize = 12;
+
+/// Shared environment setting for bounded control backend pools.
+pub const CONTROL_POOL_SIZE_ENV: &str = "EGGUI_CONTROL_POOL_SIZE";
+const CONTROL_POOL_MIN: usize = 1;
+const CONTROL_POOL_MAX: usize = 32;
+const SQLITE_CONTROL_POOL_DEFAULT: usize = 4;
+const CONTROL_POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Parse a configured control pool size, falling back to a bounded default.
+pub(crate) fn configured_control_pool_size(default: usize) -> usize {
+    let value = std::env::var(CONTROL_POOL_SIZE_ENV).ok();
+    parse_control_pool_size(value.as_deref(), default)
+}
+
+fn parse_control_pool_size(value: Option<&str>, default: usize) -> usize {
+    let fallback = default.clamp(CONTROL_POOL_MIN, CONTROL_POOL_MAX);
+    value
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|size| (CONTROL_POOL_MIN..=CONTROL_POOL_MAX).contains(size))
+        .unwrap_or(fallback)
+}
 
 /// A failure in the control plane.
 #[derive(Debug, Clone)]
@@ -172,6 +201,130 @@ pub struct AuditEntry {
 #[derive(Debug, Clone)]
 pub struct SqliteControl {
     path: PathBuf,
+    pool: Arc<SqliteConnectionPool>,
+}
+
+#[derive(Debug)]
+struct SqliteConnectionPool {
+    path: PathBuf,
+    max_size: usize,
+    state: Mutex<SqlitePoolState>,
+    available: Condvar,
+    opened_connections: AtomicUsize,
+}
+
+#[derive(Debug)]
+struct SqlitePoolState {
+    idle: Vec<Connection>,
+    total: usize,
+}
+
+impl SqliteConnectionPool {
+    fn new(path: PathBuf, max_size: usize) -> Arc<Self> {
+        Arc::new(Self {
+            path,
+            max_size: max_size.clamp(CONTROL_POOL_MIN, CONTROL_POOL_MAX),
+            state: Mutex::new(SqlitePoolState {
+                idle: Vec::new(),
+                total: 0,
+            }),
+            available: Condvar::new(),
+            opened_connections: AtomicUsize::new(0),
+        })
+    }
+
+    fn acquire(self: &Arc<Self>) -> Result<SqliteConnectionLease, ControlError> {
+        let deadline = Instant::now() + CONTROL_POOL_ACQUIRE_TIMEOUT;
+        let mut state = self.lock_state();
+        loop {
+            if let Some(connection) = state.idle.pop() {
+                return Ok(SqliteConnectionLease {
+                    pool: self.clone(),
+                    connection: Some(connection),
+                });
+            }
+            if state.total < self.max_size {
+                state.total += 1;
+                drop(state);
+                match open_connection(&self.path) {
+                    Ok(connection) => {
+                        self.opened_connections.fetch_add(1, Ordering::Relaxed);
+                        return Ok(SqliteConnectionLease {
+                            pool: self.clone(),
+                            connection: Some(connection),
+                        });
+                    }
+                    Err(error) => {
+                        let mut state = self.lock_state();
+                        state.total -= 1;
+                        self.available.notify_one();
+                        return Err(error);
+                    }
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ControlError(
+                    "Control database pool acquisition timed out after five seconds.".into(),
+                ));
+            }
+            let (next, timeout) = self
+                .available
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = next;
+            if timeout.timed_out() && state.idle.is_empty() && state.total >= self.max_size {
+                return Err(ControlError(
+                    "Control database pool acquisition timed out after five seconds.".into(),
+                ));
+            }
+        }
+    }
+
+    fn release(&self, connection: Connection) {
+        let reusable = connection
+            .query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
+            .is_ok();
+        let mut state = self.lock_state();
+        if reusable {
+            state.idle.push(connection);
+        } else {
+            state.total -= 1;
+        }
+        self.available.notify_one();
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, SqlitePoolState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+struct SqliteConnectionLease {
+    pool: Arc<SqliteConnectionPool>,
+    connection: Option<Connection>,
+}
+
+impl Deref for SqliteConnectionLease {
+    type Target = Connection;
+    fn deref(&self) -> &Self::Target {
+        self.connection.as_ref().expect("leased connection")
+    }
+}
+
+impl DerefMut for SqliteConnectionLease {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.connection.as_mut().expect("leased connection")
+    }
+}
+
+impl Drop for SqliteConnectionLease {
+    fn drop(&mut self) {
+        if let Some(connection) = self.connection.take() {
+            self.pool.release(connection);
+        }
+    }
 }
 
 impl SqliteControl {
@@ -191,7 +344,11 @@ impl SqliteControl {
             .map_err(|_| ControlError("Control database initialization task failed.".into()))??;
         set_private_file(&path)
             .map_err(|_| ControlError("Cannot secure the control database.".into()))?;
-        Ok(Self { path })
+        let pool = SqliteConnectionPool::new(
+            path.clone(),
+            configured_control_pool_size(SQLITE_CONTROL_POOL_DEFAULT),
+        );
+        Ok(Self { path, pool })
     }
 
     /// Open the control database synchronously.
@@ -211,12 +368,21 @@ impl SqliteControl {
         initialize(&path)?;
         set_private_file(&path)
             .map_err(|_| ControlError("Cannot secure the control database.".into()))?;
-        Ok(Self { path })
+        let pool = SqliteConnectionPool::new(
+            path.clone(),
+            configured_control_pool_size(SQLITE_CONTROL_POOL_DEFAULT),
+        );
+        Ok(Self { path, pool })
     }
 
     /// The path of the control database.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The maximum number of SQLite control connections retained by this process.
+    pub fn connection_pool_size(&self) -> usize {
+        self.pool.max_size
     }
 
     /// The number of accounts. Zero means a fresh install.
@@ -937,9 +1103,9 @@ impl SqliteControl {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, ControlError> + Send + 'static,
     {
-        let path = self.path.clone();
+        let pool = self.pool.clone();
         task::spawn_blocking(move || {
-            let mut connection = open_connection(&path)?;
+            let mut connection = pool.acquire()?;
             operation(&mut connection)
         })
         .await
@@ -973,11 +1139,14 @@ impl SqliteControl {
 
     /// Charge one request against a token bucket shared by the installation.
     ///
-    /// `rate_per_minute` refills the bucket and `burst` caps it: the two
-    /// settings the server already exposes. The refill and the charge are one
-    /// immediate transaction, so two processes cannot both spend the last
-    /// token. The level is in thousandths of a token, and refills are capped
-    /// at the burst exactly as the in-process limiter capped them.
+    /// `rate_per_minute` refills the bucket and `burst` caps it. One upsert
+    /// refills and conditionally spends a token atomically, so concurrent
+    /// callers cannot spend the same last token. The level is stored in
+    /// thousandths of a token. The returned outcome is tagged in
+    /// `updated_at_ms`: refusals use a value distinct from `now_ms` (normally
+    /// one millisecond earlier; `i64::MIN` uses `i64::MIN + 1` to avoid
+    /// overflow). The column is metadata only here; token and refill state keep
+    /// their existing semantics.
     /// `None` means the bucket is empty.
     pub async fn charge_rate_bucket(
         &self,
@@ -987,29 +1156,23 @@ impl SqliteControl {
         now_ms: i64,
     ) -> Result<Option<i64>, ControlError> {
         let key = key.to_owned();
+        let denied_updated_at_ms = if now_ms == i64::MIN {
+            i64::MIN + 1
+        } else {
+            now_ms - 1
+        };
         self.call(move |connection| {
-            let transaction = connection.transaction_with_behavior(
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
             let burst_milli = i64::from(burst) * 1_000;
-            let remaining = transaction.query_row(
-                "INSERT INTO rate_buckets(key,refilled_at_ms,tokens_milli,updated_at_ms) VALUES(?1,?2,?3,?2) ON CONFLICT(key) DO UPDATE SET tokens_milli=MIN(?3,rate_buckets.tokens_milli + (MAX(0,?2 - rate_buckets.refilled_at_ms) * ?4) / 60),refilled_at_ms=?2,updated_at_ms=?2 RETURNING tokens_milli",
-                rusqlite::params![key, now_ms, burst_milli, i64::from(rate_per_minute)],
-                |row| row.get::<_, i64>(0),
+            let (remaining, charged) = connection.query_row(
+                "INSERT INTO rate_buckets(key,refilled_at_ms,tokens_milli,updated_at_ms) VALUES(?1,?2,CASE WHEN ?3 >= 1000 THEN ?3 - 1000 ELSE ?3 END,CASE WHEN ?3 >= 1000 THEN ?2 ELSE ?5 END) ON CONFLICT(key) DO UPDATE SET tokens_milli=CASE WHEN MIN(?3,rate_buckets.tokens_milli + (MAX(0,?2 - rate_buckets.refilled_at_ms) * ?4) / 60) >= 1000 THEN MIN(?3,rate_buckets.tokens_milli + (MAX(0,?2 - rate_buckets.refilled_at_ms) * ?4) / 60) - 1000 ELSE MIN(?3,rate_buckets.tokens_milli + (MAX(0,?2 - rate_buckets.refilled_at_ms) * ?4) / 60) END,refilled_at_ms=?2,updated_at_ms=CASE WHEN MIN(?3,rate_buckets.tokens_milli + (MAX(0,?2 - rate_buckets.refilled_at_ms) * ?4) / 60) >= 1000 THEN ?2 ELSE ?5 END RETURNING tokens_milli,updated_at_ms = ?2 AS charged",
+                rusqlite::params![key, now_ms, burst_milli, i64::from(rate_per_minute), denied_updated_at_ms],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
             )?;
-            if remaining < 1_000 {
-                // The refill instant is kept: the caller waits for one token
-                // to accumulate from this instant, not from the last charge.
-                transaction.commit()?;
-                return Ok(None);
+            if charged {
+                Ok(Some(remaining))
+            } else {
+                Ok(None)
             }
-            let remaining = transaction.query_row(
-                "UPDATE rate_buckets SET tokens_milli=tokens_milli-1000,updated_at_ms=?2 WHERE key=?1 RETURNING tokens_milli",
-                rusqlite::params![key, now_ms],
-                |row| row.get::<_, i64>(0),
-            )?;
-            transaction.commit()?;
-            Ok(Some(remaining))
         })
         .await
     }
@@ -1218,6 +1381,11 @@ fn open_connection(path: &Path) -> Result<Connection, ControlError> {
     connection
         .pragma_update(None, "secure_delete", "ON")
         .map_err(|error| ControlError(format!("Cannot enable control secure delete: {error}")))?;
+    connection
+        .pragma_update(None, "synchronous", "FULL")
+        .map_err(|error| {
+            ControlError(format!("Cannot set the control synchronous mode: {error}"))
+        })?;
     Ok(connection)
 }
 
@@ -1374,6 +1542,57 @@ mod tests {
             .await
             .unwrap();
         (store, directory)
+    }
+
+    #[test]
+    fn control_pool_size_parsing_is_bounded_and_falls_back_on_invalid_values() {
+        assert_eq!(parse_control_pool_size(Some("1"), 8), 1);
+        assert_eq!(parse_control_pool_size(Some("32"), 8), 32);
+        assert_eq!(parse_control_pool_size(Some("0"), 8), 8);
+        assert_eq!(parse_control_pool_size(Some("33"), 8), 8);
+        assert_eq!(parse_control_pool_size(Some("bad"), 8), 8);
+        assert_eq!(parse_control_pool_size(None, 8), 8);
+    }
+
+    #[tokio::test]
+    async fn sqlite_control_connections_are_reused_with_the_required_pragma_profile() {
+        let directory = tempfile::tempdir().unwrap();
+        let control = SqliteControl::open(directory.path().join("control.sqlite3"))
+            .await
+            .unwrap();
+        assert!((CONTROL_POOL_MIN..=CONTROL_POOL_MAX).contains(&control.connection_pool_size()));
+        for _ in 0..4 {
+            control.account_count().await.unwrap();
+        }
+        assert_eq!(control.pool.opened_connections.load(Ordering::Relaxed), 1);
+        let connection = control.pool.acquire().unwrap();
+        let foreign_keys: i64 = connection
+            .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+            .unwrap();
+        let secure_delete: i64 = connection
+            .pragma_query_value(None, "secure_delete", |row| row.get(0))
+            .unwrap();
+        let synchronous: i64 = connection
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
+        assert_eq!(foreign_keys, 1);
+        assert_eq!(secure_delete, 1);
+        assert_eq!(synchronous, 2, "FULL synchronous mode is 2");
+    }
+
+    #[tokio::test]
+    async fn sqlite_pool_never_opens_more_connections_than_its_bound() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("control.sqlite3");
+        initialize(&path).unwrap();
+        let pool = SqliteConnectionPool::new(path, 2);
+        let first = pool.acquire().unwrap();
+        let second = pool.acquire().unwrap();
+        assert_eq!(pool.lock_state().total, 2);
+        drop(first);
+        drop(second);
+        assert!(pool.lock_state().total <= 2);
+        assert_eq!(pool.opened_connections.load(Ordering::Relaxed), 2);
     }
 
     // SQLite-only: this uses rusqlite's PRAGMA user_version, which Postgres does not expose.

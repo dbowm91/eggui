@@ -1,6 +1,6 @@
 # Hosting H024 — Control-plane hot path, authorization caches, and configurable pools
 
-Status: **ready** (2026-12-14). Planning pass from the 2026-12-14 scalability audit of H011–H021. No control or content schema change is planned.
+Status: **conditionally closed** (2026-12-14; [closure record](../../closure/hosting/024-status.md)). The implementation is complete; H022 before/after control-call and p95 measurements remain outstanding, so no performance claim is made. No control or content schema change.
 
 Repository baseline: `1255777` (branch `feat/reconcile-agent-web-memory-20261122`) plus the uncommitted H018–H021 working tree (2026-12-14). The owner's closure screenshot edits under `plans/closure/**` are not part of this line.
 

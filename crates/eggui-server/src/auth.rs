@@ -201,10 +201,6 @@ pub const BOOTSTRAP_USERNAME: &str = "admin";
 /// exists together with the forced change.
 pub const BOOTSTRAP_PASSWORD: &str = "admin";
 
-/// The session is touched at most once a minute, so a busy client does not
-/// write the control database on every request.
-const SESSION_TOUCH_INTERVAL_MS: i64 = 60_000;
-
 /// The account the request belongs to. The middleware inserts it into the
 /// request extensions; a handler reads it with `Extension<AccountContext>`.
 // The account fields are the context the later hosting milestones read; H001
@@ -280,6 +276,10 @@ pub struct AuthState {
     pub limiter: Arc<LoginLimiter>,
     /// The node-local cache of control-plane session rows.
     pub sessions: Arc<crate::session_cache::SessionCache>,
+    /// Bounded account and permission snapshots, invalidated by auth changes.
+    pub authorization: Arc<crate::authorization_cache::AuthorizationCache>,
+    /// Bounded write-behind for last-seen session updates.
+    pub session_touches: crate::session_touch::SessionTouchQueue,
     /// Process-wide API and SSE budgets shared with request admission.
     pub rate_limiter: crate::rate_limit::RateLimiter,
     /// The installation's API and SSE budgets, with the process limiter as
@@ -320,6 +320,10 @@ impl AuthState {
     /// Build the auth state around a control store.
     pub fn new(control: Arc<ControlStore>) -> Self {
         let sessions = Arc::new(crate::session_cache::SessionCache::new(control.clone()));
+        let authorization = Arc::new(crate::authorization_cache::AuthorizationCache::new(
+            control.clone(),
+        ));
+        let session_touches = crate::session_touch::SessionTouchQueue::new(control.clone());
         let rate_limiter = crate::rate_limit::RateLimiter::new();
         let shared_limits = crate::rate_limit::SharedLimits::new(
             control.as_ref().clone(),
@@ -329,6 +333,8 @@ impl AuthState {
         Self {
             control,
             sessions,
+            authorization,
+            session_touches,
             limiter: Arc::new(LoginLimiter::new()),
             rate_limiter,
             shared_limits,
@@ -608,11 +614,15 @@ pub async fn require_session(
     if now.saturating_sub(session.last_seen_at_ms) > DEFAULT_SESSION_IDLE_MS {
         return unauthenticated("This session has expired.");
     }
-    let account = match state.control.account_by_id(&session.account_id).await {
-        Ok(Some(account)) => account,
-        Ok(None) => return unauthenticated("A valid session is required."),
+    let (snapshot, _) = match state.authorization.get(&session.account_id).await {
+        Ok(snapshot) => snapshot,
         Err(error) => return control_failure(&error),
     };
+    let Some(snapshot) = snapshot else {
+        return unauthenticated("A valid session is required.");
+    };
+    let account = snapshot.account;
+    let permissions = snapshot.permissions;
     if account.state != "active" {
         return account_disabled("This account is disabled.");
     }
@@ -632,10 +642,6 @@ pub async fn require_session(
             "The password must be changed before this route can be used.",
         );
     }
-    let permissions = match state.control.permissions_for_account(&account.id).await {
-        Ok(values) => values,
-        Err(error) => return control_failure(&error),
-    };
     if let crate::permissions::Policy::Permission(required) = policy {
         if !permissions
             .iter()
@@ -683,7 +689,7 @@ pub async fn require_session(
         },
         None => None,
     };
-    touch_session(&state, &session, now).await;
+    state.session_touches.enqueue(&session, now);
     request.extensions_mut().insert(AccountContext {
         account_id: account.id.clone(),
         username: account.username.clone(),
@@ -847,6 +853,7 @@ pub async fn change_password(
     {
         return control_failure(&error);
     }
+    state.authorization.invalidate_account(&account.id);
     if let Some(raw_token) = read_session_token(&headers) {
         let session_hash = token::hash_session_token(&raw_token);
         state.sessions.invalidate(&session_hash);
@@ -1054,17 +1061,6 @@ async fn issue_session_with_agent(
         &raw_token,
         secure_cookies,
     ))
-}
-
-/// Record that a session was seen.
-async fn touch_session(state: &AuthState, session: &Session, now: i64) {
-    if now.saturating_sub(session.last_seen_at_ms) < SESSION_TOUCH_INTERVAL_MS {
-        return;
-    }
-    let _ = state
-        .control
-        .touch_session(&session.id, now, now + DEFAULT_SESSION_TTL_MS)
-        .await;
 }
 
 /// The account as the client sees it.

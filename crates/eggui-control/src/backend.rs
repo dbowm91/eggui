@@ -106,6 +106,14 @@ impl ControlStore {
         }
     }
 
+    /// The configured upper bound on this process's control connections.
+    pub fn connection_pool_size(&self) -> usize {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.connection_pool_size(),
+            Inner::Postgres(postgres) => postgres.connection_pool_size(),
+        }
+    }
+
     /// The control database file, on the backend that has one.
     ///
     /// A Postgres control plane has no file, so this is `None` rather than a

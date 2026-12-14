@@ -147,6 +147,33 @@ Accounts, sessions, roles, rate limits and quota claims then live there, while
 each node keeps its own provider journals and account data under its own data
 directory.
 
+Each process uses a bounded control connection pool. Set
+`EGGUI_CONTROL_POOL_SIZE` to 1–32 (invalid values use the backend default):
+SQLite defaults to 4 connections per process and Postgres to 8, with a five-second
+pool acquisition timeout for both backends. Size Postgres for the sum across routers, content
+nodes, workers and admin/migration processes (for example, eight pools at the
+default size can open up to 64 server connections). SQLite pooling reuses file
+connections but does not make SQLite writes parallel. If using an external
+Postgres pooler or HA endpoint, account for these per-process limits and validate
+its session/startup-setting behavior; H024 does not add or operationally verify a
+pooler or HA service.
+
+Authenticated authorization snapshots are process-local, capped at 4,096 entries
+and expire within the existing 30-second session revocation bound. Local admin
+mutations invalidate immediately; shared epoch polling propagates changes to
+other processes. The router caches placement plus the associated node row for
+at most two seconds, but evaluates node state and heartbeat freshness on each
+request. Session touches are queued asynchronously, coalesced per session, and
+bounded to 256 pending writes; saturation drops a touch, which can only shorten
+idle lifetime and cannot revive a revoked or expired session.
+
+A shared rate-bucket charge is one atomic upsert per request. A refusal leaves
+tokens unspent and advances the refill instant as before; `updated_at_ms` carries
+a distinct outcome tag, normally one millisecond before the attempt (`i64::MIN`
+uses `i64::MIN + 1` to avoid overflow). No current code uses rate-bucket
+`updated_at_ms` for cleanup; future consumers must account for this marker rather
+than treating refusal timestamps as exact.
+
 The backend is configuration, not a control row, because the connection string
 has to be read before the control database is opened. Write it to
 `/var/lib/eggui/config/control.env`, owned by the service account and mode
