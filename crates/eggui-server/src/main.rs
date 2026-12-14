@@ -25507,10 +25507,9 @@ async fn fallback(state: AppState, request: Request) -> Response {
             request.headers(),
             &state.hosting_config,
         );
-        let mut response = static_response_with_security_headers(
-            request.method(),
-            request.uri(),
-            request.headers(),
+        let mut response = with_security_headers_for_scheme(
+            &state,
+            static_response_for_request(request.method(), request.uri(), request.headers()),
             &effective.scheme,
         );
         // The bounded tabular worker is served from the app origin, but its
@@ -40757,6 +40756,30 @@ Body text.
         assert!(!csp.contains("frame-src *"));
         assert!(!csp.contains("unsafe-inline"));
         assert!(!csp.contains("unsafe-eval"));
+    }
+
+    #[tokio::test]
+    async fn static_fallback_preserves_the_plugin_augmented_app_csp() {
+        let (_directory, _fixture, state, _run) =
+            plugin_fixture_state(plugins::fixture::FixtureMode::Full).await;
+        assert_ne!(state.csp.as_ref(), plugins::BASE_APP_CSP);
+        let router = app(state.clone());
+        let response = router
+            .oneshot(memory_http(Method::GET, "/".into(), None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap(),
+            state.csp.as_ref()
+        );
+        assert_eq!(
+            response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+            "nosniff"
+        );
+        assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
     }
 
     /// Tools M001: document tools are on by default in every non-deep run, so a
