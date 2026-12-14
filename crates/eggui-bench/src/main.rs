@@ -1,10 +1,11 @@
 use std::{
+    collections::BTreeMap,
     error::Error,
     fs::{self, File, OpenOptions},
     io::{self, Write},
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Command as StdCommand, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -26,7 +27,7 @@ use serde_json::{Value, json};
 use tokio::{
     net::TcpListener,
     process::{Child, Command},
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
 };
 
 type BenchError = Box<dyn Error + Send + Sync>;
@@ -39,11 +40,64 @@ const MOCK_MODEL_ID: &str = "bench-mock";
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+enum Topology {
+    Single,
+    Router,
+}
+
+impl Topology {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "single" => Some(Self::Single),
+            "router" => Some(Self::Router),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ControlBackend {
+    Sqlite,
+    Postgres,
+}
+
+impl ControlBackend {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "sqlite" => Some(Self::Sqlite),
+            "postgres" => Some(Self::Postgres),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum AttachmentBackend {
+    Local,
+    S3,
+}
+
+impl AttachmentBackend {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "local" => Some(Self::Local),
+            "s3" => Some(Self::S3),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 enum Scenario {
     Idle,
     Stream,
     Replay,
     Crud,
+    Open,
+    Probe,
 }
 
 impl Scenario {
@@ -53,12 +107,22 @@ impl Scenario {
             "stream" => Some(Self::Stream),
             "replay" => Some(Self::Replay),
             "crud" => Some(Self::Crud),
+            "open" => Some(Self::Open),
+            "probe" => Some(Self::Probe),
             _ => None,
         }
     }
 
     fn has_runs(self) -> bool {
-        !matches!(self, Self::Idle)
+        matches!(self, Self::Stream | Self::Replay | Self::Crud)
+    }
+
+    fn needs_active(self) -> bool {
+        self.has_runs() || matches!(self, Self::Open)
+    }
+
+    fn needs_corpus(self) -> bool {
+        matches!(self, Self::Stream | Self::Replay | Self::Open)
     }
 
     fn replays(self) -> bool {
@@ -74,11 +138,23 @@ impl Scenario {
 struct Options {
     scenario: Scenario,
     dry_run: bool,
-    account_count: usize,
+    stored_accounts: usize,
+    active_accounts: usize,
+    legacy_accounts: bool,
+    stored_accounts_explicit: bool,
+    active_accounts_explicit: bool,
     stream_count: usize,
     chunk_count: usize,
     chunk_interval_ms: u64,
     failure_mode: bool,
+    probe_requests: usize,
+    probe_rps: usize,
+    corpus_bytes: u64,
+    corpus_bytes_explicit: bool,
+    topology: Topology,
+    control_backend: ControlBackend,
+    attachment_backend: AttachmentBackend,
+    backend_config: Option<PathBuf>,
 }
 
 enum Action {
@@ -105,6 +181,66 @@ impl Percentiles {
 }
 
 #[derive(Debug, Serialize)]
+struct RunMetadata {
+    build_profile: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_triple: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cpu_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cpu_cores: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ram_bytes: Option<u64>,
+    os: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    os_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    storage_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    storage_free_bytes: Option<u64>,
+    stored_accounts: usize,
+    active_accounts: usize,
+    streams: usize,
+    corpus_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    corpus_compressibility_estimate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    corpus_generation: Option<String>,
+    control_backend: ControlBackend,
+    attachment_backend: AttachmentBackend,
+    topology: Topology,
+    setup_ms: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct ProbeRouteReport {
+    path: String,
+    requests: usize,
+    failures: usize,
+    http_failures: usize,
+    transport_failures: usize,
+    latency_ms: Percentiles,
+}
+
+#[derive(Debug, Serialize)]
+struct ProbeReport {
+    request_rate_per_second: usize,
+    requested_requests: usize,
+    completed_requests: usize,
+    failures: usize,
+    routes: Vec<ProbeRouteReport>,
+}
+
+#[derive(Debug, Serialize)]
+struct CorpusOpenReport {
+    requested_bytes: u64,
+    returned_bytes: u64,
+    requests: usize,
+    failures: usize,
+    latency_ms: Percentiles,
+}
+
+#[derive(Debug, Serialize)]
 struct Report {
     scenario: Scenario,
     account_count: usize,
@@ -116,6 +252,11 @@ struct Report {
     peak_rss_bytes: Option<u64>,
     metrics_before: String,
     metrics_after: String,
+    run_metadata: RunMetadata,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    probe: Option<ProbeReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    corpus_open: Option<CorpusOpenReport>,
 }
 
 #[derive(Clone)]
@@ -163,8 +304,57 @@ struct ApiClient {
 }
 
 struct BenchUser {
+    account_id: String,
     username: String,
     api: ApiClient,
+}
+
+struct AccountFixture {
+    active_users: Vec<BenchUser>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServerRole {
+    Single,
+    Content,
+    Router,
+}
+
+impl ServerRole {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Content => "content",
+            Self::Router => "router",
+        }
+    }
+}
+
+struct CorpusObject {
+    attachment_id: String,
+    bytes: u64,
+}
+
+struct CorpusFixture {
+    objects: Vec<CorpusObject>,
+    bytes: u64,
+    compressibility_estimate: Option<f64>,
+}
+
+struct ProbeSample {
+    path: String,
+    latency_ms: f64,
+    status: Option<u16>,
+    transport_failure: bool,
+}
+
+struct BackendFiles {
+    attachment_backend: AttachmentBackend,
+    control_password_file: Option<PathBuf>,
+    s3_bucket: Option<String>,
+    s3_region: Option<String>,
+    s3_endpoint: Option<String>,
+    s3_credentials_file: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -197,8 +387,14 @@ async fn run() -> Result<(), BenchError> {
             let preview = json!({
                 "dry_run": true,
                 "scenario": options.scenario,
-                "account_count": options.account_count,
+                "account_count": options.stored_accounts,
+                "stored_accounts": options.stored_accounts,
+                "active_accounts": options.active_accounts,
                 "stream_count": stream_count,
+                "corpus_bytes": options.corpus_bytes,
+                "topology": options.topology,
+                "control_backend": options.control_backend,
+                "attachment_backend": options.attachment_backend,
                 "scratch_root": "target/bench-*",
                 "report_schema": report_schema(),
             });
@@ -220,16 +416,29 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> io::Result<Action> {
         }
         return Ok(Action::ReportSchema);
     }
-    let scenario = Scenario::from_str(&args[0])
-        .ok_or_else(|| invalid_input("expected idle, stream, replay, crud, or report-schema"))?;
+    let scenario = Scenario::from_str(&args[0]).ok_or_else(|| {
+        invalid_input("expected idle, stream, replay, crud, open, probe, or report-schema")
+    })?;
     let mut options = Options {
         scenario,
         dry_run: false,
-        account_count: 3,
+        stored_accounts: 3,
+        active_accounts: if scenario.needs_active() { 3 } else { 0 },
+        legacy_accounts: false,
+        stored_accounts_explicit: false,
+        active_accounts_explicit: false,
         stream_count: 2,
         chunk_count: 5,
         chunk_interval_ms: 5,
         failure_mode: false,
+        probe_requests: 90,
+        probe_rps: 10,
+        corpus_bytes: 0,
+        corpus_bytes_explicit: false,
+        topology: Topology::Single,
+        control_backend: ControlBackend::Sqlite,
+        attachment_backend: AttachmentBackend::Local,
+        backend_config: None,
     };
     let mut index = 1;
     while index < args.len() {
@@ -238,7 +447,18 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> io::Result<Action> {
             "--failure-mode" => options.failure_mode = true,
             "--accounts" => {
                 index += 1;
-                options.account_count = parse_number(&args, index, "--accounts")?;
+                options.stored_accounts = parse_number(&args, index, "--accounts")?;
+                options.legacy_accounts = true;
+            }
+            "--stored-accounts" => {
+                index += 1;
+                options.stored_accounts = parse_number(&args, index, "--stored-accounts")?;
+                options.stored_accounts_explicit = true;
+            }
+            "--active-accounts" => {
+                index += 1;
+                options.active_accounts = parse_number(&args, index, "--active-accounts")?;
+                options.active_accounts_explicit = true;
             }
             "--streams" => {
                 index += 1;
@@ -252,14 +472,101 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> io::Result<Action> {
                 index += 1;
                 options.chunk_interval_ms = parse_number(&args, index, "--chunk-interval-ms")?;
             }
-            flag => {
-                return Err(invalid_input(&format!("unknown option: {flag}")));
+            "--probe-requests" => {
+                index += 1;
+                options.probe_requests = parse_number(&args, index, "--probe-requests")?;
             }
+            "--probe-rps" => {
+                index += 1;
+                options.probe_rps = parse_number(&args, index, "--probe-rps")?;
+            }
+            "--corpus-bytes" => {
+                index += 1;
+                options.corpus_bytes = parse_number(&args, index, "--corpus-bytes")?;
+                options.corpus_bytes_explicit = true;
+            }
+            "--topology" => {
+                index += 1;
+                options.topology = args
+                    .get(index)
+                    .and_then(|value| Topology::parse(value))
+                    .ok_or_else(|| invalid_input("--topology accepts single or router"))?;
+            }
+            "--control-backend" => {
+                index += 1;
+                options.control_backend = args
+                    .get(index)
+                    .and_then(|value| ControlBackend::parse(value))
+                    .ok_or_else(|| invalid_input("--control-backend accepts sqlite or postgres"))?;
+            }
+            "--attachment-backend" => {
+                index += 1;
+                options.attachment_backend = args
+                    .get(index)
+                    .and_then(|value| AttachmentBackend::parse(value))
+                    .ok_or_else(|| invalid_input("--attachment-backend accepts local or s3"))?;
+            }
+            "--backend-config" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| invalid_input("--backend-config needs a private file path"))?;
+                options.backend_config = Some(PathBuf::from(value));
+            }
+            flag => return Err(invalid_input(&format!("unknown option: {flag}"))),
         }
         index += 1;
     }
-    if !(1..=1000).contains(&options.account_count) {
-        return Err(invalid_input("--accounts must be between 1 and 1000"));
+    if options.legacy_accounts
+        && (options.stored_accounts_explicit || options.active_accounts_explicit)
+    {
+        return Err(invalid_input(
+            "--accounts cannot be combined with --stored-accounts or --active-accounts",
+        ));
+    }
+    if options.legacy_accounts {
+        if !(1..=1000).contains(&options.stored_accounts) {
+            return Err(invalid_input("--accounts must be between 1 and 1000"));
+        }
+        options.active_accounts = if scenario.needs_active() {
+            options.stored_accounts
+        } else {
+            0
+        };
+    } else if !options.active_accounts_explicit {
+        options.active_accounts = if scenario.needs_active() {
+            if options.stored_accounts_explicit {
+                options.stored_accounts.min(options.stream_count.max(1))
+            } else {
+                3.min(options.stored_accounts)
+            }
+        } else {
+            0
+        };
+    }
+    if options.attachment_backend == AttachmentBackend::S3
+        && options.scenario.needs_corpus()
+        && !options.corpus_bytes_explicit
+    {
+        options.corpus_bytes = GIB;
+    }
+    if options.stored_accounts > 10_000 {
+        return Err(invalid_input(
+            "--stored-accounts must be between 0 and 10000",
+        ));
+    }
+    if options.active_accounts > options.stored_accounts {
+        return Err(invalid_input(
+            "--active-accounts cannot exceed --stored-accounts",
+        ));
+    }
+    if options.active_accounts > 10_000 {
+        return Err(invalid_input("--active-accounts must be at most 10000"));
+    }
+    if scenario.needs_active() && options.active_accounts == 0 {
+        return Err(invalid_input(
+            "this scenario requires at least one active account",
+        ));
     }
     if !(1..=256).contains(&options.stream_count) {
         return Err(invalid_input("--streams must be between 1 and 256"));
@@ -270,6 +577,49 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> io::Result<Action> {
     if options.chunk_interval_ms > 500 {
         return Err(invalid_input(
             "--chunk-interval-ms must be between 0 and 500",
+        ));
+    }
+    if !(1..=10_000).contains(&options.probe_requests) {
+        return Err(invalid_input(
+            "--probe-requests must be between 1 and 10000",
+        ));
+    }
+    if !(1..=1000).contains(&options.probe_rps) {
+        return Err(invalid_input("--probe-rps must be between 1 and 1000"));
+    }
+    if !options.corpus_bytes_explicit && options.scenario.needs_corpus() {
+        options.corpus_bytes = GIB;
+    }
+    if scenario.needs_corpus() && options.corpus_bytes < GIB {
+        return Err(invalid_input(
+            "stream, replay, and open scenarios require a corpus of at least 1 GiB",
+        ));
+    }
+    if options.corpus_bytes_explicit && options.corpus_bytes > 0 && !scenario.needs_corpus() {
+        return Err(invalid_input(
+            "--corpus-bytes is only supported for stream, replay, and open scenarios",
+        ));
+    }
+    if options.attachment_backend == AttachmentBackend::S3 {
+        if scenario.needs_corpus() && options.active_accounts == 0 {
+            return Err(invalid_input(
+                "the S3 attachment scenarios require at least one active account and a corpus of at least 1 GiB",
+            ));
+        }
+        if options.backend_config.is_none() {
+            return Err(invalid_input(
+                "--attachment-backend s3 requires --backend-config with private S3 settings",
+            ));
+        }
+    }
+    if options.control_backend == ControlBackend::Postgres && options.backend_config.is_none() {
+        return Err(invalid_input(
+            "--control-backend postgres requires --backend-config for a dedicated empty bench database",
+        ));
+    }
+    if options.topology == Topology::Router && options.control_backend != ControlBackend::Postgres {
+        return Err(invalid_input(
+            "--topology router requires --control-backend postgres so router and content node share the control plane",
         ));
     }
     Ok(Action::Run(options))
@@ -289,8 +639,10 @@ fn invalid_input(message: &str) -> io::Error {
 fn print_help() {
     println!(
         "Usage:
-  eggui-bench <idle|stream|replay|crud> [--accounts N] [--streams N] [--chunks N] [--chunk-interval-ms N] [--failure-mode] [--dry-run]
+  eggui-bench <idle|stream|replay|crud|open|probe> [--accounts N | --stored-accounts N --active-accounts N] [--streams N] [--chunks N] [--chunk-interval-ms N] [--probe-requests N] [--probe-rps N] [--corpus-bytes N] [--topology single|router] [--control-backend sqlite|postgres] [--attachment-backend local|s3] [--backend-config PRIVATE_FILE] [--failure-mode] [--dry-run]
   eggui-bench report-schema
+
+--accounts preserves the legacy behavior: it creates N stored accounts and activates all N for run scenarios. --stored-accounts supports 0..10000 fixtures; --active-accounts defaults to a bounded stream-sized pool (or zero for idle/probe). Stream/replay/open default to a deterministic 1 GiB attachment corpus. The private --backend-config file accepts EGGUI_CONTROL_DSN, EGGUI_CONTROL_PASSWORD, EGGUI_S3_BUCKET, EGGUI_S3_REGION, EGGUI_S3_ENDPOINT, EGGUI_S3_ACCESS_KEY, EGGUI_S3_SECRET_KEY, and EGGUI_S3_CREDENTIALS_FILE; keep it mode 600. Postgres must be a dedicated empty bench database. Secrets are passed only through private scratch files or child environment, never command arguments or reports. Router topology uses the product binary's content and router roles and requires shared Postgres.
 
 The live harness starts the sibling eggui server binary with fresh data and config directories under target/bench-*. Build it first with cargo build -p eggui-server --bin eggui. Reports are written inside the created scratch directory."
     );
@@ -315,7 +667,7 @@ fn report_schema() -> Value {
             "peak_rss_bytes", "metrics_before", "metrics_after"
         ],
         "properties": {
-            "scenario": { "enum": ["idle", "stream", "replay", "crud"] },
+            "scenario": { "enum": ["idle", "stream", "replay", "crud", "open", "probe"] },
             "account_count": { "type": "integer", "minimum": 0 },
             "stream_count": { "type": "integer", "minimum": 0 },
             "wall_duration_ms": { "type": "number", "minimum": 0 },
@@ -324,7 +676,67 @@ fn report_schema() -> Value {
             "run_completion_ms": percentiles,
             "peak_rss_bytes": { "type": ["integer", "null"], "minimum": 0 },
             "metrics_before": { "type": "string" },
-            "metrics_after": { "type": "string" }
+            "metrics_after": { "type": "string" },
+            "run_metadata": {
+                "type": "object",
+                "properties": {
+                    "build_profile": { "enum": ["release", "debug"] },
+                    "target_triple": { "type": ["string", "null"] },
+                    "cpu_model": { "type": ["string", "null"] },
+                    "cpu_cores": { "type": ["integer", "null"], "minimum": 0 },
+                    "ram_bytes": { "type": ["integer", "null"], "minimum": 0 },
+                    "os": { "type": "string" },
+                    "os_version": { "type": ["string", "null"] },
+                    "storage_type": { "type": ["string", "null"] },
+                    "storage_free_bytes": { "type": ["integer", "null"], "minimum": 0 },
+                    "stored_accounts": { "type": "integer", "minimum": 0 },
+                    "active_accounts": { "type": "integer", "minimum": 0 },
+                    "streams": { "type": "integer", "minimum": 0 },
+                    "corpus_bytes": { "type": "integer", "minimum": 0 },
+                    "corpus_compressibility_estimate": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+                    "corpus_generation": { "type": ["string", "null"] },
+                    "control_backend": { "enum": ["sqlite", "postgres"] },
+                    "attachment_backend": { "enum": ["local", "s3"] },
+                    "topology": { "enum": ["single", "router"] },
+                    "setup_ms": { "type": "number", "minimum": 0 }
+                }
+            },
+            "probe": {
+                "type": "object",
+                "required": ["request_rate_per_second", "requested_requests", "completed_requests", "failures", "routes"],
+                "properties": {
+                    "request_rate_per_second": { "type": "integer", "minimum": 1 },
+                    "requested_requests": { "type": "integer", "minimum": 0 },
+                    "completed_requests": { "type": "integer", "minimum": 0 },
+                    "failures": { "type": "integer", "minimum": 0 },
+                    "routes": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["path", "requests", "failures", "http_failures", "transport_failures", "latency_ms"],
+                            "properties": {
+                                "path": { "type": "string" },
+                                "requests": { "type": "integer", "minimum": 0 },
+                                "failures": { "type": "integer", "minimum": 0 },
+                                "http_failures": { "type": "integer", "minimum": 0 },
+                                "transport_failures": { "type": "integer", "minimum": 0 },
+                                "latency_ms": percentiles
+                            }
+                        }
+                    }
+                }
+            },
+            "corpus_open": {
+                "type": "object",
+                "required": ["requested_bytes", "returned_bytes", "requests", "failures", "latency_ms"],
+                "properties": {
+                    "requested_bytes": { "type": "integer", "minimum": 0 },
+                    "returned_bytes": { "type": "integer", "minimum": 0 },
+                    "requests": { "type": "integer", "minimum": 0 },
+                    "failures": { "type": "integer", "minimum": 0 },
+                    "latency_ms": percentiles
+                }
+            }
         }
     })
 }
@@ -594,6 +1006,40 @@ impl ApiClient {
     }
 }
 
+impl ApiClient {
+    fn at_base(&self, base: String) -> Self {
+        Self {
+            client: self.client.clone(),
+            base,
+            cookie: self.cookie.clone(),
+        }
+    }
+
+    async fn upload_attachment(&self, filename: &str, body: Vec<u8>) -> Result<Value, BenchError> {
+        let response = self
+            .request(Method::POST, "/api/v1/attachments")
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header("x-eggui-filename", filename)
+            .body(body)
+            .send()
+            .await?;
+        let response = expect_status(response, StatusCode::CREATED).await?;
+        Ok(response.json().await?)
+    }
+
+    async fn download_attachment(&self, attachment_id: &str) -> Result<Vec<u8>, BenchError> {
+        let response = self
+            .send_json(
+                Method::GET,
+                &format!("/api/v1/attachments/{attachment_id}"),
+                None,
+            )
+            .await?;
+        let response = expect_status(response, StatusCode::OK).await?;
+        Ok(response.bytes().await?.to_vec())
+    }
+}
+
 async fn expect_status(
     response: HttpResponse,
     expected: StatusCode,
@@ -609,9 +1055,522 @@ async fn expect_status(
     Ok(response)
 }
 
+const GIB: u64 = 1024 * 1024 * 1024;
+const CORPUS_CHUNK_BYTES: usize = 24 * 1024 * 1024;
+const FIXTURE_CONCURRENCY: usize = 8;
+const MAX_PROBE_IN_FLIGHT: usize = 256;
+const BENCH_NODE_ID: &str = "eggui-bench-node";
+const CORPUS_SEED: u64 = 0x4547_4755_4942_454e;
+
+impl BackendFiles {
+    fn stage(options: &Options, scratch: &Scratch) -> Result<Self, BenchError> {
+        let values = match options.backend_config.as_deref() {
+            Some(path) => read_private_settings(path)?,
+            None => BTreeMap::new(),
+        };
+        let mut control_password_file = None;
+        if options.control_backend == ControlBackend::Postgres {
+            let dsn = values
+                .get("EGGUI_CONTROL_DSN")
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| invalid_input("private backend config has no EGGUI_CONTROL_DSN"))?;
+            if dsn_carries_password(dsn) {
+                return Err(invalid_input("Postgres DSN must not contain a password; use EGGUI_CONTROL_PASSWORD in the private config").into());
+            }
+            let control_env = format!("EGGUI_CONTROL_BACKEND=postgres\nEGGUI_CONTROL_DSN={dsn}\n");
+            write_private_file(
+                &scratch.config_dir.join("control.env"),
+                control_env.as_bytes(),
+            )?;
+            if let Some(password) = values.get("EGGUI_CONTROL_PASSWORD")
+                && !password.is_empty()
+            {
+                let path = scratch.config_dir.join("control.password");
+                write_private_file(&path, password.as_bytes())?;
+                control_password_file = Some(path);
+            }
+        }
+
+        let mut s3_bucket = None;
+        let mut s3_region = None;
+        let mut s3_endpoint = None;
+        let mut s3_credentials_file = None;
+        if options.attachment_backend == AttachmentBackend::S3 {
+            let bucket = values
+                .get("EGGUI_S3_BUCKET")
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| invalid_input("private backend config has no EGGUI_S3_BUCKET"))?;
+            s3_bucket = Some(bucket.clone());
+            s3_region = values
+                .get("EGGUI_S3_REGION")
+                .cloned()
+                .filter(|v| !v.is_empty());
+            s3_endpoint = values
+                .get("EGGUI_S3_ENDPOINT")
+                .cloned()
+                .filter(|v| !v.is_empty());
+            let access = values.get("EGGUI_S3_ACCESS_KEY").filter(|v| !v.is_empty());
+            let secret = values.get("EGGUI_S3_SECRET_KEY").filter(|v| !v.is_empty());
+            match (access, secret, values.get("EGGUI_S3_CREDENTIALS_FILE")) {
+                (Some(_), None, _) | (None, Some(_), _) => {
+                    return Err(invalid_input(
+                        "private backend config must provide both S3 access and secret keys",
+                    )
+                    .into());
+                }
+                (Some(access), Some(secret), _) => {
+                    let path = scratch.config_dir.join("s3.credentials");
+                    let contents =
+                        format!("access_key_id = {access}\nsecret_access_key = {secret}\n");
+                    write_private_file(&path, contents.as_bytes())?;
+                    s3_credentials_file = Some(path);
+                }
+                (None, None, Some(path)) if !path.is_empty() => {
+                    let source = PathBuf::from(path);
+                    require_private_regular_file(&source)?;
+                    let contents = fs::read(&source)?;
+                    let target = scratch.config_dir.join("s3.credentials");
+                    write_private_file(&target, &contents)?;
+                    s3_credentials_file = Some(target);
+                }
+                (None, None, _) => {}
+            }
+        }
+        Ok(Self {
+            attachment_backend: options.attachment_backend,
+            control_password_file,
+            s3_bucket,
+            s3_region,
+            s3_endpoint,
+            s3_credentials_file,
+        })
+    }
+
+    fn apply_server_env(&self, command: &mut Command) -> io::Result<()> {
+        if let Some(path) = &self.control_password_file {
+            let password = fs::read_to_string(path)?;
+            command.env("EGGUI_CONTROL_PASSWORD", password.trim_end());
+        }
+        if self.attachment_backend == AttachmentBackend::S3 {
+            if let Some(bucket) = &self.s3_bucket {
+                command.env("EGGUI_S3_BUCKET", bucket);
+            }
+            if let Some(region) = &self.s3_region {
+                command.env("EGGUI_S3_REGION", region);
+            }
+            if let Some(endpoint) = &self.s3_endpoint {
+                command.env("EGGUI_S3_ENDPOINT", endpoint);
+            }
+            if let Some(path) = &self.s3_credentials_file {
+                command.env("EGGUI_S3_CREDENTIALS_FILE", path);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_std_env(&self, command: &mut StdCommand) -> io::Result<()> {
+        if let Some(path) = &self.control_password_file {
+            let password = fs::read_to_string(path)?;
+            command.env("EGGUI_CONTROL_PASSWORD", password.trim_end());
+        }
+        if self.attachment_backend == AttachmentBackend::S3 {
+            if let Some(bucket) = &self.s3_bucket {
+                command.env("EGGUI_S3_BUCKET", bucket);
+            }
+            if let Some(region) = &self.s3_region {
+                command.env("EGGUI_S3_REGION", region);
+            }
+            if let Some(endpoint) = &self.s3_endpoint {
+                command.env("EGGUI_S3_ENDPOINT", endpoint);
+            }
+            if let Some(path) = &self.s3_credentials_file {
+                command.env("EGGUI_S3_CREDENTIALS_FILE", path);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn read_private_settings(path: &Path) -> io::Result<BTreeMap<String, String>> {
+    require_private_regular_file(path)?;
+    let contents = fs::read_to_string(path)?;
+    let allowed = [
+        "EGGUI_CONTROL_DSN",
+        "EGGUI_CONTROL_PASSWORD",
+        "EGGUI_S3_BUCKET",
+        "EGGUI_S3_REGION",
+        "EGGUI_S3_ENDPOINT",
+        "EGGUI_S3_ACCESS_KEY",
+        "EGGUI_S3_SECRET_KEY",
+        "EGGUI_S3_CREDENTIALS_FILE",
+    ];
+    let mut values = BTreeMap::new();
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(invalid_input(
+                "private backend config contains a malformed line",
+            ));
+        };
+        let key = key.trim();
+        if !allowed.contains(&key) {
+            return Err(invalid_input(
+                "private backend config contains an unsupported key",
+            ));
+        }
+        if values
+            .insert(key.to_owned(), value.trim().to_owned())
+            .is_some()
+        {
+            return Err(invalid_input("private backend config repeats a key"));
+        }
+    }
+    Ok(values)
+}
+
+fn require_private_regular_file(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(invalid_input(
+            "backend secrets must be in a private regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(invalid_input("backend secret files must have mode 600"));
+        }
+    }
+    Ok(())
+}
+
+fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(contents)?;
+    file.sync_all()
+}
+
+fn dsn_carries_password(dsn: &str) -> bool {
+    let authority = dsn
+        .split_once("://")
+        .map(|(_, rest)| rest.split('/').next().unwrap_or(""))
+        .unwrap_or("");
+    let lowercase = dsn.to_ascii_lowercase();
+    let password_parameter = lowercase.match_indices("password").any(|(index, _)| {
+        let before = lowercase[..index].chars().next_back();
+        let key_boundary = before.is_none_or(|character| {
+            character.is_ascii_whitespace() || matches!(character, '?' | '&' | ';')
+        });
+        key_boundary
+            && lowercase[index + "password".len()..]
+                .trim_start()
+                .starts_with('=')
+    });
+    password_parameter
+        || authority
+            .rsplit_once('@')
+            .is_some_and(|(userinfo, _)| userinfo.contains(':'))
+}
+
+fn run_attachment_migration(
+    binary: &Path,
+    scratch: &Scratch,
+    backends: &BackendFiles,
+    account_id: &str,
+) -> Result<(), BenchError> {
+    let mut command = StdCommand::new(binary);
+    command
+        .arg("attachments")
+        .arg("migrate")
+        .arg("--account")
+        .arg(account_id)
+        .arg("--to")
+        .arg("s3")
+        .arg("--data-dir")
+        .arg(&scratch.data_dir)
+        .arg("--config-dir")
+        .arg(&scratch.config_dir)
+        .env_clear()
+        .env("HOME", &scratch.home_dir)
+        .env("TMPDIR", &scratch.temp_dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    backends.apply_std_env(&mut command)?;
+    let status = command.status()?;
+    if !status.success() {
+        return Err(io::Error::other("product attachment migration to S3 failed; check S3 service availability and the private backend config").into());
+    }
+    Ok(())
+}
+
+fn command_output(program: &str, args: &[&str]) -> Option<String> {
+    let output = StdCommand::new(program).args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8(output.stdout).ok()?.trim().to_owned();
+    (!value.is_empty()).then_some(value)
+}
+
+fn host_cpu_model() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    if let Some(model) = command_output("sysctl", &["-n", "machdep.cpu.brand_string"]) {
+        return Some(model);
+    }
+    if let Ok(contents) = fs::read_to_string("/proc/cpuinfo")
+        && let Some(model) = contents.lines().find_map(|line| {
+            line.split_once(':')
+                .filter(|(key, _)| matches!(key.trim(), "model name" | "Hardware"))
+                .map(|(_, value)| value.trim().to_owned())
+        })
+    {
+        return Some(model);
+    }
+    command_output("sysctl", &["-n", "hw.model"])
+}
+
+fn host_ram_bytes() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    if let Some(value) = command_output("sysctl", &["-n", "hw.memsize"])
+        && let Ok(bytes) = value.parse()
+    {
+        return Some(bytes);
+    }
+    fs::read_to_string("/proc/meminfo")
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            if key != "MemTotal" {
+                return None;
+            }
+            value
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+                .map(|kilobytes| kilobytes.saturating_mul(1024))
+        })
+}
+
+fn host_target_triple() -> Option<String> {
+    option_env!("TARGET").map(str::to_owned).or_else(|| {
+        command_output("rustc", &["-vV"]).and_then(|info| {
+            info.lines()
+                .find_map(|line| line.strip_prefix("host: ").map(str::to_owned))
+        })
+    })
+}
+
+fn storage_facts(path: &Path) -> (Option<String>, Option<u64>) {
+    let available = StdCommand::new("df")
+        .arg("-Pk")
+        .arg(path)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|text| {
+            text.lines().last().and_then(|line| {
+                line.split_whitespace()
+                    .nth(3)
+                    .and_then(|blocks| blocks.parse::<u64>().ok())
+                    .map(|blocks| blocks.saturating_mul(1024))
+            })
+        });
+    let mut storage_type = StdCommand::new("df")
+        .arg("-T")
+        .arg(path)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|text| {
+            text.lines()
+                .last()
+                .and_then(|line| line.split_whitespace().nth(1).map(str::to_owned))
+        });
+    #[cfg(target_os = "macos")]
+    if storage_type.is_none()
+        && let Some(info) = StdCommand::new("diskutil")
+            .arg("info")
+            .arg(path)
+            .output()
+            .ok()
+        && info.status.success()
+        && let Ok(info) = String::from_utf8(info.stdout)
+    {
+        storage_type = info.lines().find_map(|line| {
+            line.trim()
+                .strip_prefix("File System Personality:")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        });
+    }
+    (storage_type, available)
+}
+
+fn host_os_version() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    if let Some(version) = command_output("sw_vers", &["-productVersion"]) {
+        return Some(version);
+    }
+    command_output("uname", &["-r"])
+}
+
+fn corpus_compressibility(counts: &[u64; 256], total: u64) -> Option<f64> {
+    if total == 0 {
+        return None;
+    }
+    let entropy = counts
+        .iter()
+        .filter(|count| **count > 0)
+        .map(|count| {
+            let probability = *count as f64 / total as f64;
+            -probability * probability.log2()
+        })
+        .sum::<f64>();
+    Some((1.0 - entropy / 8.0).clamp(0.0, 1.0))
+}
+
+fn generate_corpus_chunk(index: u64, bytes: usize) -> (Vec<u8>, [u64; 256]) {
+    let mut state = CORPUS_SEED ^ index.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut result = Vec::with_capacity(bytes);
+    let mut counts = [0_u64; 256];
+    for _ in 0..bytes {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let value = state.wrapping_mul(0x2545_f491_4f6c_dd1d).rotate_right(17) as u8;
+        result.push(value);
+        counts[value as usize] += 1;
+    }
+    (result, counts)
+}
+
+async fn create_corpus(api: &ApiClient, bytes: u64) -> Result<CorpusFixture, BenchError> {
+    let mut objects = Vec::new();
+    let mut counts = [0_u64; 256];
+    let mut uploaded = 0_u64;
+    let mut index = 0_u64;
+    while uploaded < bytes {
+        let chunk_bytes = bytes
+            .saturating_sub(uploaded)
+            .min(CORPUS_CHUNK_BYTES as u64) as usize;
+        let (body, chunk_counts) = generate_corpus_chunk(index, chunk_bytes);
+        for (total, count) in counts.iter_mut().zip(chunk_counts) {
+            *total += count;
+        }
+        let filename = format!("eggui-bench-corpus-{index:06}.bin");
+        let response = api.upload_attachment(&filename, body).await?;
+        let recorded_bytes = response.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+        if recorded_bytes != chunk_bytes as u64 {
+            return Err(
+                io::Error::other("attachment API stored a different corpus byte count").into(),
+            );
+        }
+        let attachment_id = response
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| io::Error::other("attachment API response had no id"))?
+            .to_owned();
+        objects.push(CorpusObject {
+            attachment_id,
+            bytes: recorded_bytes,
+        });
+        uploaded = uploaded.saturating_add(recorded_bytes);
+        index += 1;
+    }
+    Ok(CorpusFixture {
+        objects,
+        bytes: uploaded,
+        compressibility_estimate: corpus_compressibility(&counts, uploaded),
+    })
+}
+
+async fn open_corpus(
+    api: &ApiClient,
+    corpus: &CorpusFixture,
+) -> Result<CorpusOpenReport, BenchError> {
+    let mut latencies = Vec::with_capacity(corpus.objects.len());
+    let mut returned_bytes = 0_u64;
+    let mut failures = 0;
+    for object in &corpus.objects {
+        let started = Instant::now();
+        match api.download_attachment(&object.attachment_id).await {
+            Ok(body) => {
+                returned_bytes = returned_bytes.saturating_add(body.len() as u64);
+                if body.len() as u64 != object.bytes {
+                    failures += 1;
+                }
+            }
+            Err(_) => failures += 1,
+        }
+        latencies.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    Ok(CorpusOpenReport {
+        requested_bytes: corpus.bytes,
+        returned_bytes,
+        requests: corpus.objects.len(),
+        failures,
+        latency_ms: Percentiles::from_samples(&latencies),
+    })
+}
+
+fn make_run_metadata(
+    options: &Options,
+    scratch: &Scratch,
+    setup_ms: f64,
+    corpus: Option<&CorpusFixture>,
+) -> RunMetadata {
+    let (storage_type, storage_free_bytes) = storage_facts(&scratch.target);
+    RunMetadata {
+        build_profile: if cfg!(debug_assertions) { "debug" } else { "release" },
+        target_triple: host_target_triple(),
+        cpu_model: host_cpu_model(),
+        cpu_cores: std::thread::available_parallelism().ok().map(usize::from),
+        ram_bytes: host_ram_bytes(),
+        os: std::env::consts::OS,
+        os_version: host_os_version(),
+        storage_type,
+        storage_free_bytes,
+        stored_accounts: options.stored_accounts,
+        active_accounts: options.active_accounts,
+        streams: if options.scenario.has_runs() { options.stream_count } else { 0 },
+        corpus_bytes: corpus.map_or(0, |corpus| corpus.bytes),
+        corpus_compressibility_estimate: corpus.and_then(|corpus| corpus.compressibility_estimate),
+        corpus_generation: corpus.map(|_| "deterministic xorshift64* byte stream; fixed seed; 24 MiB chunks uploaded with POST /api/v1/attachments; entropy-based compressibility estimate".to_owned()),
+        control_backend: options.control_backend,
+        attachment_backend: options.attachment_backend,
+        topology: options.topology,
+        setup_ms,
+    }
+}
+
 async fn run_benchmark(options: Options) -> Result<(), BenchError> {
     let server_binary = sibling_server_binary()?;
     let scratch = Scratch::create()?;
+    let backends = BackendFiles::stage(&options, &scratch)?;
+    if let Some(free_bytes) = storage_facts(&scratch.target).1
+        && options.corpus_bytes > free_bytes
+    {
+        return Err(
+            invalid_input("requested corpus exceeds currently available scratch storage").into(),
+        );
+    }
+    let setup_started = Instant::now();
     let mock = if options.scenario.has_runs() {
         Some(
             start_mock_provider(MockConfig {
@@ -624,9 +1583,24 @@ async fn run_benchmark(options: Options) -> Result<(), BenchError> {
     } else {
         None
     };
-    let (mut child, base) = start_egg_server(&scratch, &server_binary).await?;
-    let admin = ApiClient::new(base.clone())?;
-    wait_until_ready(&admin, &mut child).await?;
+    let content_port = free_loopback_port().await?;
+    let content_endpoint = format!("http://127.0.0.1:{content_port}");
+    let (provisioner, provisioner_base) = start_egg_server(
+        &scratch,
+        &server_binary,
+        &backends,
+        ServerRole::Single,
+        content_port,
+        &scratch.data_dir,
+        Some(&content_endpoint),
+    )
+    .await?;
+    let mut children = vec![provisioner];
+    let provisioner_api = ApiClient::new(provisioner_base.clone())?;
+    if let Err(error) = wait_until_ready(&provisioner_api, &mut children[0]).await {
+        return Err(startup_error(error, options.control_backend, &scratch));
+    }
+    let admin = ApiClient::new(provisioner_base.clone())?;
     admin
         .json(
             Method::POST,
@@ -636,30 +1610,159 @@ async fn run_benchmark(options: Options) -> Result<(), BenchError> {
         )
         .await?;
     refuse_nonempty_scratch(&admin).await?;
-    let metrics_before = admin.text("/api/v1/admin/metrics", StatusCode::OK).await?;
 
-    let started = Instant::now();
     let tag = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos()
         % 100_000_000;
-    let mut users = create_accounts(&admin, options.account_count, tag).await?;
+    let fixture = create_accounts(
+        &admin,
+        options.stored_accounts,
+        options.active_accounts,
+        tag,
+        options.topology == Topology::Router,
+        BENCH_NODE_ID,
+    )
+    .await?;
     let mut connections = Vec::new();
-    if let Some(mock) = mock.as_ref() {
+    if let Some(mock) = mock.as_ref()
+        && options.scenario.has_runs()
+    {
         let mock_base = format!("http://{}/v1", mock.address());
-        for user in &mut users {
+        for user in &fixture.active_users {
             login_user(user).await?;
             connections.push(create_connection(&user.api, &mock_base).await?);
         }
+    } else {
+        for user in &fixture.active_users {
+            login_user(user).await?;
+        }
     }
+    let corpus = if options.corpus_bytes > 0 {
+        let user = fixture
+            .active_users
+            .first()
+            .ok_or_else(|| invalid_input("a corpus requires at least one active account"))?;
+        Some(create_corpus(&user.api, options.corpus_bytes).await?)
+    } else {
+        None
+    };
+
+    let mut final_base = provisioner_base.clone();
+    let needs_s3_migration =
+        options.attachment_backend == AttachmentBackend::S3 && corpus.is_some();
+    let needs_restart = options.topology == Topology::Router || needs_s3_migration;
+    if needs_restart {
+        stop_server(&mut children[0]).await;
+        if needs_s3_migration {
+            let corpus_owner = fixture
+                .active_users
+                .first()
+                .ok_or_else(|| invalid_input("S3 fixture migration requires an active account"))?;
+            run_attachment_migration(
+                &server_binary,
+                &scratch,
+                &backends,
+                &corpus_owner.account_id,
+            )?;
+        }
+        match options.topology {
+            Topology::Single => {
+                let (server, base) = start_egg_server(
+                    &scratch,
+                    &server_binary,
+                    &backends,
+                    ServerRole::Single,
+                    content_port,
+                    &scratch.data_dir,
+                    Some(&content_endpoint),
+                )
+                .await?;
+                children.push(server);
+                final_base = base.clone();
+                let api = ApiClient::new(base)?;
+                if let Err(error) = wait_until_ready(&api, children.last_mut().unwrap()).await {
+                    return Err(startup_error(error, options.control_backend, &scratch));
+                }
+            }
+            Topology::Router => {
+                let (content, base) = start_egg_server(
+                    &scratch,
+                    &server_binary,
+                    &backends,
+                    ServerRole::Content,
+                    content_port,
+                    &scratch.data_dir,
+                    Some(&content_endpoint),
+                )
+                .await?;
+                children.push(content);
+                let api = ApiClient::new(base)?;
+                if let Err(error) = wait_until_ready(&api, children.last_mut().unwrap()).await {
+                    return Err(startup_error(error, options.control_backend, &scratch));
+                }
+                let router_data = scratch.root.join("router-data");
+                fs::create_dir(&router_data)?;
+                let router_port = free_loopback_port().await?;
+                let (router, router_base) = start_egg_server(
+                    &scratch,
+                    &server_binary,
+                    &backends,
+                    ServerRole::Router,
+                    router_port,
+                    &router_data,
+                    None,
+                )
+                .await?;
+                children.push(router);
+                final_base = router_base.clone();
+                let api = ApiClient::new(router_base)?;
+                if let Err(error) = wait_until_ready(&api, children.last_mut().unwrap()).await {
+                    return Err(startup_error(error, options.control_backend, &scratch));
+                }
+            }
+        }
+    }
+    let final_admin = admin.at_base(final_base.clone());
+    let users = fixture
+        .active_users
+        .into_iter()
+        .map(|mut user| {
+            user.api.base = final_base.clone();
+            user
+        })
+        .collect::<Vec<_>>();
+    let setup_ms = setup_started.elapsed().as_secs_f64() * 1000.0;
+    let metrics_before = final_admin
+        .text("/api/v1/admin/metrics", StatusCode::OK)
+        .await?;
+    let scenario_started = Instant::now();
+    let corpus_open = if matches!(
+        options.scenario,
+        Scenario::Open | Scenario::Stream | Scenario::Replay
+    ) {
+        match (corpus.as_ref(), users.first()) {
+            (Some(corpus), Some(user)) => Some(open_corpus(&user.api, corpus).await?),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let probe = if options.scenario == Scenario::Probe {
+        Some(run_probe(&final_admin, options.probe_requests, options.probe_rps).await?)
+    } else {
+        None
+    };
     let timings = if options.scenario.has_runs() {
         run_scenario(options.scenario, options.stream_count, users, connections).await?
     } else {
         Vec::new()
     };
-    let metrics_after = admin.text("/api/v1/admin/metrics", StatusCode::OK).await?;
-    let wall_duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let wall_duration_ms = scenario_started.elapsed().as_secs_f64() * 1000.0;
+    let metrics_after = final_admin
+        .text("/api/v1/admin/metrics", StatusCode::OK)
+        .await?;
     let first_events = timings
         .iter()
         .filter_map(|timing| timing.first_event_ms)
@@ -674,7 +1777,7 @@ async fn run_benchmark(options: Options) -> Result<(), BenchError> {
         .collect::<Vec<_>>();
     let report = Report {
         scenario: options.scenario,
-        account_count: options.account_count,
+        account_count: options.stored_accounts,
         stream_count: timings.len(),
         wall_duration_ms,
         first_event_ms: Percentiles::from_samples(&first_events),
@@ -683,6 +1786,9 @@ async fn run_benchmark(options: Options) -> Result<(), BenchError> {
         peak_rss_bytes: peak_rss_bytes(),
         metrics_before,
         metrics_after,
+        run_metadata: make_run_metadata(&options, &scratch, setup_ms, corpus.as_ref()),
+        probe,
+        corpus_open,
     };
     scratch.verify_ownership()?;
     let report_path = scratch.root.join("report.json");
@@ -695,10 +1801,23 @@ async fn run_benchmark(options: Options) -> Result<(), BenchError> {
         .open(&report_path)?;
     report_file.write_all(&serde_json::to_vec_pretty(&report)?)?;
     report_file.sync_all()?;
-    stop_server(&mut child).await;
+    for child in &mut children {
+        stop_server(child).await;
+    }
     println!("report: {}", report_path.display());
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
+}
+
+fn startup_error(error: BenchError, backend: ControlBackend, scratch: &Scratch) -> BenchError {
+    let message = match backend {
+        ControlBackend::Postgres => format!(
+            "Postgres control backend did not become ready; verify the private backend config and dedicated empty bench database. Scratch log: {}",
+            scratch.root.join("server.log").display()
+        ),
+        ControlBackend::Sqlite => format!("isolated EggUI server did not become ready: {error}"),
+    };
+    io::Error::other(message).into()
 }
 
 fn sibling_server_binary() -> Result<PathBuf, BenchError> {
@@ -725,24 +1844,41 @@ async fn free_loopback_port() -> io::Result<u16> {
     Ok(listener.local_addr()?.port())
 }
 
-async fn start_egg_server(scratch: &Scratch, binary: &Path) -> Result<(Child, String), BenchError> {
+async fn start_egg_server(
+    scratch: &Scratch,
+    binary: &Path,
+    backends: &BackendFiles,
+    role: ServerRole,
+    port: u16,
+    data_dir: &Path,
+    node_endpoint: Option<&str>,
+) -> Result<(Child, String), BenchError> {
     scratch.verify_ownership()?;
-    let port = free_loopback_port().await?;
+    if !data_dir.starts_with(&scratch.root) {
+        return Err(invalid_input("server data directory is outside owned scratch").into());
+    }
     let widget_port = free_loopback_port().await?;
     let bind = format!("127.0.0.1:{port}");
     let base = format!("http://{bind}");
-    let log_file = File::create(scratch.root.join("server.log"))?;
+    let log_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(scratch.root.join("server.log"))?;
     let stdout = log_file.try_clone()?;
-    let mut child = Command::new(binary)
+    let mut command = Command::new(binary);
+    command
         .arg("serve")
         .arg("--bind")
         .arg(&bind)
         .arg("--widget-port")
         .arg(widget_port.to_string())
         .arg("--data-dir")
-        .arg(&scratch.data_dir)
+        .arg(data_dir)
         .arg("--config-dir")
         .arg(&scratch.config_dir)
+        .arg("--role")
+        .arg(role.as_str())
+        .arg("--no-workers")
         .env_clear()
         .env("HOME", &scratch.home_dir)
         .env("TMPDIR", &scratch.temp_dir)
@@ -750,13 +1886,16 @@ async fn start_egg_server(scratch: &Scratch, binary: &Path) -> Result<(Child, St
         .env("RUST_LOG", "warn")
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(log_file))
-        .kill_on_drop(true)
-        .spawn()?;
-    let client = ApiClient::new(base.clone())?;
-    if let Err(error) = wait_until_ready(&client, &mut child).await {
-        stop_server(&mut child).await;
-        return Err(error);
+        .kill_on_drop(true);
+    if let Some(endpoint) = node_endpoint {
+        command
+            .arg("--node-id")
+            .arg(BENCH_NODE_ID)
+            .arg("--endpoint")
+            .arg(endpoint);
     }
+    backends.apply_server_env(&mut command)?;
+    let child = command.spawn()?;
     Ok((child, base))
 }
 
@@ -811,31 +1950,72 @@ async fn refuse_nonempty_scratch(admin: &ApiClient) -> Result<(), BenchError> {
 
 async fn create_accounts(
     admin: &ApiClient,
-    account_count: usize,
+    stored_count: usize,
+    active_count: usize,
     tag: u128,
-) -> Result<Vec<BenchUser>, BenchError> {
-    let mut users = Vec::with_capacity(account_count);
-    for index in 0..account_count {
-        let username = format!("bench-{tag:08x}-{index}");
-        admin
-            .json(
-                Method::POST,
-                "/api/v1/admin/accounts",
-                Some(json!({
-                    "username": username,
-                    "password": INITIAL_USER_PASSWORD,
-                    "display_name": format!("Bench {index}"),
-                    "role": "user"
-                })),
-                StatusCode::CREATED,
-            )
-            .await?;
-        users.push(BenchUser {
+    place_accounts: bool,
+    node_id: &str,
+) -> Result<AccountFixture, BenchError> {
+    let mut tasks = JoinSet::new();
+    let mut next = 0_usize;
+    let mut created = Vec::with_capacity(stored_count);
+    while next < stored_count || !tasks.is_empty() {
+        while next < stored_count && tasks.len() < FIXTURE_CONCURRENCY {
+            let index = next;
+            next += 1;
+            let admin = admin.clone();
+            let username = format!("bench-{tag:08x}-{index}");
+            let node_id = node_id.to_owned();
+            tasks.spawn(async move {
+                let response = admin
+                    .json(
+                        Method::POST,
+                        "/api/v1/admin/accounts",
+                        Some(json!({
+                            "username": username,
+                            "password": INITIAL_USER_PASSWORD,
+                            "display_name": format!("Bench {index}"),
+                            "role": "user"
+                        })),
+                        StatusCode::CREATED,
+                    )
+                    .await?;
+                let account_id = response
+                    .get("account")
+                    .and_then(|account| account.get("id"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| io::Error::other("admin account response had no account id"))?
+                    .to_owned();
+                if place_accounts {
+                    admin
+                        .json(
+                            Method::POST,
+                            &format!("/api/v1/admin/accounts/{account_id}/placement"),
+                            Some(json!({ "node_id": node_id, "expected_generation": null })),
+                            StatusCode::OK,
+                        )
+                        .await?;
+                }
+                Ok::<_, BenchError>((index, account_id, username))
+            });
+        }
+        let result = tasks
+            .join_next()
+            .await
+            .ok_or_else(|| io::Error::other("fixture setup task queue ended unexpectedly"))???;
+        created.push(result);
+    }
+    created.sort_by_key(|(index, _, _)| *index);
+    let mut active_users = Vec::with_capacity(active_count);
+    for (index, account_id, username) in created.into_iter().take(active_count) {
+        let _ = index;
+        active_users.push(BenchUser {
+            account_id,
             username,
             api: ApiClient::new(admin.base.clone())?,
         });
     }
-    Ok(users)
+    Ok(AccountFixture { active_users })
 }
 
 async fn login_user(user: &BenchUser) -> Result<(), BenchError> {
@@ -890,6 +2070,126 @@ async fn create_connection(api: &ApiClient, base_url: &str) -> Result<String, Be
         .and_then(Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| io::Error::other("created mock connection response had no id").into())
+}
+
+async fn run_probe(
+    admin: &ApiClient,
+    requests: usize,
+    request_rate: usize,
+) -> Result<ProbeReport, BenchError> {
+    const ROUTES: [&str; 3] = [
+        "/api/v1/readyz",
+        "/api/v1/admin/accounts",
+        "/api/v1/admin/nodes",
+    ];
+    let scheduled = Instant::now();
+    let mut tasks = JoinSet::new();
+    let mut samples = Vec::with_capacity(requests);
+    for index in 0..requests {
+        let offset_ns = (index as u128 * 1_000_000_000_u128 / request_rate as u128)
+            .min(u64::MAX as u128) as u64;
+        let due = Duration::from_nanos(offset_ns);
+        let delay = due.saturating_sub(scheduled.elapsed());
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        if tasks.len() >= MAX_PROBE_IN_FLIGHT {
+            samples.push(
+                tasks
+                    .join_next()
+                    .await
+                    .ok_or_else(|| io::Error::other("probe task queue ended unexpectedly"))??,
+            );
+        }
+        let api = admin.clone();
+        let path = ROUTES[index % ROUTES.len()].to_owned();
+        tasks.spawn(async move {
+            let started = Instant::now();
+            let mut status = None;
+            let mut transport_failure = false;
+            match api.send_json(Method::GET, &path, None).await {
+                Ok(response) => {
+                    status = Some(response.status().as_u16());
+                    let mut body = response.bytes_stream();
+                    while let Some(chunk) = body.next().await {
+                        if chunk.is_err() {
+                            transport_failure = true;
+                            break;
+                        }
+                    }
+                }
+                Err(_) => transport_failure = true,
+            }
+            ProbeSample {
+                path,
+                latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                status,
+                transport_failure,
+            }
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        samples.push(result?);
+    }
+    let completed_requests = samples.len();
+    let failures = samples
+        .iter()
+        .filter(|sample| {
+            sample.transport_failure
+                || sample
+                    .status
+                    .is_none_or(|status| !(200..300).contains(&status))
+        })
+        .count();
+    let mut grouped: BTreeMap<String, Vec<ProbeSample>> = BTreeMap::new();
+    for sample in samples {
+        grouped.entry(sample.path.clone()).or_default().push(sample);
+    }
+    let routes = grouped
+        .into_iter()
+        .map(|(path, samples)| {
+            let http_failures = samples
+                .iter()
+                .filter(|sample| {
+                    sample
+                        .status
+                        .is_some_and(|status| !(200..300).contains(&status))
+                })
+                .count();
+            let transport_failures = samples
+                .iter()
+                .filter(|sample| sample.transport_failure || sample.status.is_none())
+                .count();
+            ProbeRouteReport {
+                path,
+                requests: samples.len(),
+                failures: samples
+                    .iter()
+                    .filter(|sample| {
+                        sample.transport_failure
+                            || sample
+                                .status
+                                .is_none_or(|status| !(200..300).contains(&status))
+                    })
+                    .count(),
+                http_failures,
+                transport_failures,
+                latency_ms: Percentiles::from_samples(
+                    &samples
+                        .iter()
+                        .map(|sample| sample.latency_ms)
+                        .collect::<Vec<_>>(),
+                ),
+            }
+        })
+        .collect();
+    Ok(ProbeReport {
+        request_rate_per_second: request_rate,
+        requested_requests: requests,
+        completed_requests,
+        failures,
+        routes,
+    })
 }
 
 async fn run_scenario(
@@ -1247,6 +2547,29 @@ mod tests {
             peak_rss_bytes: Some(1024),
             metrics_before: "before".into(),
             metrics_after: "after".into(),
+            run_metadata: RunMetadata {
+                build_profile: "release",
+                target_triple: None,
+                cpu_model: None,
+                cpu_cores: None,
+                ram_bytes: None,
+                os: "test",
+                os_version: None,
+                storage_type: None,
+                storage_free_bytes: None,
+                stored_accounts: 3,
+                active_accounts: 3,
+                streams: 2,
+                corpus_bytes: 0,
+                corpus_compressibility_estimate: None,
+                corpus_generation: None,
+                control_backend: ControlBackend::Sqlite,
+                attachment_backend: AttachmentBackend::Local,
+                topology: Topology::Single,
+                setup_ms: 1.0,
+            },
+            probe: None,
+            corpus_open: None,
         };
         let value = serde_json::to_value(report).unwrap();
         for key in [
@@ -1267,6 +2590,9 @@ mod tests {
         assert_eq!(value["first_event_ms"]["p50"], 1.0);
         assert_eq!(value["inter_event_interval_ms"]["p99"], Value::Null);
         assert_eq!(value["metrics_before"], "before");
+        assert_eq!(value["run_metadata"]["stored_accounts"], 3);
+        assert!(value.get("probe").is_none());
+        assert!(value.get("corpus_open").is_none());
     }
 
     #[test]
@@ -1287,6 +2613,21 @@ mod tests {
         ] {
             assert!(required.iter().any(|value| value == key));
         }
+        for key in ["run_metadata", "probe", "corpus_open"] {
+            assert!(
+                schema["properties"].get(key).is_some(),
+                "missing schema property {key}"
+            );
+            assert!(
+                !required.iter().any(|value| value == key),
+                "new field {key} must remain optional for old reports"
+            );
+        }
+        assert_eq!(
+            schema["properties"]["probe"]["properties"]["routes"]["type"],
+            "array"
+        );
+        assert!(schema["properties"]["corpus_open"]["required"].is_array());
     }
 
     #[test]
@@ -1300,8 +2641,129 @@ mod tests {
             panic!("expected scenario action");
         };
         assert!(options.dry_run);
-        assert_eq!(options.account_count, 4);
+        assert_eq!(options.stored_accounts, 4);
+        assert_eq!(options.active_accounts, 4);
         assert_eq!(options.stream_count, 7);
+    }
+
+    #[test]
+    fn stored_accounts_are_separate_from_bounded_active_accounts() {
+        let Action::Run(idle) = parse_args(
+            ["idle", "--dry-run", "--stored-accounts", "10000"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .unwrap() else {
+            panic!("expected idle scenario action");
+        };
+        assert_eq!(idle.stored_accounts, 10_000);
+        assert_eq!(idle.active_accounts, 0);
+
+        let Action::Run(stream) = parse_args(
+            [
+                "stream",
+                "--dry-run",
+                "--stored-accounts",
+                "10000",
+                "--streams",
+                "50",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap() else {
+            panic!("expected stream scenario action");
+        };
+        assert_eq!(stream.active_accounts, 50);
+        assert_eq!(stream.corpus_bytes, GIB);
+        assert!(
+            parse_args(
+                ["stream", "--corpus-bytes", "1024"]
+                    .into_iter()
+                    .map(str::to_owned),
+            )
+            .is_err()
+        );
+
+        let Action::Run(probe) = parse_args(
+            [
+                "probe",
+                "--dry-run",
+                "--attachment-backend",
+                "s3",
+                "--backend-config",
+                "private.env",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap() else {
+            panic!("expected probe scenario action");
+        };
+        assert_eq!(probe.active_accounts, 0);
+        assert_eq!(probe.corpus_bytes, 0);
+    }
+
+    #[test]
+    fn router_topology_requires_shared_postgres_and_private_config() {
+        assert!(
+            parse_args(
+                ["idle", "--topology", "router"]
+                    .into_iter()
+                    .map(str::to_owned),
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args(
+                [
+                    "idle",
+                    "--topology",
+                    "router",
+                    "--control-backend",
+                    "postgres"
+                ]
+                .into_iter()
+                .map(str::to_owned),
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args(
+                [
+                    "idle",
+                    "--topology",
+                    "router",
+                    "--control-backend",
+                    "postgres",
+                    "--backend-config",
+                    "private.env",
+                ]
+                .into_iter()
+                .map(str::to_owned),
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn postgres_passwords_are_rejected_in_uri_and_keyword_forms() {
+        assert!(dsn_carries_password(
+            "postgres://bench:secret@localhost/control"
+        ));
+        assert!(dsn_carries_password(
+            "host=localhost dbname=control PASSWORD = secret"
+        ));
+        assert!(!dsn_carries_password("postgres://bench@localhost/control"));
+    }
+
+    #[test]
+    fn generated_corpus_chunks_are_reproducible() {
+        let first = generate_corpus_chunk(3, 256);
+        let second = generate_corpus_chunk(3, 256);
+        assert_eq!(first, second);
+        assert_eq!(first.0.len(), 256);
+        assert_eq!(first.1.iter().sum::<u64>(), 256);
     }
 
     #[test]
