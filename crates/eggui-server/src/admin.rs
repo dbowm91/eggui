@@ -112,7 +112,7 @@ pub async fn create_account(
         Ok(None) => {}
         Err(e) => return control_failure(&e),
     }
-    let hash = match eggui_control::password::hash_password(&payload.password) {
+    let hash = match crate::password_hash::hash_password(&payload.password).await {
         Ok(v) => v,
         Err(_) => {
             return api_error(
@@ -222,7 +222,7 @@ pub async fn update_account(
         state.auth.authorization.invalidate_account(&account_id);
     }
     if let Some(password) = payload.password.as_deref() {
-        let hash = match eggui_control::password::hash_password(password) {
+        let hash = match crate::password_hash::hash_password(password).await {
             Ok(v) => v,
             Err(_) => {
                 return api_error(

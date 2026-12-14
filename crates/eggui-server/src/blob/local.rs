@@ -5,6 +5,8 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -205,6 +207,47 @@ impl LocalBlobStore {
         Ok((parent, target))
     }
 
+    fn write_file_atomically(parent: &Path, target: &Path, source: &Path) -> Result<(), BlobError> {
+        let mut temporary = None;
+        for _ in 0..100 {
+            let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let name = format!(".blobtmp-{}-{counter}", std::process::id());
+            let path = parent.join(name);
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            match options.open(&path) {
+                Ok(file) => {
+                    temporary = Some((path, file));
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(BlobError::Io(error.to_string())),
+            }
+        }
+        let Some((temporary_path, mut target_file)) = temporary else {
+            return Err(BlobError::Io(
+                "could not allocate a unique temporary blob file".to_owned(),
+            ));
+        };
+        let copy_result = (|| {
+            let mut source_file = fs::File::open(source)?;
+            std::io::copy(&mut source_file, &mut target_file)?;
+            target_file.sync_all()
+        })();
+        drop(target_file);
+        if let Err(error) = copy_result {
+            let _ = fs::remove_file(&temporary_path);
+            return Err(BlobError::Io(error.to_string()));
+        }
+        if let Err(error) = fs::rename(&temporary_path, target) {
+            let _ = fs::remove_file(&temporary_path);
+            return Err(BlobError::Io(error.to_string()));
+        }
+        Ok(())
+    }
+
     fn write_atomically(parent: &Path, target: &Path, bytes: &[u8]) -> Result<(), BlobError> {
         let mut temporary = None;
         for _ in 0..100 {
@@ -268,6 +311,49 @@ impl BlobStore for LocalBlobStore {
         Ok(ObjectStat {
             key: relative.to_string_lossy().into_owned(),
             bytes: bytes.len() as u64,
+            sha256: Some(named_hash.to_owned()),
+        })
+    }
+
+    async fn put_file(
+        &self,
+        key: &str,
+        path: &Path,
+        sha256: &str,
+        len: u64,
+    ) -> Result<ObjectStat, BlobError> {
+        let relative = Self::validate_key(key)?;
+        let named_hash = key_hash(key).expect("validated blob key has a hash");
+        if named_hash != sha256 {
+            return Err(BlobError::HashMismatch {
+                key: key.to_owned(),
+                expected: named_hash.to_owned(),
+                actual: sha256.to_owned(),
+            });
+        }
+        let (actual, actual_len) = super::sha256_file(path).await?;
+        if actual_len != len {
+            return Err(BlobError::Invalid("staged blob length changed".to_owned()));
+        }
+        if actual != sha256 {
+            return Err(BlobError::HashMismatch {
+                key: key.to_owned(),
+                expected: sha256.to_owned(),
+                actual,
+            });
+        }
+        let store = self.clone();
+        let key_owned = key.to_owned();
+        let source = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let (parent, target) = store.resolve_write_path(&key_owned)?;
+            Self::write_file_atomically(&parent, &target, &source)
+        })
+        .await
+        .map_err(|error| BlobError::Io(error.to_string()))??;
+        Ok(ObjectStat {
+            key: relative.to_string_lossy().into_owned(),
+            bytes: len,
             sha256: Some(named_hash.to_owned()),
         })
     }
@@ -448,6 +534,32 @@ mod tests {
         let root = tempfile::tempdir().expect("temporary directory");
         let store = LocalBlobStore::new(root.path());
         run_contract(&store).await.expect("blob contract passed");
+    }
+
+    #[tokio::test]
+    async fn staged_put_installs_verified_bytes_and_refuses_a_changed_source() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let staged = root.path().join("staged.blob");
+        let bytes = b"staged body";
+        fs::write(&staged, bytes).expect("write staged bytes");
+        let store = LocalBlobStore::new(root.path().join("store"));
+        let hash = sha256_hex(bytes);
+        let key = object_key("staged-test", &hash);
+        let stat = store
+            .put_file(&key, &staged, &hash, bytes.len() as u64)
+            .await
+            .expect("install staged blob");
+        assert_eq!(stat.bytes, bytes.len() as u64);
+        assert_eq!(store.get_verified(&key).await.unwrap(), bytes);
+
+        fs::write(&staged, b"tamper body").expect("change staged bytes");
+        assert!(matches!(
+            store
+                .put_file(&key, &staged, &hash, bytes.len() as u64)
+                .await,
+            Err(BlobError::HashMismatch { .. })
+        ));
+        assert_eq!(store.get_verified(&key).await.unwrap(), bytes);
     }
 
     #[tokio::test]

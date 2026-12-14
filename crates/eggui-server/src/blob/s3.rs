@@ -2,7 +2,9 @@
 //!
 //! Requests use path-style S3 REST endpoints and the local SigV4 signer.
 
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, path::Path, time::Duration};
+
+use tokio_util::io::ReaderStream;
 
 use async_trait::async_trait;
 use quick_xml::{Reader, events::Event};
@@ -249,6 +251,81 @@ impl S3BlobStore {
             .map_err(|_| self.backend_error(operation))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn send_file(
+        &self,
+        operation: &str,
+        method: Method,
+        raw_path: &str,
+        encoded_path: &str,
+        path: &Path,
+        len: u64,
+        payload_hash: &str,
+        mut headers: Vec<(String, String)>,
+    ) -> Result<Response, BlobError> {
+        if !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("accept"))
+        {
+            headers.push(("accept".to_owned(), "*/*".to_owned()));
+        }
+        headers.push(("content-length".to_owned(), len.to_string()));
+        let endpoint = endpoint_parts(&self.config).map_err(|_| self.invalid_error(operation))?;
+        let url = build_request_url(&endpoint, encoded_path, &[])
+            .map_err(|_| self.invalid_error(operation))?;
+        let mut request_headers = HeaderMap::new();
+        request_headers.insert(
+            HOST,
+            HeaderValue::from_str(&endpoint.authority)
+                .map_err(|_| self.invalid_error(operation))?,
+        );
+
+        if let Some(credentials) = self.credentials(operation)? {
+            let request = SignRequest::new(
+                method.as_str(),
+                &endpoint.authority,
+                raw_path,
+                Vec::new(),
+                headers.clone(),
+                Vec::new(),
+            );
+            let timestamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+            let signed = signing::sign_payload_hash(
+                &request,
+                &credentials,
+                &self.config.region,
+                signing::SERVICE,
+                &timestamp,
+                payload_hash,
+            )
+            .map_err(|_| self.backend_error(operation))?;
+            for (name, value) in signed {
+                insert_header(&mut request_headers, &name, &value)
+                    .map_err(|_| self.invalid_error(operation))?;
+            }
+        }
+        for (name, value) in headers {
+            insert_header(&mut request_headers, &name, &value)
+                .map_err(|_| self.invalid_error(operation))?;
+        }
+        request_headers.insert(
+            CONTENT_LENGTH,
+            HeaderValue::from_str(&len.to_string()).map_err(|_| self.invalid_error(operation))?,
+        );
+
+        let file = tokio::fs::File::open(path)
+            .await
+            .map_err(|error| BlobError::Io(error.to_string()))?;
+        let body = reqwest::Body::wrap_stream(ReaderStream::new(file));
+        self.http
+            .request(method, url)
+            .headers(request_headers)
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| self.backend_error(operation))
+    }
+
     async fn download(
         &self,
         key: &str,
@@ -368,6 +445,55 @@ impl BlobStore for S3BlobStore {
             key: key.to_owned(),
             bytes: bytes.len() as u64,
             sha256: Some(actual),
+        })
+    }
+
+    async fn put_file(
+        &self,
+        key: &str,
+        path: &Path,
+        sha256: &str,
+        len: u64,
+    ) -> Result<ObjectStat, BlobError> {
+        validate_key(key)?;
+        let expected_key_hash = key_hash(key).expect("validated S3 key has a hash");
+        if expected_key_hash != sha256 {
+            return Err(BlobError::HashMismatch {
+                key: key.to_owned(),
+                expected: expected_key_hash.to_owned(),
+                actual: sha256.to_owned(),
+            });
+        }
+        let (actual, actual_len) = super::sha256_file(path).await?;
+        if actual_len != len {
+            return Err(BlobError::Invalid("staged blob length changed".to_owned()));
+        }
+        if actual != sha256 {
+            return Err(BlobError::HashMismatch {
+                key: key.to_owned(),
+                expected: sha256.to_owned(),
+                actual,
+            });
+        }
+        let response = self
+            .send_file(
+                "put",
+                Method::PUT,
+                &raw_object_path(&self.config.bucket, key),
+                &object_path(&self.config.bucket, key),
+                path,
+                len,
+                sha256,
+                vec![("x-amz-meta-sha256".to_owned(), sha256.to_owned())],
+            )
+            .await?;
+        if response.status() != StatusCode::OK {
+            return Err(self.failure("put", response).await);
+        }
+        Ok(ObjectStat {
+            key: key.to_owned(),
+            bytes: len,
+            sha256: Some(sha256.to_owned()),
         })
     }
 
@@ -926,11 +1052,16 @@ mod tests {
 
         let bytes = b"a MinIO-compatible attachment";
         let hash = sha256_hex(bytes);
+        let staged_dir = tempfile::tempdir().expect("staging directory");
+        let staged_path = staged_dir.path().join("attachment.part");
+        std::fs::write(&staged_path, bytes).expect("write staged attachment");
         let account = format!("s3-test-{}", uuid::Uuid::new_v4());
         let key = super::super::object_key(&account, &hash);
         let prefix = format!("accounts/{account}/attachments/");
         let exercise = async {
-            let put = store.put(&key, bytes, &hash).await?;
+            let put = store
+                .put_file(&key, &staged_path, &hash, bytes.len() as u64)
+                .await?;
             let get = store.get(&key).await?;
             let verified = store.get_verified(&key).await?;
             let range = store.get_range(&key, ByteRange::new(2, 7)).await?;

@@ -191,16 +191,58 @@ impl SignRequest {
     }
 }
 
-/// The headers a signed request carries.
-///
-/// The returned headers are the ones the caller adds to the request: the
-/// timestamp, the payload hash and the authorization.
+/// Sign a request whose in-memory body is available to hash.
 pub fn sign(
     request: &SignRequest,
     credentials: &Credentials,
     region: &str,
     service: &str,
     timestamp: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let payload_hash = hex_sha256(&request.body);
+    sign_with_payload_hash(
+        request,
+        credentials,
+        region,
+        service,
+        timestamp,
+        &payload_hash,
+    )
+}
+
+/// Sign a request using a digest computed incrementally from a staged file.
+pub fn sign_payload_hash(
+    request: &SignRequest,
+    credentials: &Credentials,
+    region: &str,
+    service: &str,
+    timestamp: &str,
+    payload_hash: &str,
+) -> Result<Vec<(String, String)>, String> {
+    if payload_hash.len() != 64
+        || !payload_hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err("the signing payload hash is not lowercase SHA-256 hex".into());
+    }
+    sign_with_payload_hash(
+        request,
+        credentials,
+        region,
+        service,
+        timestamp,
+        payload_hash,
+    )
+}
+
+fn sign_with_payload_hash(
+    request: &SignRequest,
+    credentials: &Credentials,
+    region: &str,
+    service: &str,
+    timestamp: &str,
+    payload_hash: &str,
 ) -> Result<Vec<(String, String)>, String> {
     // The timestamp is "YYYYMMDDTHHMMSSZ" and the day is its first eight
     // characters.
@@ -209,7 +251,7 @@ pub fn sign(
     }
     let stamp = &timestamp[..8];
 
-    let payload_hash = hex_sha256(&request.body);
+    let payload_hash = payload_hash.to_owned();
 
     let mut headers = request.headers.clone();
     headers.push(("host".to_owned(), request.host.clone()));

@@ -103,6 +103,7 @@ mod memory_eval;
 mod memory_quote;
 mod memory_worker;
 mod node_agent;
+mod password_hash;
 mod permissions;
 mod pets;
 #[cfg(test)]
@@ -130,6 +131,7 @@ mod session_touch;
 mod tools;
 #[cfg(test)]
 mod two_node;
+mod upload_staging;
 mod web_search;
 mod work_admin;
 mod worker_fleet;
@@ -1970,6 +1972,13 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         .try_lock_exclusive()
         .map_err(|_| "data_dir_in_use: Another EggUI server is using this data directory.")?;
     let _attachment_lock = local_ops::lock_attachments_async(&data_dir, false).await?;
+    let swept_uploads = upload_staging::sweep_stale(&data_dir)?;
+    if swept_uploads > 0 {
+        tracing::info!(
+            removed = swept_uploads,
+            "Removed stale upload staging files at startup"
+        );
+    }
     // H002: the control plane opens before the content database, because
     // the account names the data root that holds the content.
     let control_config = eggui_control::ControlConfig::resolve_in(&data_dir, &config_dir)
@@ -3683,6 +3692,164 @@ impl AttachmentStore {
         Ok((safe_name, kind))
     }
 
+    /// Validate a private staged file without loading its bytes into memory.
+    async fn prepare_staged(
+        &self,
+        name: String,
+        declared: String,
+        staged: &crate::upload_staging::StagedUpload,
+    ) -> Result<AttachmentRecord, AttachmentFailure> {
+        if self.unavailable_reason.is_some() {
+            return Err(AttachmentFailure::Backend("attachment_backend_unavailable"));
+        }
+        let path = staged.path.clone();
+        let (safe_name, kind) = tokio::task::spawn_blocking(move || {
+            let safe_name = safe_attachment_name(&name);
+            let kind = classify_attachment_file(&path, &declared, &safe_name)?;
+            Ok::<_, AttachmentFailure>((safe_name, kind))
+        })
+        .await
+        .map_err(|_| AttachmentFailure::Storage)??;
+        let record = Self::build_staged_record(safe_name, kind, staged);
+        if let Some(backend) = &self.backend {
+            backend.prepare_file(&record, staged).await?;
+        }
+        Ok(record)
+    }
+
+    /// Publish prepared bytes and metadata inside the node attachment barrier.
+    async fn publish_staged(
+        &self,
+        record: &AttachmentRecord,
+        staged: &crate::upload_staging::StagedUpload,
+    ) -> Result<(), AttachmentFailure> {
+        match &self.backend {
+            None => self.persist_staged(record, staged).await,
+            Some(backend) => backend.publish_file(record).await,
+        }
+    }
+
+    fn build_staged_record(
+        safe_name: String,
+        kind: StoredKind,
+        staged: &crate::upload_staging::StagedUpload,
+    ) -> AttachmentRecord {
+        AttachmentRecord {
+            id: Uuid::new_v4().to_string(),
+            name: safe_name,
+            media_type: kind.media_type().into(),
+            bytes: staged.bytes,
+            sha256: staged.sha256.clone(),
+            kind: Some(kind),
+        }
+    }
+
+    /// Persist a staged local object with an atomic rename and bounded copy.
+    async fn persist_staged(
+        &self,
+        record: &AttachmentRecord,
+        staged: &crate::upload_staging::StagedUpload,
+    ) -> Result<(), AttachmentFailure> {
+        tokio::fs::create_dir_all(&*self.directory)
+            .await
+            .map_err(|_| AttachmentFailure::Storage)?;
+        let directory_metadata = tokio::fs::symlink_metadata(&*self.directory)
+            .await
+            .map_err(|_| AttachmentFailure::Storage)?;
+        if directory_metadata.file_type().is_symlink() || !directory_metadata.is_dir() {
+            return Err(AttachmentFailure::Storage);
+        }
+        let _guard = self.write_lock.lock().await;
+        let mut entries = tokio::fs::read_dir(&*self.directory)
+            .await
+            .map_err(|_| AttachmentFailure::Storage)?;
+        let mut object_count = 0usize;
+        let mut total_bytes = 0u64;
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|_| AttachmentFailure::Storage)?
+        {
+            if entry
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "blob")
+            {
+                object_count += 1;
+                total_bytes = total_bytes.saturating_add(
+                    entry
+                        .metadata()
+                        .await
+                        .map_err(|_| AttachmentFailure::Storage)?
+                        .len(),
+                );
+            }
+        }
+        if !attachment_quota_allows(object_count, total_bytes, staged.bytes as u64) {
+            return Err(AttachmentFailure::Quota(format!(
+                "Attachment storage is full: {} of {} objects and {:.1} of 1.0 GiB used. Remove unused attachments in Settings → Storage.",
+                object_count,
+                ATTACHMENT_MAX_OBJECTS,
+                total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&*self.directory, std::fs::Permissions::from_mode(0o700))
+                .await
+                .map_err(|_| AttachmentFailure::Storage)?;
+        }
+        let object = self
+            .object_path(&record.id)
+            .ok_or(AttachmentFailure::Storage)?;
+        let metadata = self
+            .metadata_path(&record.id)
+            .ok_or(AttachmentFailure::Storage)?;
+        let temp = self.directory.join(format!(".{}.tmp", record.id));
+        if tokio::fs::copy(&staged.path, &temp).await.is_err() {
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(AttachmentFailure::Storage);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if tokio::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
+                .await
+                .is_err()
+            {
+                let _ = tokio::fs::remove_file(&temp).await;
+                return Err(AttachmentFailure::Storage);
+            }
+        }
+        if tokio::fs::rename(&temp, &object).await.is_err() {
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(AttachmentFailure::Storage);
+        }
+        let metadata_temp = self.directory.join(format!(".{}.json.tmp", record.id));
+        let json = serde_json::to_vec(record).map_err(|_| AttachmentFailure::Storage)?;
+        if tokio::fs::write(&metadata_temp, json).await.is_err()
+            || tokio::fs::rename(&metadata_temp, &metadata).await.is_err()
+        {
+            let _ = tokio::fs::remove_file(&metadata_temp).await;
+            let _ = tokio::fs::remove_file(&object).await;
+            return Err(AttachmentFailure::Storage);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if tokio::fs::set_permissions(&metadata, std::fs::Permissions::from_mode(0o600))
+                .await
+                .is_err()
+            {
+                let _ = tokio::fs::remove_file(&metadata).await;
+                let _ = tokio::fs::remove_file(&object).await;
+                return Err(AttachmentFailure::Storage);
+            }
+        }
+        Ok(())
+    }
+
     /// Persist an already classified object. Shared by the upload path (which
     /// rejects active content) and the generated-artifact path (which stores
     /// HTML as an inert download). The write is atomic and the quota is checked
@@ -3967,7 +4134,7 @@ impl AttachmentStore {
                     return Err(AttachmentDeleteError::Storage(error.to_string()));
                 }
             }
-            backend.cache.remove(sha256).await;
+            backend.cache.remove(&backend.account_id, sha256).await;
             backend
                 .control
                 .delete_attachment_object(&backend.account_id, sha256)
@@ -4078,6 +4245,60 @@ impl AttachmentBackend {
         })
     }
 
+    /// Transfer staged bytes before the node-wide publication barrier.
+    async fn prepare_file(
+        &self,
+        record: &AttachmentRecord,
+        staged: &crate::upload_staging::StagedUpload,
+    ) -> Result<(), AttachmentFailure> {
+        let Some(store) = self.store.as_ref() else {
+            return Err(AttachmentFailure::Backend("attachment_backend_unavailable"));
+        };
+        let object_count = self
+            .control
+            .attachment_object_count(&self.account_id)
+            .await
+            .map_err(|_| AttachmentFailure::Storage)?;
+        let total_bytes = self
+            .control
+            .attachment_object_bytes(&self.account_id)
+            .await
+            .map_err(|_| AttachmentFailure::Storage)?;
+        if !attachment_quota_allows(
+            usize::try_from(object_count).unwrap_or(usize::MAX),
+            u64::try_from(total_bytes).unwrap_or(u64::MAX),
+            staged.bytes as u64,
+        ) {
+            return Err(AttachmentFailure::Quota(format!(
+                "Attachment storage is full: {object_count} of {} objects and {:.1} of 1.0 GiB used. Remove unused attachments in Settings → Storage.",
+                ATTACHMENT_MAX_OBJECTS,
+                total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            )));
+        }
+        let key = object_key(&self.account_id, &record.sha256);
+        store
+            .put_file(&key, &staged.path, &record.sha256, staged.bytes as u64)
+            .await
+            .map_err(|error| AttachmentFailure::Backend(error.code()))?;
+        Ok(())
+    }
+
+    /// Record a successfully transferred object while publication is locked.
+    async fn publish_file(&self, record: &AttachmentRecord) -> Result<(), AttachmentFailure> {
+        let object = eggui_control::AttachmentObject {
+            account_id: self.account_id.clone(),
+            sha256: record.sha256.clone(),
+            bytes: i64::try_from(record.bytes).unwrap_or(i64::MAX),
+            backend: self.name.clone(),
+            created_at_ms: now_ms(),
+        };
+        self.control
+            .record_attachment_object(&object)
+            .await
+            .map_err(|_| AttachmentFailure::Storage)?;
+        Ok(())
+    }
+
     /// Read one attachment's bytes, with the hash the key names checked.
     ///
     /// H020: a shared read cache is checked first; a hit is re-verified by
@@ -4095,16 +4316,20 @@ impl AttachmentBackend {
             .await
             .map_err(|_| AttachmentReadError::missing())?
             .ok_or_else(AttachmentReadError::missing)?;
-        let bytes = if let Some(cached) = self.cache.get(&meta.sha256).await {
-            cached
+        let bytes = if let Some(cached) = self.cache.get(&self.account_id, &meta.sha256).await {
+            cached.to_vec()
         } else {
             let key = object_key(&self.account_id, &meta.sha256);
             let bytes = match store.get_verified(&key).await {
                 Ok(bytes) => bytes,
                 Err(error) => return Err(AttachmentReadError::from_blob(&error)),
             };
-            let _ = self.cache.put(&meta.sha256, bytes.clone()).await;
-            bytes
+            let shared = bytes::Bytes::from(bytes);
+            let _ = self
+                .cache
+                .put(&self.account_id, &meta.sha256, shared.clone())
+                .await;
+            shared.to_vec()
         };
         let record = AttachmentRecord {
             id: meta.id.clone(),
@@ -4250,6 +4475,202 @@ fn classify_attachment(
         return Ok(StoredKind::Text);
     }
     Ok(StoredKind::Opaque)
+}
+
+/// Classify and validate an attachment without materializing the staged file.
+fn classify_attachment_file(
+    path: &Path,
+    declared: &str,
+    name: &str,
+) -> Result<StoredKind, AttachmentFailure> {
+    const MAX_PIXELS: u64 = 32_000_000;
+    if is_active_media_type(declared) || sniffed_active_content_file(path)? {
+        return Err(AttachmentFailure::Unsupported(
+            "HTML, XHTML and SVG are active content and are not accepted.".into(),
+        ));
+    }
+    let head = read_file_prefix(path, 12)?;
+    let kind = if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(StoredKind::ImagePng)
+    } else if head.starts_with(b"\xff\xd8\xff") {
+        Some(StoredKind::ImageJpeg)
+    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        Some(StoredKind::ImageGif)
+    } else if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        Some(StoredKind::ImageWebp)
+    } else if head.starts_with(b"%PDF-") {
+        if !file_contains_any(path, &[b"%%EOF"])?[0] {
+            return Err(AttachmentFailure::Corrupt(
+                "That PDF is incomplete or damaged and cannot be stored.".into(),
+            ));
+        }
+        Some(StoredKind::Pdf)
+    } else if head.starts_with(b"PK\x03\x04") {
+        let found = file_contains_any(path, &[b"[Content_Types].xml", b"word/", b"xl/", b"ppt/"])?;
+        let extension = name
+            .rsplit_once('.')
+            .map(|(_, ext)| ext.to_ascii_lowercase());
+        let office = match extension.as_deref() {
+            Some("docx") if found[0] || found[1] => Some(StoredKind::Docx),
+            Some("xlsx") if found[0] || found[2] => Some(StoredKind::Xlsx),
+            Some("pptx") if found[0] || found[3] => Some(StoredKind::Pptx),
+            _ if found[0] && found[1] => Some(StoredKind::Docx),
+            _ if found[0] && found[2] => Some(StoredKind::Xlsx),
+            _ if found[0] && found[3] => Some(StoredKind::Pptx),
+            _ => None,
+        };
+        Some(office.ok_or_else(|| {
+            AttachmentFailure::Unsupported(
+                "ZIP archives are not supported. Attach a DOCX, XLSX, or PPTX file.".into(),
+            )
+        })?)
+    } else {
+        None
+    };
+    let kind = if let Some(kind) = kind {
+        kind
+    } else if declared.starts_with("image/") || declared == "application/pdf" {
+        return Err(AttachmentFailure::Corrupt(
+            "The file does not match the declared image or PDF content.".into(),
+        ));
+    } else if file_is_utf8_text(path)? {
+        StoredKind::Text
+    } else {
+        StoredKind::Opaque
+    };
+    if kind.is_image() {
+        let dimensions = image::ImageReader::open(path)
+            .map_err(|_| AttachmentFailure::Corrupt("Image format is invalid.".into()))?
+            .with_guessed_format()
+            .map_err(|_| AttachmentFailure::Corrupt("Image format is invalid.".into()))?
+            .into_dimensions()
+            .map_err(|_| AttachmentFailure::Corrupt("Image data is invalid.".into()))?;
+        if u64::from(dimensions.0) * u64::from(dimensions.1) > MAX_PIXELS {
+            return Err(AttachmentFailure::Unsupported(
+                "Image dimensions exceed the 32 megapixel limit.".into(),
+            ));
+        }
+        image::ImageReader::open(path)
+            .map_err(|_| AttachmentFailure::Corrupt("Image format is invalid.".into()))?
+            .with_guessed_format()
+            .map_err(|_| AttachmentFailure::Corrupt("Image format is invalid.".into()))?
+            .decode()
+            .map_err(|_| AttachmentFailure::Corrupt("Image data is invalid.".into()))?;
+    }
+    Ok(kind)
+}
+
+fn read_file_prefix(path: &Path, limit: usize) -> Result<Vec<u8>, AttachmentFailure> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|_| AttachmentFailure::Storage)?;
+    let mut bytes = vec![0; limit];
+    let length = file
+        .read(&mut bytes)
+        .map_err(|_| AttachmentFailure::Storage)?;
+    bytes.truncate(length);
+    Ok(bytes)
+}
+
+fn sniffed_active_content_file(path: &Path) -> Result<bool, AttachmentFailure> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).map_err(|_| AttachmentFailure::Storage)?;
+    let mut bom = [0; 3];
+    let read = file
+        .read(&mut bom)
+        .map_err(|_| AttachmentFailure::Storage)?;
+    if read != 3 || bom != [0xef, 0xbb, 0xbf] {
+        file.seek(SeekFrom::Start(0))
+            .map_err(|_| AttachmentFailure::Storage)?;
+    }
+    let mut first = [0; 1];
+    loop {
+        let count = file
+            .read(&mut first)
+            .map_err(|_| AttachmentFailure::Storage)?;
+        if count == 0 {
+            return Ok(false);
+        }
+        if !first[0].is_ascii_whitespace() {
+            break;
+        }
+    }
+    let mut prefix = Vec::with_capacity(512);
+    prefix.push(first[0]);
+    let remaining = 511usize;
+    file.take(remaining as u64)
+        .read_to_end(&mut prefix)
+        .map_err(|_| AttachmentFailure::Storage)?;
+    let prefix = String::from_utf8_lossy(&prefix).to_ascii_lowercase();
+    Ok(prefix.starts_with("<!doctype html")
+        || prefix.starts_with("<!doctype svg")
+        || prefix.starts_with("<html")
+        || prefix.starts_with("<head")
+        || prefix.starts_with("<body")
+        || prefix.starts_with("<svg")
+        || (prefix.starts_with("<?xml") && prefix.contains("<svg")))
+}
+
+fn file_contains_any(path: &Path, needles: &[&[u8]]) -> Result<Vec<bool>, AttachmentFailure> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|_| AttachmentFailure::Storage)?;
+    let mut found = vec![false; needles.len()];
+    let overlap = needles
+        .iter()
+        .map(|needle| needle.len())
+        .max()
+        .unwrap_or(1)
+        .saturating_sub(1);
+    let mut carry = Vec::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .map_err(|_| AttachmentFailure::Storage)?;
+        if count == 0 {
+            break;
+        }
+        let mut joined = carry.clone();
+        joined.extend_from_slice(&buffer[..count]);
+        for (index, needle) in needles.iter().enumerate() {
+            if !found[index] && joined.windows(needle.len()).any(|window| window == *needle) {
+                found[index] = true;
+            }
+        }
+        if found.iter().all(|value| *value) {
+            break;
+        }
+        let keep = overlap.min(joined.len());
+        carry.clear();
+        carry.extend_from_slice(&joined[joined.len() - keep..]);
+    }
+    Ok(found)
+}
+
+fn file_is_utf8_text(path: &Path) -> Result<bool, AttachmentFailure> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|_| AttachmentFailure::Storage)?;
+    let mut buffer = [0; 64 * 1024];
+    let mut carry = Vec::new();
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .map_err(|_| AttachmentFailure::Storage)?;
+        if count == 0 {
+            return Ok(carry.is_empty());
+        }
+        if buffer[..count].contains(&0) {
+            return Ok(false);
+        }
+        let mut joined = std::mem::take(&mut carry);
+        joined.extend_from_slice(&buffer[..count]);
+        match std::str::from_utf8(&joined) {
+            Ok(_) => {}
+            Err(error) if error.error_len().is_none() => {
+                carry.extend_from_slice(&joined[error.valid_up_to()..]);
+            }
+            Err(_) => return Ok(false),
+        }
+    }
 }
 
 /// Classify generated artifact bytes without ever producing active content.
@@ -4895,20 +5316,54 @@ pub(crate) async fn rollback_registered_attachment(state: &AppState, record: &At
     }
 }
 
-async fn upload_attachment(state: AppState, headers: HeaderMap, body: bytes::Bytes) -> Response {
+async fn upload_attachment(state: AppState, headers: HeaderMap, body: Body) -> Response {
+    let Some(permit) = upload_staging::try_acquire() else {
+        let mut response = api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "upload_busy",
+            "The upload staging limit is busy. Retry shortly.",
+        );
+        response
+            .headers_mut()
+            .insert("retry-after", HeaderValue::from_static("1"));
+        return response;
+    };
+    let data_dir = state
+        .auth
+        .accounts
+        .as_ref()
+        .map(|registry| registry.data_dir().to_path_buf())
+        .unwrap_or_else(|| {
+            state
+                .store
+                .path()
+                .parent()
+                .unwrap_or(Path::new("."))
+                .to_path_buf()
+        });
+    let staged = match upload_staging::stage_body(&data_dir, body, permit).await {
+        Ok(staged) => staged,
+        Err(upload_staging::StageError::Empty) => return AttachmentFailure::Empty.into_response(),
+        Err(upload_staging::StageError::TooLarge) => {
+            return AttachmentFailure::TooLarge.into_response();
+        }
+        Err(upload_staging::StageError::Body) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "request_body_error",
+                "The upload body could not be read.",
+            );
+        }
+        Err(upload_staging::StageError::Io) => return store_error(),
+    };
     let _storage_guard = match quotas::reserve_storage(
         &state,
-        (body.len() as u64).saturating_add(16 * 1024),
+        (staged.bytes as u64).saturating_add(16 * 1024),
     )
     .await
     {
         Ok(guard) => guard,
         Err(refusal) => return refusal.response(),
-    };
-    let data_dir = state.store.path().parent().unwrap_or(Path::new("."));
-    let _barrier = match local_ops::lock_attachments_async(data_dir, false).await {
-        Ok(lock) => lock,
-        Err(_) => return store_error(),
     };
     let name = headers
         .get("x-eggui-filename")
@@ -4924,62 +5379,65 @@ async fn upload_attachment(state: AppState, headers: HeaderMap, body: bytes::Byt
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    match state.attachments.put(name, media_type, &body).await {
-        Ok(record) => {
-            if state
-                .store
-                .register_attachment(
-                    record.id.clone(),
-                    record.name.clone(),
-                    record.media_type.clone(),
-                    record.bytes,
-                    record.sha256.clone(),
-                    record.kind().as_str().into(),
-                )
-                .await
-                .is_err()
-            {
-                let _ = state.attachments.delete_record(&record).await;
-                return store_error();
-            }
-            // H004: the barrier covers the object write and its registration,
-            // so a backup never sees a registered attachment without its
-            // bytes. The derived extraction takes its own storage claim, and
-            // waiting for that claim while the barrier is held would invert
-            // the lock order: one upload would hold the barrier while
-            // another held the storage mutex and waited for the barrier, and
-            // the two would wait for each other forever. The barrier is
-            // released first. The derived rows live in the database, which a
-            // backup snapshots atomically, so releasing the barrier cannot
-            // hand a backup a torn database.
-            drop(_barrier);
-            // The upload reservation covered the object and its registration.
-            // Release it before extraction takes its own derived-storage claim.
-            drop(_storage_guard);
-            // Extraction is local and bounded. It runs after the object is
-            // durable and never turns a successful upload into an error; a
-            // failure is reported as the attachment's extraction state.
-            let extraction = if is_image_kind(record.kind().as_str()) {
-                None
-            } else {
-                extract_attachment_now(&state, record.id.clone()).await.ok()
-            };
-            (
-                StatusCode::CREATED,
-                Json(serde_json::json!({
-                    "id": record.id,
-                    "name": record.name,
-                    "media_type": record.media_type,
-                    "bytes": record.bytes,
-                    "sha256": record.sha256,
-                    "kind": record.kind().as_str(),
-                    "extraction": extraction.as_ref().map(extraction_json)
-                })),
-            )
-                .into_response()
+    let record = match state
+        .attachments
+        .prepare_staged(name, media_type, &staged)
+        .await
+    {
+        Ok(record) => record,
+        Err(failure) => return failure.into_response(),
+    };
+    let _barrier = match local_ops::lock_attachments_async(&data_dir, false).await {
+        Ok(lock) => lock,
+        Err(_) => {
+            let _ = state.attachments.delete_record(&record).await;
+            return store_error();
         }
-        Err(failure) => failure.into_response(),
+    };
+    if let Err(failure) = state.attachments.publish_staged(&record, &staged).await {
+        let _ = state.attachments.delete_record(&record).await;
+        return failure.into_response();
     }
+    if state
+        .store
+        .register_attachment(
+            record.id.clone(),
+            record.name.clone(),
+            record.media_type.clone(),
+            record.bytes,
+            record.sha256.clone(),
+            record.kind().as_str().into(),
+        )
+        .await
+        .is_err()
+    {
+        let _ = state.attachments.delete_record(&record).await;
+        return store_error();
+    }
+    // Only the local rename or S3 catalogue plus content registration are
+    // inside the attachment barrier. Body staging, classification and remote
+    // transfer have already completed; extraction remains outside it.
+    drop(_barrier);
+    drop(_storage_guard);
+    drop(staged);
+    let extraction = if is_image_kind(record.kind().as_str()) {
+        None
+    } else {
+        extract_attachment_now(&state, record.id.clone()).await.ok()
+    };
+    (
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "id": record.id,
+            "name": record.name,
+            "media_type": record.media_type,
+            "bytes": record.bytes,
+            "sha256": record.sha256,
+            "kind": record.kind().as_str(),
+            "extraction": extraction.as_ref().map(extraction_json)
+        })),
+    )
+        .into_response()
 }
 
 async fn attachment_meta(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
@@ -30235,7 +30693,9 @@ Body text.
                     format!("note-{index}.txt").parse().unwrap(),
                 );
                 let body = bytes::Bytes::from(format!("Budget note {index}.\n"));
-                upload_attachment(state, headers, body).await.status()
+                upload_attachment(state, headers, Body::from(body))
+                    .await
+                    .status()
             }));
         }
         for task in tasks {

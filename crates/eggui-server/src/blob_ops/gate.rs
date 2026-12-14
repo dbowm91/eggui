@@ -73,6 +73,16 @@ impl BlobStore for PutFailureStore {
         Err(BlobError::Backend("injected put failure".to_owned()))
     }
 
+    async fn put_file(
+        &self,
+        _key: &str,
+        _path: &Path,
+        _sha256: &str,
+        _len: u64,
+    ) -> Result<ObjectStat, BlobError> {
+        Err(BlobError::Backend("injected put failure".to_owned()))
+    }
+
     async fn get(&self, key: &str) -> Result<Vec<u8>, BlobError> {
         self.inner.get(key).await
     }
@@ -924,6 +934,16 @@ impl BlobStore for CountingBlobStore {
         self.inner.put(key, bytes, sha256).await
     }
 
+    async fn put_file(
+        &self,
+        key: &str,
+        path: &Path,
+        sha256: &str,
+        len: u64,
+    ) -> Result<ObjectStat, BlobError> {
+        self.inner.put_file(key, path, sha256, len).await
+    }
+
     async fn get(&self, key: &str) -> Result<Vec<u8>, BlobError> {
         self.inner.get(key).await
     }
@@ -1037,7 +1057,7 @@ async fn blob_ops_attachment_shared_hash_survives_first_delete() {
             .blob_backend()
             .expect("backend")
             .cache
-            .get(&first.sha256)
+            .get("local", &first.sha256)
             .await
             .is_some(),
         "the cache entry must stay while another attachment references the hash"
@@ -1068,7 +1088,7 @@ async fn blob_ops_attachment_shared_hash_survives_first_delete() {
             .blob_backend()
             .expect("backend")
             .cache
-            .get(&first.sha256)
+            .get("local", &first.sha256)
             .await
             .is_none(),
         "the last delete did not invalidate the shared cache entry"
@@ -1153,7 +1173,7 @@ async fn blob_ops_attachment_upload_rollback_leaves_no_object_or_row() {
     let response = crate::upload_attachment(
         state.clone(),
         headers,
-        bytes::Bytes::from_static(b"rollback bytes"),
+        bytes::Bytes::from_static(b"rollback bytes").into(),
     )
     .await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -1384,7 +1404,7 @@ async fn blob_ops_attachment_unknown_backend_upload_fails_closed() {
     let response = crate::upload_attachment(
         state.clone(),
         headers,
-        bytes::Bytes::from_static(b"must not be local"),
+        bytes::Bytes::from_static(b"must not be local").into(),
     )
     .await;
     let (status, code) = h020_error_code(response).await;
@@ -1469,7 +1489,7 @@ async fn blob_ops_attachment_control_read_failure_upload_fails_closed() {
     let response = crate::upload_attachment(
         state.clone(),
         headers,
-        bytes::Bytes::from_static(b"must not be local"),
+        bytes::Bytes::from_static(b"must not be local").into(),
     )
     .await;
     let (status, code) = h020_error_code(response).await;
@@ -1531,7 +1551,7 @@ async fn blob_ops_attachment_s3_unavailable_gate() {
     let response = crate::upload_attachment(
         state.clone(),
         headers,
-        bytes::Bytes::from_static(b"unavailable bucket"),
+        bytes::Bytes::from_static(b"unavailable bucket").into(),
     )
     .await;
     let (status, code) = h020_error_code(response).await;
@@ -1580,6 +1600,16 @@ struct DeleteFailureStore {
 impl BlobStore for DeleteFailureStore {
     async fn put(&self, key: &str, bytes: &[u8], sha256: &str) -> Result<ObjectStat, BlobError> {
         self.inner.put(key, bytes, sha256).await
+    }
+
+    async fn put_file(
+        &self,
+        key: &str,
+        path: &Path,
+        sha256: &str,
+        len: u64,
+    ) -> Result<ObjectStat, BlobError> {
+        self.inner.put_file(key, path, sha256, len).await
     }
 
     async fn get(&self, key: &str) -> Result<Vec<u8>, BlobError> {
@@ -1720,7 +1750,11 @@ async fn blob_ops_attachment_cache_drops_corrupted_entry_and_refetches() {
         .clone();
     assert!(
         cache
-            .overwrite_for_test(&record.sha256, b"corrupted entry".to_vec())
+            .overwrite_for_test(
+                "local",
+                &record.sha256,
+                bytes::Bytes::from_static(b"corrupted entry")
+            )
             .await,
         "the cache entry exists before corruption"
     );
@@ -1764,7 +1798,7 @@ async fn blob_ops_attachment_cache_never_stores_hash_mismatch() {
         .cache
         .clone();
     assert!(
-        cache.get(&record.sha256).await.is_none(),
+        cache.get("local", &record.sha256).await.is_none(),
         "a hash mismatch must never be cached"
     );
     assert_eq!(

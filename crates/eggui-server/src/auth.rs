@@ -29,7 +29,7 @@ use axum::{
 };
 use eggui_control::{
     Account, ControlError, ControlStore, DEFAULT_SESSION_IDLE_MS, DEFAULT_SESSION_TTL_MS,
-    MAX_SESSIONS_PER_ACCOUNT, MIN_PASSWORD_LENGTH, Session, password, token,
+    MAX_SESSIONS_PER_ACCOUNT, MIN_PASSWORD_LENGTH, Session, token,
 };
 use eggui_core::ApiError;
 use eggui_core::client_api_dtos as client_dto;
@@ -726,10 +726,20 @@ pub async fn login(
         Err(error) => return control_failure(&error),
     };
     let verified = match &account {
-        Some(account) => password::verify_password(&account.password_hash, &payload.password),
+        Some(account) => {
+            match crate::password_hash::verify_password(&account.password_hash, &payload.password)
+                .await
+            {
+                Ok(verified) => verified,
+                Err(error) => return control_failure(&error),
+            }
+        }
         None => {
-            // An unknown username costs the same as a known one.
-            password::verify_password(password::dummy_hash(), &payload.password);
+            // An unknown username costs the same gated verification as a known one.
+            if let Err(error) = crate::password_hash::verify_dummy_password(&payload.password).await
+            {
+                return control_failure(&error);
+            }
             false
         }
     };
@@ -837,11 +847,20 @@ pub async fn change_password(
     if let Some(wait) = state.limiter.retry_after(&account.username, &source) {
         return rate_limited(wait);
     }
-    if !password::verify_password(&account.password_hash, &payload.current_password) {
+    let verified = match crate::password_hash::verify_password(
+        &account.password_hash,
+        &payload.current_password,
+    )
+    .await
+    {
+        Ok(verified) => verified,
+        Err(error) => return control_failure(&error),
+    };
+    if !verified {
         state.limiter.record_failure(&account.username, &source);
         return invalid_credentials();
     }
-    let hash = match password::hash_password(&payload.new_password) {
+    let hash = match crate::password_hash::hash_password(&payload.new_password).await {
         Ok(hash) => hash,
         Err(error) => return control_failure(&error),
     };
@@ -923,7 +942,7 @@ pub async fn bootstrap(control: &ControlStore) -> Result<Bootstrap, ControlError
     }
     let (plain, must_change_password) =
         bootstrap_password(std::env::var("EGGUI_BOOTSTRAP_ADMIN_PASSWORD").ok())?;
-    let hash = password::hash_password(&plain)?;
+    let hash = crate::password_hash::hash_password(&plain).await?;
     let now = eggui_control::now_ms();
     let account = Account {
         id: Uuid::new_v4().to_string(),
@@ -1224,7 +1243,7 @@ mod tests {
         http::Request,
         routing::{get, post},
     };
-    use eggui_control::ControlStore;
+    use eggui_control::{ControlStore, password};
     use tower::ServiceExt;
 
     async fn control() -> (ControlStore, tempfile::TempDir) {

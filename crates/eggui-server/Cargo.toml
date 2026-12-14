@@ -27,7 +27,7 @@ http-body = "1"
 eggserve-server = { version = "0.5", features = ["tower"] }
 toml = "0.8"
 futures-util = "0.3"
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 sha2 = "0.10"
 # H014: the blob store seam. `async-trait` keeps the store trait dyn-safe,

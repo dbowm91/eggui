@@ -36,6 +36,33 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// Hash a staged file incrementally with a bounded 64 KiB buffer.
+pub async fn sha256_file(path: &std::path::Path) -> Result<(String, u64), BlobError> {
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncReadExt;
+
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .map_err(|error| BlobError::Io(error.to_string()))?;
+    let mut buffer = [0u8; 64 * 1024];
+    let mut hasher = Sha256::new();
+    let mut length = 0u64;
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .await
+            .map_err(|error| BlobError::Io(error.to_string()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        length = length.saturating_add(read as u64);
+    }
+    let digest = hasher.finalize();
+    let sha256 = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok((sha256, length))
+}
+
 /// The key one account's object is stored under.
 ///
 /// The key is `accounts/<account_id>/attachments/<sha256>`: the account
@@ -165,6 +192,15 @@ pub trait BlobStore: Send + Sync {
     /// The bytes are checked against the hash the key names first, so a
     /// caller cannot store bytes under a key that claims another hash.
     async fn put(&self, key: &str, bytes: &[u8], sha256: &str) -> Result<ObjectStat, BlobError>;
+
+    /// Store a file using a bounded streaming path and return what was stored.
+    async fn put_file(
+        &self,
+        key: &str,
+        path: &std::path::Path,
+        sha256: &str,
+        len: u64,
+    ) -> Result<ObjectStat, BlobError>;
 
     /// Read the bytes under the key, without checking them.
     async fn get(&self, key: &str) -> Result<Vec<u8>, BlobError>;

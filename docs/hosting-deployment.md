@@ -111,7 +111,9 @@ To rotate an existing admin password, authenticate as that admin and submit a
 same-origin POST /api/v1/auth/password with JSON fields current_password and
 new_password (the first-login flow uses this route too). Keep the new password
 in a password manager. Account recovery is not email-based; no email service
-is included.
+is included. Password hashing, verification and unknown-user dummy verification
+run off async runtime workers behind a process-wide four-permit blocking-work
+limit. The existing Argon2 parameters and stored PHC format are unchanged.
 
 ## Backup, upgrade, restore
 
@@ -603,14 +605,34 @@ owner-only file (mode 0600): a symlink or a file readable or writable by group o
 other is refused before any credential is read. No credential reaches the
 control plane, a log line, an export or a browser response.
 
-Verified bytes are held in a bounded process-local read cache (1 GiB by default)
-and re-verified on every hit; a corrupted entry is dropped and re-fetched, and a
-hash mismatch is never cached. Deleting an attachment that shares its SHA-256
+Verified bucket bytes are held in one process-local cache shared by all bucket-backed
+accounts. `EGGUI_BLOB_CACHE_MIB` sets its node-wide capacity: default 1024 MiB,
+valid values 0..=65536, and `0` disables caching; invalid values fall back to
+1024 MiB with a warning. The cache retains at most 4096 objects, keys each entry
+by (account id, SHA-256), evicts least-recently-used entries, and re-verifies
+every hit outside the cache lock. A corrupted entry is dropped and re-fetched,
+and a hash mismatch is never cached. With caching disabled, reads still verify
+the bytes but always fetch them from the bucket. Deleting an attachment that shares its SHA-256
 with another attachment keeps the bucket object and catalogue row while another
 content row still references that hash; deleting the last reference removes both
 the object and its row. If the object delete fails after the content row is
 gone, the catalogue row is kept for retry and the caller receives an error, not
 a false success.
+
+Uploads stream into private files in `data_dir/.upload-staging` before classification
+and storage. `EGGUI_UPLOAD_STAGING_CONCURRENCY` defaults to 4 and accepts 1..=32;
+malformed or out-of-range values fall back to 4 with a warning. If all staging
+slots are occupied, the request gets HTTP 503 `upload_busy` with `Retry-After: 1`
+before the body is read. On Unix the staging directory is mode 0700 and files are
+0600. The streaming limit remains 25 MiB per attachment (with the existing 64 MiB
+request cap); files are removed on success, error or cancellation, and stale files
+are swept at startup. Peak staging disk is bounded by the configured concurrency
+times 25 MiB plus small filesystem overhead (100 MiB at the default concurrency).
+Local blob installs are hash-checked and atomic; bucket puts stream the staged file
+through a single signed PUT. The node-wide attachment barrier covers publication
+only, not body receipt, classification, S3 transfer or extraction. Existing
+per-account scheduled-backup consistency is unchanged; H028 measures whether an
+additional per-account barrier is needed.
 
 When the control-plane read that selects the account's backend fails, or when
 the stored backend name is not `local` or `s3`, attachment operations fail

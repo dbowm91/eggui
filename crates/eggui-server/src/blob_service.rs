@@ -10,7 +10,45 @@
 //! records which backend an account uses and which objects it holds; it
 //! never holds a credential, and neither does a log line or an export.
 
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, OnceLock},
+};
+
+use crate::blob_ops::cache::{BlobReadCache, DEFAULT_CACHE_BUDGET_BYTES};
+
+const BLOB_CACHE_MIB_ENV: &str = "EGGUI_BLOB_CACHE_MIB";
+const MAX_BLOB_CACHE_MIB: usize = 65_536;
+static NODE_BLOB_CACHE: OnceLock<Arc<BlobReadCache>> = OnceLock::new();
+
+fn blob_cache_budget_bytes(value: Option<&str>) -> usize {
+    let Some(value) = value else {
+        return DEFAULT_CACHE_BUDGET_BYTES;
+    };
+    match value.parse::<usize>() {
+        Ok(mib) if mib <= MAX_BLOB_CACHE_MIB => mib * 1024 * 1024,
+        _ => {
+            tracing::warn!(
+                variable = BLOB_CACHE_MIB_ENV,
+                value,
+                default_mib = 1024,
+                "Invalid blob read cache budget; using the default."
+            );
+            DEFAULT_CACHE_BUDGET_BYTES
+        }
+    }
+}
+
+/// The one bounded cache shared by all bucket-backed accounts on this node.
+pub fn node_read_cache() -> Arc<BlobReadCache> {
+    NODE_BLOB_CACHE
+        .get_or_init(|| {
+            let budget = blob_cache_budget_bytes(std::env::var(BLOB_CACHE_MIB_ENV).ok().as_deref());
+            Arc::new(BlobReadCache::new(budget))
+        })
+        .clone()
+}
 
 use eggui_control::ControlStore;
 
@@ -217,7 +255,7 @@ pub async fn attachment_store(
             account_id: account_id.to_owned(),
             content: content.clone(),
             control,
-            cache: Arc::new(blob_ops::cache::BlobReadCache::default()),
+            cache: node_read_cache(),
         },
     )
 }
