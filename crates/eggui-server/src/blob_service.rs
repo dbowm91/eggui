@@ -34,32 +34,32 @@ pub enum BackendKind {
 impl BackendKind {
     /// Read a recorded backend name.
     ///
-    /// An unknown name keeps the bytes on the node: an operator's typo must
-    /// never move a tenant's data somewhere else.
-    pub fn parse(name: &str) -> Self {
+    /// H020: an unknown name is an error. An operator's typo must never move
+    /// tenant bytes onto the node's disk by falling back to the local store.
+    pub fn parse(name: &str) -> Result<Self, String> {
         match name.trim() {
-            BACKEND_S3 => Self::S3,
-            _ => Self::Shipped,
+            BACKEND_LOCAL => Ok(Self::Shipped),
+            BACKEND_S3 => Ok(Self::S3),
+            other => Err(format!(
+                "the attachment backend {other:?} is not supported; expected {BACKEND_LOCAL:?} or {BACKEND_S3:?}"
+            )),
         }
     }
 }
 
 /// The backend one account's attachment bytes live in.
 ///
-/// A control-plane read that fails keeps the bytes on the node. The bytes are
-/// never moved by a failed read.
-pub async fn account_backend(control: &ControlStore, account_id: &str) -> BackendKind {
-    match blob_ops::account_backend(control, account_id).await {
-        Ok(name) => BackendKind::parse(&name),
-        Err(error) => {
-            tracing::warn!(
-                account_id = %account_id,
-                error = %error,
-                "The attachment backend could not be read; the account keeps its bytes on the node."
-            );
-            BackendKind::Shipped
-        }
-    }
+/// H020: a failed control-plane read is an error, never a silent switch to
+/// the node's disk. The caller builds an unavailable store that fails every
+/// attachment operation closed.
+pub async fn account_backend(
+    control: &ControlStore,
+    account_id: &str,
+) -> Result<BackendKind, String> {
+    let name = blob_ops::account_backend(control, account_id)
+        .await
+        .map_err(|error| format!("the attachment backend could not be read: {error}"))?;
+    BackendKind::parse(&name)
 }
 
 /// Build the bucket store this process can use, when the environment names
@@ -102,6 +102,29 @@ fn read_credentials() -> Result<(Option<String>, Option<String>), String> {
     if let Ok(path) = std::env::var("EGGUI_S3_CREDENTIALS_FILE") {
         let path = path.trim();
         if !path.is_empty() {
+            // H020: credentials must be a private regular file, matching the
+            // DSN file rule. A group- or world-readable secret is refused
+            // instead of being trusted.
+            let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+                format!("the attachment credentials file could not be read: {error}")
+            })?;
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(
+                    "the attachment credentials file must be a private regular file".to_owned(),
+                );
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = metadata.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    return Err(format!(
+                        "the attachment credentials file permissions are not private ({mode:o}); use chmod 600"
+                    ));
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = &metadata;
             let text = std::fs::read_to_string(path).map_err(|error| {
                 format!("the attachment credentials file could not be read: {error}")
             })?;
@@ -155,7 +178,18 @@ pub async fn attachment_store(
     content: &eggui_store::Store,
     control: Arc<ControlStore>,
 ) -> crate::AttachmentStore {
-    if account_backend(&control, account_id).await != BackendKind::S3 {
+    let backend = match account_backend(&control, account_id).await {
+        Ok(backend) => backend,
+        Err(error) => {
+            tracing::warn!(
+                account_id = %account_id,
+                error = %error,
+                "The attachment backend could not be resolved; attachment operations fail closed."
+            );
+            return crate::AttachmentStore::unavailable(directory, error);
+        }
+    };
+    if backend != BackendKind::S3 {
         return crate::AttachmentStore::new(directory);
     }
     let store = match s3_store() {
@@ -183,6 +217,7 @@ pub async fn attachment_store(
             account_id: account_id.to_owned(),
             content: content.clone(),
             control,
+            cache: Arc::new(blob_ops::cache::BlobReadCache::default()),
         },
     )
 }
@@ -323,4 +358,65 @@ fn print_account_report(report: &blob_ops::doctor::DoctorAccountReport) {
             report.account_id, mismatch.sha256, mismatch.message
         );
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_credentials;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn blob_service_credentials_file_must_be_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("credentials directory");
+        let good = directory.path().join("good.credentials");
+        std::fs::write(
+            &good,
+            "access_key_id = test-access\nsecret_access_key = test-secret\n",
+        )
+        .expect("write private credentials");
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 600 credentials");
+
+        let bad = directory.path().join("bad.credentials");
+        std::fs::write(
+            &bad,
+            "access_key_id = test-access\nsecret_access_key = test-secret\n",
+        )
+        .expect("write shared credentials");
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 644 credentials");
+
+        let previous = std::env::var_os("EGGUI_S3_CREDENTIALS_FILE");
+        // SAFETY: this test restores the process environment before asserting
+        // and no other unit test reads this variable concurrently.
+        unsafe {
+            std::env::set_var("EGGUI_S3_CREDENTIALS_FILE", &good);
+        }
+        let accepted = read_credentials();
+        unsafe {
+            std::env::set_var("EGGUI_S3_CREDENTIALS_FILE", &bad);
+        }
+        let rejected = read_credentials();
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("EGGUI_S3_CREDENTIALS_FILE", value),
+                None => std::env::remove_var("EGGUI_S3_CREDENTIALS_FILE"),
+            }
+        }
+
+        assert!(
+            accepted.is_ok(),
+            "a 0600 credentials file must be accepted: {accepted:?}"
+        );
+        assert!(
+            rejected.is_err(),
+            "a 0644 credentials file must be refused: {rejected:?}"
+        );
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn blob_service_credentials_file_permissions_are_unix_specific() {}
 }

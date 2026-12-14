@@ -113,11 +113,45 @@ impl BlobReadCache {
         (state.budget_bytes, state.used_bytes)
     }
 
+    /// Remove one cached object, returning whether an entry was present.
+    ///
+    /// H020: a bucket delete that removes the last attachment referencing a
+    /// SHA also drops its cache entry so memory stays bounded and stale bytes
+    /// cannot linger after the object is gone.
+    pub async fn remove(&self, sha256: &str) -> bool {
+        let mut state = self.state.lock().await;
+        match state.entries.remove(sha256) {
+            Some(entry) => {
+                state.used_bytes = state.used_bytes.saturating_sub(entry.bytes.len());
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Remove every cached object.
     pub async fn clear(&self) {
         let mut state = self.state.lock().await;
         state.entries.clear();
         state.used_bytes = 0;
+    }
+
+    /// Replace an entry's bytes without re-hashing, so tests can prove a hit
+    /// whose bytes no longer match the key is dropped and re-fetched.
+    #[cfg(test)]
+    pub(crate) async fn overwrite_for_test(&self, sha256: &str, bytes: Vec<u8>) -> bool {
+        let mut state = self.state.lock().await;
+        let Some(old_len) = state.entries.get(sha256).map(|entry| entry.bytes.len()) else {
+            return false;
+        };
+        state.used_bytes = state
+            .used_bytes
+            .saturating_sub(old_len)
+            .saturating_add(bytes.len());
+        if let Some(entry) = state.entries.get_mut(sha256) {
+            entry.bytes = bytes;
+        }
+        true
     }
 }
 

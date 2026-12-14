@@ -1178,6 +1178,18 @@ const CHECKS: &[(&str, Check)] = &[
         check_a_failed_work_item_is_retried_with_backoff_then_fails,
     ),
     (
+        "a_work_item_lease_renews_only_for_the_live_claim",
+        check_a_work_item_lease_renews_only_for_the_live_claim,
+    ),
+    (
+        "work_item_dispositions_are_fenced_by_the_claim_generation",
+        check_work_item_dispositions_are_fenced_by_the_claim_generation,
+    ),
+    (
+        "queue_depth_counts_expired_leases_as_due_work",
+        check_queue_depth_counts_expired_leases_as_due_work,
+    ),
+    (
         "an_account_lease_is_exclusive_and_expires",
         check_an_account_lease_is_exclusive_and_expires,
     ),
@@ -1566,17 +1578,14 @@ fn check_a_stale_owner_cannot_complete_a_work_item(store: &ControlStore) -> Chec
             .enqueue_work_item(&work_item("work-1", "n1", now))
             .await
             .unwrap();
-        assert_eq!(
-            store
-                .claim_work_items("n1", "owner-a", &[], 1, now, 1_000)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
+        let claimed = store
+            .claim_work_items("n1", "owner-a", &[], 1, now, 1_000)
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
         assert!(
             !store
-                .complete_work_item("work-1", "owner-b", now)
+                .complete_work_item("work-1", "owner-b", claimed[0].attempts, now)
                 .await
                 .unwrap()
         );
@@ -1611,7 +1620,7 @@ fn check_a_failed_work_item_is_retried_with_backoff_then_fails(
             assert_eq!(claimed[0].attempts, attempt);
             assert!(
                 store
-                    .fail_work_item("work-1", "worker", "failure", now)
+                    .fail_work_item("work-1", "worker", claimed[0].attempts, "failure", now)
                     .await
                     .unwrap()
             );
@@ -1634,6 +1643,281 @@ fn check_a_failed_work_item_is_retried_with_backoff_then_fails(
                 assert_eq!(item.state, WorkItemState::Failed);
             }
         }
+    })
+}
+
+async fn single_work_item(store: &ControlStore) -> WorkItem {
+    store
+        .list_work_items(&WorkItemFilter::default())
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("one work item exists")
+}
+
+fn check_a_work_item_lease_renews_only_for_the_live_claim(store: &ControlStore) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let now = now_ms();
+        store
+            .enqueue_work_item(&work_item("work-1", "n1", now))
+            .await
+            .unwrap();
+        let claimed = store
+            .claim_work_items("n1", "owner-a", &[], 1, now, 1_000)
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].attempts, 1);
+        assert_eq!(claimed[0].lease_until_ms, Some(now + 1_000));
+        let initial = claimed[0].clone();
+
+        // A wrong owner or stale attempt writes nothing.
+        assert!(
+            !store
+                .renew_work_item_lease("work-1", "owner-b", 1, now + 100, 1_000)
+                .await
+                .unwrap()
+        );
+        assert_eq!(single_work_item(store).await, initial);
+        assert!(
+            !store
+                .renew_work_item_lease("work-1", "owner-a", 2, now + 100, 1_000)
+                .await
+                .unwrap()
+        );
+        assert_eq!(single_work_item(store).await, initial);
+
+        // The matching live claim is extended.
+        assert!(
+            store
+                .renew_work_item_lease("work-1", "owner-a", 1, now + 400, 1_000)
+                .await
+                .unwrap()
+        );
+        let renewed = single_work_item(store).await;
+        assert_eq!(renewed.lease_until_ms, Some(now + 1_400));
+        assert_eq!(renewed.updated_at_ms, now + 400);
+        assert_eq!(renewed.state, WorkItemState::Leased);
+        assert_eq!(renewed.attempts, 1);
+        assert_eq!(renewed.lease_owner.as_deref(), Some("owner-a"));
+
+        // The valid claim completes exactly once.
+        assert!(
+            store
+                .complete_work_item("work-1", "owner-a", 1, now + 500)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .complete_work_item("work-1", "owner-a", 1, now + 501)
+                .await
+                .unwrap()
+        );
+        let done = single_work_item(store).await;
+        assert_eq!(done.state, WorkItemState::Done);
+        assert_eq!(done.attempts, 1);
+        assert_eq!(done.lease_owner, None);
+        assert_eq!(done.lease_until_ms, None);
+
+        // An expired lease cannot be renewed even by its matching claim.
+        store
+            .enqueue_work_item(&work_item("work-2", "n1", now))
+            .await
+            .unwrap();
+        let claimed = store
+            .claim_work_items("n1", "owner-a", &[], 1, now, 100)
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, "work-2");
+        let expired = claimed[0].clone();
+        assert!(
+            !store
+                .renew_work_item_lease("work-2", "owner-a", 1, now + 100, 100)
+                .await
+                .unwrap()
+        );
+        let after = store
+            .list_work_items(&WorkItemFilter {
+                state: Some(WorkItemState::Leased),
+                ..WorkItemFilter::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(after, vec![expired]);
+    })
+}
+
+fn check_work_item_dispositions_are_fenced_by_the_claim_generation(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let now = now_ms();
+        store
+            .enqueue_work_item(&work_item("work-1", "n1", now))
+            .await
+            .unwrap();
+        let first = store
+            .claim_work_items("n1", "owner-a", &[], 1, now, 100)
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].attempts, 1);
+
+        // Re-claim as the same owner after expiry: only attempts distinguishes
+        // the two generations.
+        let newer = store
+            .claim_work_items("n1", "owner-a", &[], 1, now + 101, 5_000)
+            .await
+            .unwrap();
+        assert_eq!(newer.len(), 1);
+        assert_eq!(newer[0].attempts, 2);
+        assert_eq!(newer[0].lease_owner.as_deref(), Some("owner-a"));
+        assert_eq!(newer[0].lease_until_ms, Some(now + 5_101));
+        let expected = newer[0].clone();
+
+        // A stale generation cannot complete, reschedule, fail or re-arm.
+        assert!(
+            !store
+                .complete_work_item("work-1", "owner-a", 1, now + 102)
+                .await
+                .unwrap()
+        );
+        assert_eq!(single_work_item(store).await, expected);
+        assert!(
+            !store
+                .reschedule_work_item("work-1", "owner-a", 1, now + 9_000, now + 102)
+                .await
+                .unwrap()
+        );
+        assert_eq!(single_work_item(store).await, expected);
+        assert!(
+            !store
+                .fail_work_item("work-1", "owner-a", 1, "stale failure", now + 102)
+                .await
+                .unwrap()
+        );
+        assert_eq!(single_work_item(store).await, expected);
+        assert!(
+            !store
+                .rearm_work_item(
+                    "work-1",
+                    "owner-a",
+                    1,
+                    now + 9_000,
+                    "stale rearm",
+                    now + 102
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(single_work_item(store).await, expected);
+
+        // A wrong owner with the current generation also writes nothing.
+        assert!(
+            !store
+                .complete_work_item("work-1", "owner-b", 2, now + 102)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .reschedule_work_item("work-1", "owner-b", 2, now + 9_000, now + 102)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .fail_work_item("work-1", "owner-b", 2, "wrong owner", now + 102)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .rearm_work_item(
+                    "work-1",
+                    "owner-b",
+                    2,
+                    now + 9_000,
+                    "wrong owner",
+                    now + 102
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(single_work_item(store).await, expected);
+
+        // The current claim can re-arm once, resetting attempts and keeping
+        // the failure reason.
+        assert!(
+            store
+                .rearm_work_item(
+                    "work-1",
+                    "owner-a",
+                    2,
+                    now + 7_000,
+                    "real failure",
+                    now + 103
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .rearm_work_item("work-1", "owner-a", 2, now + 7_000, "duplicate", now + 104)
+                .await
+                .unwrap()
+        );
+        let rearmed = single_work_item(store).await;
+        assert_eq!(rearmed.state, WorkItemState::Queued);
+        assert_eq!(rearmed.due_at_ms, now + 7_000);
+        assert_eq!(rearmed.attempts, 0);
+        assert_eq!(rearmed.lease_owner, None);
+        assert_eq!(rearmed.lease_until_ms, None);
+        assert_eq!(rearmed.last_error.as_deref(), Some("real failure"));
+    })
+}
+
+fn check_queue_depth_counts_expired_leases_as_due_work(store: &ControlStore) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let now = 1_000;
+        store
+            .enqueue_work_item(&work_item("queued", "n1", 2_000))
+            .await
+            .unwrap();
+        let mut expired = work_item("expired", "n1", 500);
+        expired.state = WorkItemState::Leased;
+        expired.attempts = 1;
+        expired.lease_owner = Some("worker-a".into());
+        expired.lease_until_ms = Some(900);
+        store.enqueue_work_item(&expired).await.unwrap();
+        let mut live = work_item("live", "n1", 100);
+        live.state = WorkItemState::Leased;
+        live.attempts = 1;
+        live.lease_owner = Some("worker-a".into());
+        live.lease_until_ms = Some(5_000);
+        store.enqueue_work_item(&live).await.unwrap();
+        let mut failed = work_item("failed", "n1", 50);
+        failed.state = WorkItemState::Failed;
+        store.enqueue_work_item(&failed).await.unwrap();
+
+        let depths = store.queue_depth(now).await.unwrap();
+        assert_eq!(depths.len(), 1);
+        assert_eq!(depths[0].kind, "task");
+        assert_eq!(depths[0].queued, 1);
+        assert_eq!(depths[0].leased, 2);
+        assert_eq!(depths[0].failed, 1);
+        assert_eq!(depths[0].oldest_due_at_ms, Some(500));
+
+        // At the exact expiry instant the lease is due; before it, it is not.
+        let depths = store.queue_depth(899).await.unwrap();
+        assert_eq!(depths[0].oldest_due_at_ms, Some(2_000));
+        let depths = store.queue_depth(4_999).await.unwrap();
+        assert_eq!(depths[0].oldest_due_at_ms, Some(500));
+        let depths = store.queue_depth(5_000).await.unwrap();
+        assert_eq!(depths[0].oldest_due_at_ms, Some(100));
     })
 }
 

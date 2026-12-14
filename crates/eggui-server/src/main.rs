@@ -1355,6 +1355,22 @@ async fn run_router(
     Ok(())
 }
 
+/// H020: a restore whose bucket verification failed reports the account and
+/// hash and names the preserved previous directory so the operator can recover
+/// instead of trusting an unverified tree.
+fn restore_bucket_verification_error(error: &str, rollback: &Path, data_dir: &Path) -> String {
+    let prefix = format!("restore_bucket_verification_failed: {error}");
+    if rollback.as_os_str().is_empty() {
+        prefix
+    } else {
+        format!(
+            "{prefix} The previous data is preserved at {}; move it back to {} to recover.",
+            rollback.display(),
+            data_dir.display()
+        )
+    }
+}
+
 /// H012: the account-level operations an operator can run.
 async fn run_account_command(
     action: &AccountAction,
@@ -1406,7 +1422,13 @@ async fn run_account_command(
                 .as_deref()
                 .filter(|value| !value.is_empty())
                 .ok_or("account import requires --account")?;
-            let report = account_move::import_account(bundle, data_dir, expected).await?;
+            let report = account_move::import_account(
+                bundle,
+                data_dir,
+                expected,
+                account_move::ImportAttachmentVerification::Configured,
+            )
+            .await?;
             println!(
                 "ok  imported {} ({} files verified, content schema v{})",
                 report.account_id, report.files, report.content_schema_version
@@ -1804,8 +1826,10 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
             // must still hold every referenced hash in that bucket. An
             // archive without a control database has no bucket-backed
             // account, so there is nothing to verify.
-            if data_dir.join("control.sqlite3").is_file() {
-                local_ops::verify_restored_bucket(&data_dir).await?;
+            if data_dir.join("control.sqlite3").is_file()
+                && let Err(error) = local_ops::verify_restored_bucket(&data_dir).await
+            {
+                return Err(restore_bucket_verification_error(&error, &rollback, &data_dir).into());
             }
             if rollback.as_os_str().is_empty() {
                 println!("Restore completed into {}.", data_dir.display());
@@ -3091,6 +3115,10 @@ struct AttachmentStore {
     /// live outside the node's disk. It is absent for the shipped local
     /// backend, whose on-disk layout this store keeps unchanged.
     backend: Option<AttachmentBackend>,
+    /// H020: when the account's backend setting could not be read or named
+    /// an unknown backend, every operation fails closed with
+    /// `attachment_backend_unavailable` instead of writing to the node's disk.
+    unavailable_reason: Option<String>,
 }
 
 /// H014: one account's attachment bytes in an object store.
@@ -3114,6 +3142,8 @@ struct AttachmentBackend {
     content: Store,
     /// The control plane, for the object rows.
     control: Arc<ControlStore>,
+    /// H020: the shared bounded read cache, keyed by the object SHA-256.
+    cache: Arc<crate::blob_ops::cache::BlobReadCache>,
 }
 
 /// Why an attachment could not be read.
@@ -3165,12 +3195,13 @@ impl AttachmentReadError {
         }
     }
 
-    /// The bucket is configured but could not be opened.
+    /// The bucket is configured but could not be opened, or the backend
+    /// setting could not be resolved.
     fn unavailable() -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
             code: "attachment_backend_unavailable",
-            message: "The attachment bucket is not available.".to_owned(),
+            message: "Attachment storage is unavailable.".to_owned(),
         }
     }
 }
@@ -3343,6 +3374,40 @@ impl AttachmentFailure {
     }
 }
 
+/// Why an attachment delete could not finish.
+///
+/// H020: an unavailable backend is a 503 named `attachment_backend_unavailable`;
+/// any other storage failure is a 500 while the catalogue row is kept for
+/// doctor or GC to retry.
+#[derive(Debug)]
+pub(crate) enum AttachmentDeleteError {
+    Unavailable,
+    Storage(String),
+}
+
+impl IntoResponse for AttachmentDeleteError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Unavailable => api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "attachment_backend_unavailable",
+                "Attachment storage is unavailable.",
+            ),
+            Self::Storage(message) => {
+                tracing::warn!(
+                    error = %message,
+                    "The attachment object could not be deleted from storage."
+                );
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "attachment_storage_error",
+                    "Attachment storage is unavailable.",
+                )
+            }
+        }
+    }
+}
+
 const ATTACHMENT_MAX_BYTES: usize = 25 * 1024 * 1024;
 const ATTACHMENT_REQUEST_LIMIT: usize = 64 * 1024 * 1024;
 const JSON_REQUEST_LIMIT: usize = 1024 * 1024;
@@ -3369,6 +3434,7 @@ impl AttachmentStore {
             directory: Arc::new(directory),
             write_lock: Arc::new(tokio::sync::Mutex::new(())),
             backend: None,
+            unavailable_reason: None,
         }
     }
 
@@ -3383,6 +3449,21 @@ impl AttachmentStore {
             directory: Arc::new(directory),
             write_lock: Arc::new(tokio::sync::Mutex::new(())),
             backend: Some(backend),
+            unavailable_reason: None,
+        }
+    }
+
+    /// H020: a store whose backend setting could not be resolved.
+    ///
+    /// Every operation fails closed with `attachment_backend_unavailable`.
+    /// The node's attachment directory is never used as a fallback, because
+    /// splitting a bucket-backed account is worse than refusing the request.
+    fn unavailable(directory: PathBuf, reason: String) -> Self {
+        Self {
+            directory: Arc::new(directory),
+            write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            backend: None,
+            unavailable_reason: Some(reason),
         }
     }
 
@@ -3399,6 +3480,9 @@ impl AttachmentStore {
     }
 
     async fn reconcile(&self, store: &Store) -> Result<(), String> {
+        if self.unavailable_reason.is_some() {
+            return Ok(());
+        }
         let known = store
             .attachment_ids()
             .await
@@ -3458,6 +3542,9 @@ impl AttachmentStore {
         declared: String,
         data: &[u8],
     ) -> Result<AttachmentRecord, AttachmentFailure> {
+        if self.unavailable_reason.is_some() {
+            return Err(AttachmentFailure::Backend("attachment_backend_unavailable"));
+        }
         let (safe_name, kind) = Self::classify(name, declared, data)?;
         match &self.backend {
             // H014: the shipped local backend keeps the on-disk layout it has
@@ -3645,6 +3732,9 @@ impl AttachmentStore {
         name: String,
         data: &[u8],
     ) -> Result<AttachmentRecord, AttachmentFailure> {
+        if self.unavailable_reason.is_some() {
+            return Err(AttachmentFailure::Backend("attachment_backend_unavailable"));
+        }
         if data.is_empty() {
             return Err(AttachmentFailure::Empty);
         }
@@ -3677,6 +3767,9 @@ impl AttachmentStore {
         &self,
         id: &str,
     ) -> Result<(AttachmentRecord, Vec<u8>), AttachmentReadError> {
+        if self.unavailable_reason.is_some() {
+            return Err(AttachmentReadError::unavailable());
+        }
         let Some(backend) = &self.backend else {
             return self
                 .get_shipped(id)
@@ -3730,33 +3823,89 @@ impl AttachmentStore {
         Ok((record, data))
     }
 
-    /// Remove one attachment's bytes and its object row.
-    async fn delete(&self, id: &str) -> Result<bool, String> {
+    /// Whether a metadata delete may proceed.
+    ///
+    /// H020: the HTTP delete route checks this before unregistering the
+    /// content row, so an unavailable backend refuses with 503 without
+    /// destroying the record while the object cannot be removed.
+    fn check_delete_available(&self) -> Result<(), AttachmentDeleteError> {
+        if self.unavailable_reason.is_some() {
+            return Err(AttachmentDeleteError::Unavailable);
+        }
+        if let Some(backend) = &self.backend
+            && backend.store.is_none()
+        {
+            return Err(AttachmentDeleteError::Unavailable);
+        }
+        Ok(())
+    }
+
+    /// Remove one attachment's bytes and its object row from metadata captured
+    /// before the content row was removed.
+    ///
+    /// H020: content addressing stores identical bytes once per account. The
+    /// bucket object and its `attachment_objects` row survive while another
+    /// content attachment row still names the same SHA; the last reference
+    /// deletes both and clears the read cache entry.
+    async fn delete_known(&self, id: &str, sha256: &str) -> Result<bool, AttachmentDeleteError> {
+        if self.unavailable_reason.is_some() {
+            return Err(AttachmentDeleteError::Unavailable);
+        }
         let Some(backend) = &self.backend else {
-            return self.delete_shipped(id).await;
+            return self
+                .delete_shipped(id)
+                .await
+                .map_err(AttachmentDeleteError::Storage);
         };
-        // H014: the object store owns the bytes. The legacy file, when the
-        // account still has one, is removed with it.
+        let Some(store) = backend.store.as_ref() else {
+            return Err(AttachmentDeleteError::Unavailable);
+        };
+        let remaining = backend
+            .content
+            .attachment_count_by_sha(sha256.to_owned())
+            .await
+            .map_err(|error| AttachmentDeleteError::Storage(error.0))?;
         let mut deleted = false;
-        if let Ok(Some(meta)) = backend.content.attachment_meta(id.to_owned()).await {
-            let Some(store) = backend.store.as_ref() else {
-                return Err("the attachment bucket is not available.".to_owned());
-            };
-            let key = object_key(&backend.account_id, &meta.sha256);
+        if remaining == 0 {
+            let key = object_key(&backend.account_id, sha256);
             match store.delete(&key).await {
                 Ok(existed) => deleted = existed,
                 Err(BlobError::NotFound(_)) => {}
-                Err(error) => return Err(error.to_string()),
+                Err(error) => {
+                    // The catalogue row is kept so doctor/GC can retry, and
+                    // the caller reports an error instead of a false success.
+                    return Err(AttachmentDeleteError::Storage(error.to_string()));
+                }
             }
-            let _ = backend
+            backend.cache.remove(sha256).await;
+            backend
                 .control
-                .delete_attachment_object(&backend.account_id, &meta.sha256)
-                .await;
+                .delete_attachment_object(&backend.account_id, sha256)
+                .await
+                .map_err(|error| AttachmentDeleteError::Storage(error.0))?;
         }
+        // The legacy file, when the account still has one, is removed with
+        // the attachment either way.
         if self.delete_shipped(id).await.unwrap_or(false) {
             deleted = true;
         }
         Ok(deleted)
+    }
+
+    /// Delete one attachment from content-row metadata.
+    async fn delete_meta(
+        &self,
+        meta: &eggui_store::AttachmentMeta,
+    ) -> Result<bool, AttachmentDeleteError> {
+        self.delete_known(&meta.id, &meta.sha256).await
+    }
+
+    /// Delete one attachment from the record an upload or delivery produced.
+    async fn delete_record(
+        &self,
+        record: &AttachmentRecord,
+    ) -> Result<bool, AttachmentDeleteError> {
+        self.delete_known(&record.id, &record.sha256).await
     }
 
     /// Remove one attachment from the node's own directory.
@@ -3788,6 +3937,9 @@ impl AttachmentBackend {
         kind: StoredKind,
         data: &[u8],
     ) -> Result<AttachmentRecord, AttachmentFailure> {
+        let Some(store) = self.store.as_ref() else {
+            return Err(AttachmentFailure::Backend("attachment_backend_unavailable"));
+        };
         let sha256 = sha256_hex(data);
         let object_count = self
             .control
@@ -3810,9 +3962,6 @@ impl AttachmentBackend {
                 total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
             )));
         }
-        let Some(store) = self.store.as_ref() else {
-            return Err(AttachmentFailure::Backend("attachment_backend_unavailable"));
-        };
         let key = object_key(&self.account_id, &sha256);
         store
             .put(&key, data, &sha256)
@@ -3840,20 +3989,32 @@ impl AttachmentBackend {
     }
 
     /// Read one attachment's bytes, with the hash the key names checked.
+    ///
+    /// H020: a shared read cache is checked first; a hit is re-verified by
+    /// `BlobReadCache::get`, and a miss is fetched and verified by the bucket
+    /// before it is cached. A hash mismatch is never cached.
     async fn get(&self, id: &str) -> Result<(AttachmentRecord, Vec<u8>), AttachmentReadError> {
+        // H020: an unavailable bucket must fail closed before the content
+        // lookup can be mistaken for a missing attachment.
+        let Some(store) = self.store.as_ref() else {
+            return Err(AttachmentReadError::unavailable());
+        };
         let meta = self
             .content
             .attachment_meta(id.to_owned())
             .await
             .map_err(|_| AttachmentReadError::missing())?
             .ok_or_else(AttachmentReadError::missing)?;
-        let Some(store) = self.store.as_ref() else {
-            return Err(AttachmentReadError::unavailable());
-        };
-        let key = object_key(&self.account_id, &meta.sha256);
-        let bytes = match store.get_verified(&key).await {
-            Ok(bytes) => bytes,
-            Err(error) => return Err(AttachmentReadError::from_blob(&error)),
+        let bytes = if let Some(cached) = self.cache.get(&meta.sha256).await {
+            cached
+        } else {
+            let key = object_key(&self.account_id, &meta.sha256);
+            let bytes = match store.get_verified(&key).await {
+                Ok(bytes) => bytes,
+                Err(error) => return Err(AttachmentReadError::from_blob(&error)),
+            };
+            let _ = self.cache.put(&meta.sha256, bytes.clone()).await;
+            bytes
         };
         let record = AttachmentRecord {
             id: meta.id.clone(),
@@ -4621,6 +4782,29 @@ async fn attachment_context_for_run(
     })
 }
 
+/// H020: undo a just-registered attachment after a failed follow-up step.
+///
+/// The content row is unregistered and its metadata captured in one
+/// transaction, so the bucket object is removed by SHA after the row is
+/// gone. An in-use refusal leaves the object and catalogue row untouched; an
+/// already-absent row (for example a failed registration) still cleans the
+/// bucket object from the record the store returned.
+pub(crate) async fn rollback_registered_attachment(state: &AppState, record: &AttachmentRecord) {
+    match state
+        .store
+        .unregister_attachment_returning_meta(record.id.clone())
+        .await
+    {
+        Ok(Some(meta)) => {
+            let _ = state.attachments.delete_meta(&meta).await;
+        }
+        Ok(None) => {
+            let _ = state.attachments.delete_record(record).await;
+        }
+        Err(_) => {}
+    }
+}
+
 async fn upload_attachment(state: AppState, headers: HeaderMap, body: bytes::Bytes) -> Response {
     let _storage_guard = match quotas::reserve_storage(
         &state,
@@ -4665,7 +4849,7 @@ async fn upload_attachment(state: AppState, headers: HeaderMap, body: bytes::Byt
                 .await
                 .is_err()
             {
-                let _ = state.attachments.delete(&record.id).await;
+                let _ = state.attachments.delete_record(&record).await;
                 return store_error();
             }
             // H004: the barrier covers the object write and its registration,
@@ -4769,12 +4953,12 @@ async fn attachment_gc(state: AppState) -> Response {
     }
     match state
         .store
-        .prune_unreferenced_attachments(now_ms() - ATTACHMENT_GC_TTL_MS)
+        .prune_unreferenced_attachments_returning_meta(now_ms() - ATTACHMENT_GC_TTL_MS)
         .await
     {
-        Ok(ids) => {
-            for id in ids {
-                let _ = state.attachments.delete(&id).await;
+        Ok(metas) => {
+            for meta in metas {
+                let _ = state.attachments.delete_meta(&meta).await;
             }
             match state.store.attachment_storage_summary().await {
                 Ok(summary) => Json(summary).into_response(),
@@ -5001,9 +5185,21 @@ async fn delete_attachment(state: AppState, AxumPath(id): AxumPath<String>) -> R
         Ok(lock) => lock,
         Err(_) => return store_error(),
     };
-    match state.store.unregister_attachment(id.clone()).await {
-        Ok(true) => {}
-        Ok(false) => {
+    // H020: an unavailable backend refuses before the content row is removed,
+    // so a control outage or missing bucket never destroys the reference to
+    // an object that is still in the bucket.
+    if let Err(error) = state.attachments.check_delete_available() {
+        return error.into_response();
+    }
+    // H020: capture the metadata atomically while unregistering, then delete
+    // the object by SHA instead of looking the row up after it is gone.
+    let meta = match state
+        .store
+        .unregister_attachment_returning_meta(id.clone())
+        .await
+    {
+        Ok(Some(meta)) => meta,
+        Ok(None) => {
             return api_error(
                 StatusCode::NOT_FOUND,
                 "attachment_not_found",
@@ -5028,11 +5224,10 @@ async fn delete_attachment(state: AppState, AxumPath(id): AxumPath<String>) -> R
             );
         }
         Err(_) => return store_error(),
-    }
-    match state.attachments.delete(&id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => StatusCode::NO_CONTENT.into_response(),
-        Err(_) => store_error(),
+    };
+    match state.attachments.delete_meta(&meta).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => error.into_response(),
     }
 }
 
@@ -10873,11 +11068,11 @@ async fn delete_conversation(
             if !candidates.is_empty()
                 && let Ok(removed) = state
                     .store
-                    .delete_unreferenced_attachments(candidates)
+                    .delete_unreferenced_attachments_returning_meta(candidates)
                     .await
             {
-                for attachment_id in removed {
-                    let _ = state.attachments.delete(&attachment_id).await;
+                for meta in removed {
+                    let _ = state.attachments.delete_meta(&meta).await;
                 }
             }
             StatusCode::NO_CONTENT.into_response()
@@ -14803,7 +14998,7 @@ async fn store_report_attachments(
         .await
         .is_err()
     {
-        let _ = state.attachments.delete(&pdf.id).await;
+        let _ = state.attachments.delete_record(&pdf).await;
         return Err(ReportAttachmentStoreError::Storage);
     }
     let markdown = match state
@@ -14831,7 +15026,7 @@ async fn store_report_attachments(
             {
                 Some(record)
             } else {
-                let _ = state.attachments.delete(&record.id).await;
+                let _ = state.attachments.delete_record(&record).await;
                 return Ok(StoredReportAttachments {
                     pdf,
                     markdown: None,
@@ -14856,8 +15051,7 @@ async fn store_report_attachments(
 
 async fn discard_report_attachments(state: &AppState, records: &[&AttachmentRecord]) {
     for record in records {
-        let _ = state.store.unregister_attachment(record.id.clone()).await;
-        let _ = state.attachments.delete(&record.id).await;
+        rollback_registered_attachment(state, record).await;
     }
 }
 
@@ -28864,7 +29058,7 @@ mod tests {
         assert_eq!(loaded.sha256, record.sha256);
         assert_eq!(bytes, b"private note");
         assert!(store.get("../../etc/passwd").await.is_err());
-        assert!(store.delete(&record.id).await.unwrap());
+        assert!(store.delete_record(&record).await.unwrap());
         assert!(store.get(&record.id).await.is_err());
     }
 

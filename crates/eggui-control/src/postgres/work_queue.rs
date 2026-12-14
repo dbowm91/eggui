@@ -115,44 +115,57 @@ impl PostgresControl {
         Ok(claimed)
     }
 
-    /// Complete an item only when the caller still owns its lease.
+    /// Renew a live claim only while the caller still owns this attempt.
+    pub async fn renew_work_item_lease(
+        &self,
+        id: &str,
+        owner: &str,
+        attempts: i64,
+        now_ms: i64,
+        lease_ms: i64,
+    ) -> Result<bool, ControlError> {
+        let result = sqlx::query(
+            "UPDATE work_items SET lease_until_ms=$4,updated_at_ms=$3 WHERE id=$1 AND state='leased' AND lease_owner=$2 AND attempts=$5 AND lease_until_ms IS NOT NULL AND lease_until_ms>$3",
+        )
+        .bind(id)
+        .bind(owner)
+        .bind(now_ms)
+        .bind(now_ms.saturating_add(lease_ms))
+        .bind(attempts)
+        .execute(self.pool())
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Complete an item only when the caller still owns this claim generation.
     pub async fn complete_work_item(
         &self,
         id: &str,
         owner: &str,
+        attempts: i64,
         now_ms: i64,
     ) -> Result<bool, ControlError> {
         let result = sqlx::query(
-            "UPDATE work_items SET state='done',lease_owner=NULL,lease_until_ms=NULL,updated_at_ms=$3 WHERE id=$1 AND lease_owner=$2",
+            "UPDATE work_items SET state='done',lease_owner=NULL,lease_until_ms=NULL,updated_at_ms=$4 WHERE id=$1 AND state='leased' AND lease_owner=$2 AND attempts=$3",
         )
         .bind(id)
         .bind(owner)
+        .bind(attempts)
         .bind(now_ms)
         .execute(self.pool())
         .await?;
         Ok(result.rows_affected() == 1)
     }
 
-    /// Retry a failed attempt with bounded exponential backoff, or mark it failed.
+    /// Retry a claimed attempt with bounded exponential backoff, or mark it failed.
     pub async fn fail_work_item(
         &self,
         id: &str,
         owner: &str,
+        attempts: i64,
         error: &str,
         now_ms: i64,
     ) -> Result<bool, ControlError> {
-        let mut transaction = self.pool().begin().await?;
-        let attempts: Option<i64> = sqlx::query_scalar(
-            "SELECT attempts FROM work_items WHERE id=$1 AND lease_owner=$2 FOR UPDATE",
-        )
-        .bind(id)
-        .bind(owner)
-        .fetch_optional(&mut *transaction)
-        .await?;
-        let Some(attempts) = attempts else {
-            transaction.commit().await?;
-            return Ok(false);
-        };
         let (state, due_at_ms) = if attempts >= 5 {
             ("failed", None)
         } else {
@@ -163,34 +176,62 @@ impl PostgresControl {
         };
         let error: String = error.chars().take(512).collect();
         let result = sqlx::query(
-            "UPDATE work_items SET state=$3,due_at_ms=COALESCE($4,due_at_ms),lease_owner=NULL,lease_until_ms=NULL,last_error=$5,updated_at_ms=$6 WHERE id=$1 AND lease_owner=$2",
+            "UPDATE work_items SET state=$4,due_at_ms=COALESCE($5,due_at_ms),lease_owner=NULL,lease_until_ms=NULL,last_error=$6,updated_at_ms=$7 WHERE id=$1 AND state='leased' AND lease_owner=$2 AND attempts=$3",
         )
         .bind(id)
         .bind(owner)
+        .bind(attempts)
         .bind(state)
         .bind(due_at_ms)
         .bind(error)
         .bind(now_ms)
-        .execute(&mut *transaction)
+        .execute(self.pool())
         .await?;
-        transaction.commit().await?;
         Ok(result.rows_affected() == 1)
     }
 
-    /// Return a leased item to the queue at a caller-selected due time.
+    /// Return a claimed item to the queue at a caller-selected due time.
     pub async fn reschedule_work_item(
         &self,
         id: &str,
         owner: &str,
+        attempts: i64,
         due_at_ms: i64,
         now_ms: i64,
     ) -> Result<bool, ControlError> {
         let result = sqlx::query(
-            "UPDATE work_items SET state='queued',due_at_ms=$3,lease_owner=NULL,lease_until_ms=NULL,updated_at_ms=$4 WHERE id=$1 AND lease_owner=$2",
+            "UPDATE work_items SET state='queued',due_at_ms=$4,lease_owner=NULL,lease_until_ms=NULL,updated_at_ms=$5 WHERE id=$1 AND state='leased' AND lease_owner=$2 AND attempts=$3",
         )
         .bind(id)
         .bind(owner)
+        .bind(attempts)
         .bind(due_at_ms)
+        .bind(now_ms)
+        .execute(self.pool())
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Re-arm a claimed item after a recorded failure, resetting attempts while
+    /// keeping the failure reason on the row.
+    pub async fn rearm_work_item(
+        &self,
+        id: &str,
+        owner: &str,
+        attempts: i64,
+        due_at_ms: i64,
+        error: &str,
+        now_ms: i64,
+    ) -> Result<bool, ControlError> {
+        let error: String = error.chars().take(512).collect();
+        let result = sqlx::query(
+            "UPDATE work_items SET state='queued',due_at_ms=$4,attempts=0,lease_owner=NULL,lease_until_ms=NULL,last_error=$5,updated_at_ms=$6 WHERE id=$1 AND state='leased' AND lease_owner=$2 AND attempts=$3",
+        )
+        .bind(id)
+        .bind(owner)
+        .bind(attempts)
+        .bind(due_at_ms)
+        .bind(error)
         .bind(now_ms)
         .execute(self.pool())
         .await?;
@@ -228,10 +269,14 @@ impl PostgresControl {
     }
 
     /// Count queued, leased, and failed items by kind.
-    pub async fn queue_depth(&self) -> Result<Vec<QueueDepth>, ControlError> {
+    ///
+    /// `oldest_due_at_ms` covers queued items and leased items whose lease has
+    /// expired by `now_ms`, so a dead worker's only item counts as due work.
+    pub async fn queue_depth(&self, now_ms: i64) -> Result<Vec<QueueDepth>, ControlError> {
         let rows = sqlx::query(
-            "SELECT kind,SUM(CASE WHEN state='queued' THEN 1 ELSE 0 END) AS queued,SUM(CASE WHEN state='leased' THEN 1 ELSE 0 END) AS leased,SUM(CASE WHEN state='failed' THEN 1 ELSE 0 END) AS failed,MIN(CASE WHEN state='queued' THEN due_at_ms END) AS oldest_due_at_ms FROM work_items GROUP BY kind ORDER BY kind",
+            "SELECT kind,SUM(CASE WHEN state='queued' THEN 1 ELSE 0 END) AS queued,SUM(CASE WHEN state='leased' THEN 1 ELSE 0 END) AS leased,SUM(CASE WHEN state='failed' THEN 1 ELSE 0 END) AS failed,MIN(CASE WHEN state='queued' OR (state='leased' AND lease_until_ms IS NOT NULL AND lease_until_ms<=$1) THEN due_at_ms END) AS oldest_due_at_ms FROM work_items GROUP BY kind ORDER BY kind",
         )
+        .bind(now_ms)
         .fetch_all(self.pool())
         .await?;
         rows.iter()

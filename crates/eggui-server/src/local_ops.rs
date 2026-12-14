@@ -1229,38 +1229,8 @@ pub fn restore(archive_path: &Path, data_dir: &Path) -> Result<PathBuf, String> 
 
 /// Verify all S3-backed attachment references after restoring a data directory.
 pub async fn verify_restored_bucket(data_dir: &Path) -> Result<(), String> {
-    let control_path = data_dir.join("control.sqlite3");
-    require_regular_file(&control_path, "Restored control database")?;
-    let control = eggui_control::ControlStore::open(&control_path)
-        .await
-        .map_err(|_| {
-            "Restored control database could not be opened; repair control.sqlite3 and retry bucket verification."
-                .to_owned()
-        })?;
-    let accounts = control.list_accounts().await.map_err(|_| {
-        "Restored control accounts could not be read; repair control.sqlite3 and retry bucket verification."
-            .to_owned()
-    })?;
-    let mut s3_accounts = Vec::new();
-    for account in accounts {
-        let backend = crate::blob_ops::account_backend(&control, &account.id)
-            .await
-            .map_err(|_| {
-                format!(
-                    "Account {} attachment <unknown hash>: backend could not be read; repair control.sqlite3 and retry bucket verification.",
-                    account.id
-                )
-            })?;
-        if backend == "s3" {
-            let hash = control
-                .list_attachment_objects(&account.id)
-                .await
-                .ok()
-                .and_then(|objects| objects.first().map(|object| object.sha256.clone()))
-                .unwrap_or_else(|| "<no referenced hash>".into());
-            s3_accounts.push((account.id, hash));
-        }
-    }
+    let control = open_restored_control(data_dir).await?;
+    let s3_accounts = restored_s3_accounts(&control).await?;
     if s3_accounts.is_empty() {
         return Ok(());
     }
@@ -1279,8 +1249,74 @@ pub async fn verify_restored_bucket(data_dir: &Path) -> Result<(), String> {
             ));
         }
     };
+    verify_restored_bucket_with_store(data_dir, store.as_ref()).await
+}
+
+/// H020: verify a restored data directory against a supplied bucket store.
+///
+/// The shipped restore command resolves the configured bucket and then
+/// verifies the restored tree; the gate supplies a test store so a complete,
+/// missing and tampered bucket are covered without environment configuration.
+pub(crate) async fn verify_restored_bucket_with_store(
+    data_dir: &Path,
+    store: &dyn crate::blob::BlobStore,
+) -> Result<(), String> {
+    let control = open_restored_control(data_dir).await?;
+    let s3_accounts = restored_s3_accounts(&control).await?;
+    if s3_accounts.is_empty() {
+        return Ok(());
+    }
+    verify_accounts_in_bucket(&control, &s3_accounts, store).await
+}
+
+async fn open_restored_control(data_dir: &Path) -> Result<eggui_control::ControlStore, String> {
+    let control_path = data_dir.join("control.sqlite3");
+    require_regular_file(&control_path, "Restored control database")?;
+    eggui_control::ControlStore::open(&control_path)
+        .await
+        .map_err(|_| {
+            "Restored control database could not be opened; repair control.sqlite3 and retry bucket verification."
+                .to_owned()
+        })
+}
+
+async fn restored_s3_accounts(
+    control: &eggui_control::ControlStore,
+) -> Result<Vec<(String, String)>, String> {
+    let accounts = control.list_accounts().await.map_err(|_| {
+        "Restored control accounts could not be read; repair control.sqlite3 and retry bucket verification."
+            .to_owned()
+    })?;
+    let mut s3_accounts = Vec::new();
+    for account in accounts {
+        let backend = crate::blob_ops::account_backend(control, &account.id)
+            .await
+            .map_err(|_| {
+                format!(
+                    "Account {} attachment <unknown hash>: backend could not be read; repair control.sqlite3 and retry bucket verification.",
+                    account.id
+                )
+            })?;
+        if backend == "s3" {
+            let hash = control
+                .list_attachment_objects(&account.id)
+                .await
+                .ok()
+                .and_then(|objects| objects.first().map(|object| object.sha256.clone()))
+                .unwrap_or_else(|| "<no referenced hash>".into());
+            s3_accounts.push((account.id, hash));
+        }
+    }
+    Ok(s3_accounts)
+}
+
+async fn verify_accounts_in_bucket(
+    control: &eggui_control::ControlStore,
+    s3_accounts: &[(String, String)],
+    store: &dyn crate::blob::BlobStore,
+) -> Result<(), String> {
     for (account_id, _) in s3_accounts {
-        let report = crate::blob_ops::backup::verify_restore(store.as_ref(), &control, &account_id)
+        let report = crate::blob_ops::backup::verify_restore(store, control, account_id)
             .await
             .map_err(|_| {
                 format!(
@@ -3391,6 +3427,120 @@ mod tests {
             format!(
                 "Account {local_account} referenced attachment {local_attachment_id} is invalid (attachment directory is missing)."
             )
+        );
+    }
+
+    /// H020: whole-install restore verification accepts a complete bucket,
+    /// names the account and hash for a missing or tampered object, and a
+    /// failed verification leaves the previous data recoverable.
+    #[tokio::test]
+    async fn restore_bucket_verification_covers_complete_missing_tampered_and_rollback() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let account_id = "restore-bucket-gate";
+        let control = ControlStore::open(data.join("control.sqlite3"))
+            .await
+            .unwrap();
+        create_test_account(&control, &data, account_id).await;
+        control
+            .set_server_setting(&crate::blob_ops::backend_setting_key(account_id), "s3")
+            .await
+            .unwrap();
+        let attachment_id = Uuid::new_v4().to_string();
+        let bytes = b"whole install bucket attachment";
+        let hash = register_page_attachment(&data, account_id, &attachment_id, bytes).await;
+        control
+            .record_attachment_object(&eggui_control::AttachmentObject {
+                account_id: account_id.into(),
+                sha256: hash.clone(),
+                bytes: bytes.len() as i64,
+                backend: "s3".into(),
+                created_at_ms: now_ms(),
+            })
+            .await
+            .unwrap();
+        drop(control);
+        let archive = root.path().join("s3-backup.tar.gz");
+        backup(&data, &archive).unwrap();
+
+        // A complete bucket satisfies restore verification.
+        let restored = root.path().join("restored-complete");
+        restore(&archive, &restored).unwrap();
+        let bucket_root = root.path().join("bucket");
+        fs::create_dir_all(&bucket_root).unwrap();
+        let bucket = crate::blob::local::LocalBlobStore::new(&bucket_root);
+        use crate::blob::BlobStore;
+        bucket
+            .put(&crate::blob::object_key(account_id, &hash), bytes, &hash)
+            .await
+            .unwrap();
+        verify_restored_bucket_with_store(&restored, &bucket)
+            .await
+            .expect("a complete bucket verifies");
+
+        // A missing object names the account and hash.
+        let empty_root = root.path().join("empty-bucket");
+        fs::create_dir_all(&empty_root).unwrap();
+        let empty = crate::blob::local::LocalBlobStore::new(&empty_root);
+        let missing = verify_restored_bucket_with_store(&restored, &empty)
+            .await
+            .expect_err("a missing object fails verification");
+        assert!(
+            missing.contains(&format!("Account {account_id} attachment {hash}")),
+            "the missing-object error must name the account and hash: {missing}"
+        );
+        assert!(
+            missing.contains("missing from the S3 bucket"),
+            "the missing-object error must name the condition: {missing}"
+        );
+
+        // A tampered object names the account and hash.
+        let tampered_root = root.path().join("tampered-bucket");
+        let tampered_path = tampered_root.join(crate::blob::object_key(account_id, &hash));
+        fs::create_dir_all(tampered_path.parent().unwrap()).unwrap();
+        fs::write(&tampered_path, b"tampered bytes").unwrap();
+        let tampered = crate::blob::local::LocalBlobStore::new(&tampered_root);
+        let mismatch = verify_restored_bucket_with_store(&restored, &tampered)
+            .await
+            .expect_err("a tampered object fails verification");
+        assert!(
+            mismatch.contains(&format!("Account {account_id} attachment {hash}")),
+            "the tampered-object error must name the account and hash: {mismatch}"
+        );
+        assert!(
+            mismatch.contains("does not match its recorded hash"),
+            "the tampered-object error must name the condition: {mismatch}"
+        );
+
+        // A failed verification leaves the previous data directory recoverable.
+        let live = root.path().join("live-data");
+        fs::create_dir_all(&live).unwrap();
+        fs::write(live.join("previous-marker.txt"), b"previous data").unwrap();
+        let rollback = restore(&archive, &live).unwrap();
+        assert!(rollback.is_dir(), "restore preserves the previous tree");
+        assert_eq!(
+            fs::read(rollback.join("previous-marker.txt")).unwrap(),
+            b"previous data"
+        );
+        let failed = verify_restored_bucket_with_store(&live, &empty)
+            .await
+            .expect_err("an empty bucket fails verification");
+        let message = crate::restore_bucket_verification_error(&failed, &rollback, &live);
+        assert!(
+            message.starts_with("restore_bucket_verification_failed:"),
+            "the command error is named: {message}"
+        );
+        assert!(
+            message.contains(account_id) && message.contains(&hash),
+            "the command error names the account and hash: {message}"
+        );
+        assert!(
+            message.contains(&rollback.display().to_string()),
+            "the command error names the rollback directory: {message}"
+        );
+        assert!(
+            rollback.join("previous-marker.txt").is_file(),
+            "the previous data remains recoverable"
         );
     }
 

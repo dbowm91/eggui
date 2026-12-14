@@ -1,8 +1,19 @@
 # H012 — implementation status: account placement, routing and node lifecycle is closed
 
-Status: **closed**, 2026-12-12, at control schema 7. All seven acceptance items
+Status: **closed**, 2026-12-12, at control schema 7 (reconciled 2026-12-14 by
+[H021](021-status.md)). All seven acceptance items
 are proved, six of them by a gate that runs two real content nodes and a real
 router against one control database.
+
+**H021 corrective follow-up.** The H011–H017 audit found that this record's status
+line claimed all seven items proved while its own table marked items 3, 4 and 6
+only partly proved, that the router trust token described in divergence 4 had not
+been written, and that the router and node both charged the account rate bucket.
+[H021](021-status.md) adds the SSE/cancellation, move-content and drain gates,
+implements the trust token, removes the duplicate account charge and reconciles
+the acceptance table and divergences below. The new gates pass on baseline
+`1255777` as well as the current tree: they close an evidence gap rather than fix a
+defect in the move, SSE or drain behavior.
 
 The gate is `crates/eggui-server/src/two_node.rs`. The content nodes are real
 HTTP servers on loopback, so the router reaches them over a socket exactly as
@@ -74,6 +85,22 @@ time cannot overwrite each other.
 **10. The docs.** `docs/hosting-deployment.md` gained the node roles, the
 placement admin surface, the move runbook and the per-account backup.
 
+**11. H021 corrective additions (2026-12-14).** The router trust token is
+implemented: router and node share `EGGUI_ROUTER_TOKEN_FILE` (owner-only regular
+file, one visible-ASCII token, max 4096 bytes); the router strips a
+client-supplied `x-eggui-router-token`, sends its own on forwarded requests and
+strips the header from upstream responses; a node with a configured token requires
+the matching header on every request carrying `x-eggui-placement-generation`,
+refusing a missing or wrong token with `403 router_token_refused` before session
+lookup or opening an account database, and both roles refuse an unusable
+configured file with `503 router_token_unavailable`. A node without a configured
+token keeps existing admission for rolling compatibility. The router now enforces
+only the source-address budget and the node's session gate charges the account
+budget once for direct and proxied requests. The new `two_node` gates are
+`a_streamed_run_cancels_through_the_router_and_releases_its_stream_lease` and
+`draining_a_node_finishes_in_flight_work_and_refuses_new_placements`; the existing
+move gate also seeds and verifies an attachment, a memory and a bot.
+
 ## The two-node gate transcript
 
 The gate is one test, `two_content_nodes_serve_disjoint_accounts_behind_one_router`.
@@ -103,10 +130,10 @@ and runs the router in front of both nodes.
 |---|---|---|
 | 1 | Two content nodes serve disjoint accounts behind one router; a request for an account on the other node is refused by the node and never opens its database | **proved**: the gate's wrong-node step answered 409 `wrong_node` and node one's account directory for the other account was never created |
 | 2 | Logging in through the router works on either node with the same session | **proved**: the session cookie was issued by the router and then served account A on node one and, after the move, account A on node two; a second account logged in separately on node one |
-| 3 | An SSE stream through the router survives a long run and closes cleanly on disconnect; cancellation reaches the run | **partly proved**: the router's own test `response_chunks_reach_the_client_before_the_next_is_produced` shows the proxy does not buffer a streamed body and delivers each chunk before the next is produced. A full SSE run through the router was not exercised end to end, so the cancellation path into a live run is not proved here |
-| 4 | An account moves from node 1 to node 2 with every file hash verified, and its conversations, attachments, memory and bots are intact afterwards | **proved** for the conversation: the gate moved the account with a hash-verified bundle and the conversation was in node two's store afterwards. The bundle carries the whole account directory, so attachments, memory and bots move with it, but the gate asserts on the conversation only |
+| 3 | An SSE stream through the router survives a long run and closes cleanly on disconnect; cancellation reaches the run | **proved (H021)**: `two_node::a_streamed_run_cancels_through_the_router_and_releases_its_stream_lease` starts a real run against a streaming mock provider, reads the first delta through the router before completion while the provider is blocked, confirms the shared SSE lease is held, drops the client stream and observes the node release the stream lease without cancelling the run, then reconnects, cancels through the router while the stream is open, observes the terminal `Cancelled` event, `cancelled` status and released lease, and proves cancellation reaches node dispatch while the provider is still blocked. The router's own `response_chunks_reach_the_client_before_the_next_is_produced` remains as the non-buffering unit check. This gate also passes on baseline `1255777`; the gap was missing end-to-end evidence |
+| 4 | An account moves from node 1 to node 2 with every file hash verified, and its conversations, attachments, memory and bots are intact afterwards | **proved (H021)**: the move gate now seeds a local attachment, a memory and a bot on node one through the router, performs the quiesced hash-verified export/import/place move, and asserts the conversation, exact attachment bytes, memory and bot are present after the move both through the router and directly in node two's runtime. This extended gate also passes on baseline `1255777`; the bundle already carried the account tree, and the gap was the missing assertions |
 | 5 | Killing node 2 returns 503 `account_unavailable` for its accounts and leaves node 1 unaffected; restoring the bundle and re-placing returns the account | **proved**: the stale heartbeat produced 503 `account_unavailable`, node one kept serving, and the restore returned the account and its conversation |
-| 6 | A drained node accepts no new accounts and finishes its runs | **proved** for the placement half: the drain reported the account that still needs moving and a new placement on the drained node was refused with `placement_node_not_ready`. The plan's "finishes its runs" half is not proved: the drain marks the node and stops it taking new work, but the gate does not run a long job across the drain |
+| 6 | A drained node accepts no new accounts and finishes its runs | **proved (H021)**: `two_node::draining_a_node_finishes_in_flight_work_and_refuses_new_placements` starts a long-running run on node one, drains the node through the admin route and asserts the report-only response (accounts needing move, no bytes moved), placement unchanged and node two without the account directory, a new placement refused with `placement_node_not_ready`, and the in-flight run later completes with both chunks and releases its stream lease while the drained node keeps serving its existing account. The gate also passes on baseline `1255777`; the gap was missing evidence |
 | 7 | A stale generation is refused; no sequence of retries can place an account on two nodes | **proved**: `place_account` is a compare-and-swap on the generation in both backends, the contract suite checks that a stale expectation is refused and leaves the placement alone, and the Postgres implementation holds a transaction-level advisory lock on the account id while SQLite holds an immediate transaction |
 
 ## Divergences from the plan
@@ -125,19 +152,25 @@ and runs the router in front of both nodes.
    places every account it owns on its own node when there is no placement
    row. The migration cannot do this: it does not know the node id or the
    endpoint.
-4. **The router trust token (work package 1) was not implemented.** The design
-   was chosen — the router sends `x-eggui-router-token` from a 0600 file and
-   the node requires it whenever a request carries
-   `x-eggui-placement-generation` — but it was not written. ADR-0045 does not
-   require it and the plan's acceptance does not mention it. A request that
-   reaches a node directly is not weaker than one that reaches the router,
-   because the node applies the same Host, Origin and session admission, but
-   the router's address should be reachable only by the nodes.
-5. **The drain does not move bytes.** The plan's placement API says a drain
-   moves the accounts elsewhere; the implementation marks the node draining
-   and reports the accounts an operator must move. Moving an account's bytes
-   from an HTTP call would put two writers on one account, which is the
-   plan's own first invariant.
+4. **The router trust token (work package 1) was implemented by H021, not in
+   H012.** The original record listed it as not written; H021 adds
+   `EGGUI_ROUTER_TOKEN_FILE` (shared owner-only regular file containing one
+   visible-ASCII token), the router's `x-eggui-router-token` forwarding with
+   client-header stripping, and the node's requirement for a matching token on
+   every request carrying `x-eggui-placement-generation`. A missing or wrong
+   token is `403 router_token_refused` before session lookup or account database
+   access; an unusable configured file is `503 router_token_unavailable`. A node
+   with no configured token keeps existing admission for rolling compatibility,
+   and node ports must remain private as defense in depth. Tokens are redacted
+   and never logged. See [H021](021-status.md).
+5. **The drain does not move bytes (accepted design).** The plan's placement API
+   says a drain moves the accounts elsewhere; the implementation marks the node
+   draining and reports the accounts an operator must move. Moving an account's
+   bytes from an HTTP call would put two writers on one account, which is the
+   plan's own first invariant. H021 records this as the accepted design and
+   proves the report-only response, the refusal of new placements and an
+   in-flight run finishing and releasing its lease; the operator move remains the
+   runbook step.
 6. **The backup freshness record is one `server_settings` key per account**
    (`account_backup_freshness/<id>`), not a new table. One key per account
    means two concurrent backups cannot overwrite each other, and H013 owns the
@@ -155,3 +188,11 @@ and runs the router in front of both nodes.
 10. **The per-account backup freshness is recorded by the backup command, not
     by a scheduler.** The plan wants a scheduled job to record the last
     successful backup time per account; the schedule is an operator's cron.
+11. **The rate-limit ownership moved to the node by H021.** The router keeps the
+    source-address budget and the node's session gate charges the account budget
+    once for direct and proxied requests; the original implementation charged the
+    account bucket at both hops. No placement, routing or drain semantics changed.
+
+## Recommendation
+
+**closed**, with the H021 corrective discharged; see [H021](021-status.md).

@@ -109,6 +109,12 @@ pub struct RouterState {
     pub host_allowlist: Arc<crate::hosting::HostOriginAllowlist>,
     /// The installation's shared budgets.
     pub shared_limits: Arc<crate::rate_limit::SharedLimits>,
+    /// H012/H021: the shared router trust token sent on forwarded requests.
+    ///
+    /// `Unconfigured` forwards no token (existing deployments);
+    /// `Configured` adds `x-eggui-router-token`; `Invalid` refuses forwarding
+    /// with `router_token_unavailable` instead of silently dropping the token.
+    pub router_token: crate::auth::RouterTokenConfig,
     /// How long a placement lookup is cached.
     pub placement_ttl_ms: i64,
     /// How long a node may stay silent before it is treated as gone.
@@ -130,6 +136,7 @@ impl RouterState {
             hosting_config,
             host_allowlist,
             shared_limits,
+            router_token: crate::auth::RouterTokenConfig::from_env(),
             placement_ttl_ms: PLACEMENT_CACHE_TTL_MS,
             heartbeat_grace_ms: NODE_HEARTBEAT_GRACE_MS,
         }
@@ -287,6 +294,15 @@ async fn proxy_request(
     peer: crate::auth::PeerAddr,
     mut request: Request,
 ) -> Response {
+    // H012/H021: a configured-but-unusable token file fails closed before
+    // any account, placement or node work. Health and readiness are served
+    // directly and stay available to the operator.
+    if matches!(
+        &inner.state.router_token,
+        crate::auth::RouterTokenConfig::Invalid(_)
+    ) {
+        return router_token_unavailable_response();
+    }
     let account_id = match resolve_account(&inner, &mut request).await {
         Ok(Some(account_id)) => account_id,
         Ok(None) => {
@@ -307,14 +323,12 @@ async fn proxy_request(
     {
         return rate_limited_response(refusal.retry_after_seconds);
     }
-    if let Err(refusal) = inner
-        .state
-        .shared_limits
-        .check_account_request(&account_id)
-        .await
-    {
-        return rate_limited_response(refusal.retry_after_seconds);
-    }
+    // H021: the router owns only the source-address budget. The account
+    // bucket is charged exactly once by the owning node's `require_session`
+    // gate, for both directly served and router-forwarded requests. Do not
+    // charge it here: doing so spends two tokens per proxied request. The
+    // only API routes the router serves itself are `/api/v1/healthz` and
+    // `/api/v1/readyz`, which are public probes and name no account.
 
     let placement = match inner.placement_for(&account_id).await {
         Ok(Some(placement)) => placement,
@@ -465,7 +479,12 @@ async fn forward_request(
     let request_hop_headers = connection_tokens(&parts.headers);
     let mut headers = HeaderMap::new();
     for (name, value) in &parts.headers {
-        if name == header::HOST || is_hop_header(name, &request_hop_headers) {
+        if name == header::HOST
+            || is_hop_header(name, &request_hop_headers)
+            // H021: never forward a client-supplied router token. A configured
+            // router inserts its own below; an unconfigured router forwards none.
+            || name.as_str() == crate::auth::ROUTER_TOKEN_HEADER
+        {
             continue;
         }
         headers.append(name.clone(), value.clone());
@@ -478,8 +497,23 @@ async fn forward_request(
         Ok(value) => value,
         Err(_) => return bad_gateway_response(),
     };
+    let router_token = match &inner.state.router_token {
+        crate::auth::RouterTokenConfig::Unconfigured => None,
+        crate::auth::RouterTokenConfig::Configured(token) => {
+            match HeaderValue::from_bytes(token.as_bytes()) {
+                Ok(value) => Some(value),
+                Err(_) => return router_token_unavailable_response(),
+            }
+        }
+        crate::auth::RouterTokenConfig::Invalid(_) => {
+            return router_token_unavailable_response();
+        }
+    };
     headers.insert("x-eggui-placement-generation", generation);
     headers.insert("x-eggui-node-id", node_id);
+    if let Some(router_token) = router_token {
+        headers.insert(crate::auth::ROUTER_TOKEN_HEADER, router_token);
+    }
 
     let body = reqwest::Body::wrap_stream(body.into_data_stream());
     let upstream = match inner
@@ -509,6 +543,7 @@ async fn forward_request(
     for (name, value) in &response_headers {
         if name == header::CONTENT_LENGTH
             || name == header::TRANSFER_ENCODING
+            || name.as_str() == crate::auth::ROUTER_TOKEN_HEADER
             || is_hop_header(name, &response_hop_headers)
         {
             continue;
@@ -587,6 +622,14 @@ fn bad_gateway_response() -> Response {
     )
 }
 
+fn router_token_unavailable_response() -> Response {
+    json_error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "router_token_unavailable",
+        "The router's trust token file is missing, unreadable, malformed or not private.",
+    )
+}
+
 /// The router's admission layer.
 ///
 /// The router is the public authority, so it applies the same Host and
@@ -641,7 +684,7 @@ mod tests {
 
     use axum::{
         body::Bytes,
-        extract::State,
+        extract::{ConnectInfo, State},
         http::{Method, Request},
         response::IntoResponse,
     };
@@ -665,6 +708,7 @@ mod tests {
         path_and_query: String,
         generation: Option<String>,
         node_id: Option<String>,
+        router_token: Option<String>,
         body: Vec<u8>,
     }
 
@@ -675,6 +719,17 @@ mod tests {
     const TEST_ORIGIN: &str = "http://127.0.0.1:0";
 
     async fn context() -> TestContext {
+        context_with(None, |_| {}).await
+    }
+
+    async fn context_with_limits(limits: Option<crate::rate_limit::Limits>) -> TestContext {
+        context_with(limits, |_| {}).await
+    }
+
+    async fn context_with(
+        limits: Option<crate::rate_limit::Limits>,
+        configure: impl FnOnce(&mut RouterState),
+    ) -> TestContext {
         let directory = tempfile::tempdir().expect("create temporary data directory");
         let control = Arc::new(
             ControlStore::open(directory.path().join("control.sqlite3"))
@@ -690,15 +745,23 @@ mod tests {
             crate::hosting::HostOriginAllowlist::from_config(&config)
                 .expect("build local host allowlist"),
         );
+        let fallback = crate::rate_limit::RateLimiter::new();
+        if let Some(limits) = limits {
+            fallback.set_limits(limits);
+        }
         let shared_limits = Arc::new(crate::rate_limit::SharedLimits::new(
             control.as_ref().clone(),
             "router-test",
-            crate::rate_limit::RateLimiter::new(),
+            fallback,
         ));
         let sessions = Arc::new(crate::session_cache::SessionCache::new(control.clone()));
         let mut state =
             RouterState::new(control.clone(), sessions, config, allowlist, shared_limits);
         state.heartbeat_grace_ms = 60_000;
+        // Keep tests deterministic even if the process environment names a
+        // token file; the token tests configure the state explicitly.
+        state.router_token = crate::auth::RouterTokenConfig::Unconfigured;
+        configure(&mut state);
         TestContext {
             app: router(state),
             control,
@@ -782,6 +845,81 @@ mod tests {
             .expect("place test account");
     }
 
+    fn test_limits(account_burst: u32, address_burst: u32) -> crate::rate_limit::Limits {
+        crate::rate_limit::Limits {
+            account_requests_per_minute: 60,
+            account_burst,
+            address_requests_per_minute: 60,
+            address_burst,
+            max_sse_streams_per_account: 8,
+        }
+    }
+
+    /// A content node's session gate over the shared control plane, matching
+    /// the middleware the router forwards a request to.
+    fn node_gate_app(
+        control: Arc<ControlStore>,
+        node_id: &str,
+        limits: crate::rate_limit::Limits,
+    ) -> Router {
+        node_gate_app_with_token(
+            control,
+            node_id,
+            limits,
+            crate::auth::RouterTokenConfig::Unconfigured,
+        )
+    }
+
+    fn node_gate_app_with_token(
+        control: Arc<ControlStore>,
+        node_id: &str,
+        limits: crate::rate_limit::Limits,
+        router_token: crate::auth::RouterTokenConfig,
+    ) -> Router {
+        let fallback = crate::rate_limit::RateLimiter::new();
+        fallback.set_limits(limits);
+        let mut state = crate::auth::AuthState::new(control.clone());
+        state.enforce = true;
+        state.shared_limits =
+            crate::rate_limit::SharedLimits::new(control.as_ref().clone(), node_id, fallback);
+        state.router_token = router_token;
+        state.placement = Some(Arc::new(crate::node_agent::PlacementGuard::new(
+            control, node_id,
+        )));
+        Router::new()
+            .route("/api/v1/auth/me", get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                crate::auth::require_session,
+            ))
+            .with_state(state)
+    }
+
+    fn bucket_tokens_milli(directory: &tempfile::TempDir, key: &str) -> Option<i64> {
+        let connection = rusqlite::Connection::open(directory.path().join("control.sqlite3"))
+            .expect("open control database directly");
+        connection
+            .query_row(
+                "SELECT tokens_milli FROM rate_buckets WHERE key = ?1",
+                rusqlite::params![key],
+                |row| row.get(0),
+            )
+            .ok()
+    }
+
+    fn peer_request(
+        method: Method,
+        uri: &str,
+        token: Option<&str>,
+        peer: std::net::IpAddr,
+    ) -> Request<Body> {
+        let mut request = request(method, uri, token, Body::empty());
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(peer, 40_000)));
+        request
+    }
+
     async fn start_fake_node(app: Router) -> String {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -827,6 +965,11 @@ mod tests {
             .get("x-eggui-node-id")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
+        let router_token = request
+            .headers()
+            .get(crate::auth::ROUTER_TOKEN_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let body = to_bytes(request.into_body(), LOGIN_BODY_LIMIT)
             .await
             .expect("read fake-node request body")
@@ -836,6 +979,7 @@ mod tests {
             path_and_query,
             generation,
             node_id,
+            router_token,
             body,
         });
         (StatusCode::OK, "fake node").into_response()
@@ -1194,5 +1338,541 @@ mod tests {
         assert_eq!(body["nodes"][0]["node_id"], "node-a");
         assert_eq!(body["nodes"][0]["reachable"], true);
         assert_eq!(body["nodes"][0]["capacity_streams"], 5);
+    }
+
+    const THROUGH_ROUTER_BURST: u32 = 4;
+
+    /// The shared bucket refills from the real clock at 60/minute, so a local
+    /// loopback test accumulates a few milli-tokens between requests. Anything
+    /// under a quarter token is refill; a second charge would cost a full token.
+    const REFILL_TOLERANCE_MILLI: i64 = 250;
+
+    fn assert_tokens_near(remaining: Option<i64>, expected_milli: i64, message: &str) {
+        let remaining = remaining.expect("the rate bucket exists");
+        assert!(
+            (remaining - expected_milli).abs() <= REFILL_TOLERANCE_MILLI,
+            "{message}: expected about {expected_milli} milli-tokens, got {remaining}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_through_the_router_consumes_exactly_one_account_token() {
+        let limits = test_limits(THROUGH_ROUTER_BURST, 600);
+        let context = context_with_limits(Some(limits)).await;
+        add_account(&context.control, "account-a", "alice").await;
+        add_session(&context.control, "account-a", "token-a").await;
+        let node = node_gate_app(context.control.clone(), "node-a", limits);
+        let endpoint = start_fake_node(node).await;
+        add_node(
+            &context.control,
+            "node-a",
+            endpoint,
+            eggui_control::now_ms(),
+            8,
+            0,
+            8,
+            0,
+        )
+        .await;
+        place(&context.control, "account-a", "node-a").await;
+
+        for index in 0..THROUGH_ROUTER_BURST {
+            let response = context
+                .app
+                .clone()
+                .oneshot(request(
+                    Method::GET,
+                    "/api/v1/auth/me",
+                    Some("token-a"),
+                    Body::empty(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "request {} through the router must fit the account burst",
+                index + 1
+            );
+            let expected_remaining = i64::from(THROUGH_ROUTER_BURST - index - 1) * 1_000;
+            assert_tokens_near(
+                bucket_tokens_milli(&context.directory, "account:account-a"),
+                expected_remaining,
+                &format!(
+                    "after {} request(s) the account bucket must record one consumed token each, not two",
+                    index + 1
+                ),
+            );
+        }
+        let refused = context
+            .app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/api/v1/auth/me",
+                Some("token-a"),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response_json(refused).await["code"], "rate_limited");
+        assert_tokens_near(
+            bucket_tokens_milli(&context.directory, "account:account-a"),
+            0,
+            "the refused request must not consume an account token",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_direct_node_request_consumes_exactly_one_account_token() {
+        let limits = test_limits(2, 600);
+        let directory = tempfile::tempdir().expect("create temporary data directory");
+        let control = Arc::new(
+            ControlStore::open(directory.path().join("control.sqlite3"))
+                .await
+                .expect("open control store"),
+        );
+        add_account(&control, "account-a", "alice").await;
+        add_session(&control, "account-a", "token-a").await;
+        add_node(
+            &control,
+            "node-a",
+            "http://127.0.0.1:9".into(),
+            eggui_control::now_ms(),
+            8,
+            0,
+            8,
+            0,
+        )
+        .await;
+        place(&control, "account-a", "node-a").await;
+        let app = node_gate_app(control, "node-a", limits);
+
+        for (expected_tokens_milli, index) in [(1_000, 1), (0, 2)] {
+            let response = app
+                .clone()
+                .oneshot(request(
+                    Method::GET,
+                    "/api/v1/auth/me",
+                    Some("token-a"),
+                    Body::empty(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_tokens_near(
+                bucket_tokens_milli(&directory, "account:account-a"),
+                expected_tokens_milli,
+                &format!("direct request {index} must consume exactly one account token"),
+            );
+        }
+        let refused = app
+            .oneshot(request(
+                Method::GET,
+                "/api/v1/auth/me",
+                Some("token-a"),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response_json(refused).await["code"], "rate_limited");
+    }
+
+    #[tokio::test]
+    async fn the_router_still_enforces_the_source_address_budget_once() {
+        let limits = test_limits(10, 1);
+        let context = context_with_limits(Some(limits)).await;
+        add_account(&context.control, "account-a", "alice").await;
+        add_session(&context.control, "account-a", "token-a").await;
+        let node = node_gate_app(context.control.clone(), "node-a", limits);
+        let endpoint = start_fake_node(node).await;
+        add_node(
+            &context.control,
+            "node-a",
+            endpoint,
+            eggui_control::now_ms(),
+            8,
+            0,
+            8,
+            0,
+        )
+        .await;
+        place(&context.control, "account-a", "node-a").await;
+
+        let peer = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let first = context
+            .app
+            .clone()
+            .oneshot(peer_request(
+                Method::GET,
+                "/api/v1/auth/me",
+                Some("token-a"),
+                peer,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let second = context
+            .app
+            .clone()
+            .oneshot(peer_request(
+                Method::GET,
+                "/api/v1/auth/me",
+                Some("token-a"),
+                peer,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response_json(second).await["error"]["code"], "rate_limited");
+        assert_tokens_near(
+            bucket_tokens_milli(&context.directory, "address:127.0.0.1"),
+            0,
+            "the router must consume exactly the single address token",
+        );
+        assert_tokens_near(
+            bucket_tokens_milli(&context.directory, "account:account-a"),
+            9_000,
+            "the second request was refused before the node charged the account",
+        );
+    }
+
+    fn configured_token(secret: &str) -> crate::auth::RouterTokenConfig {
+        crate::auth::RouterTokenConfig::Configured(Arc::new(
+            crate::auth::RouterToken::from_text(secret).expect("test token is valid"),
+        ))
+    }
+
+    fn request_with_router_token(
+        method: Method,
+        uri: &str,
+        token: Option<&str>,
+        router_token: &str,
+    ) -> Request<Body> {
+        let mut request = request(method, uri, token, Body::empty());
+        request.headers_mut().insert(
+            crate::auth::ROUTER_TOKEN_HEADER,
+            HeaderValue::from_str(router_token).expect("test token is a header value"),
+        );
+        request
+    }
+
+    async fn read_response_without_secret(response: Response, secret: &str) -> Vec<u8> {
+        let headers = response.headers().clone();
+        let body = to_bytes(response.into_body(), LOGIN_BODY_LIMIT)
+            .await
+            .expect("read response body");
+        assert!(
+            !String::from_utf8_lossy(&body).contains(secret),
+            "the response body must not contain the router token"
+        );
+        for value in headers.values() {
+            assert!(
+                !value
+                    .as_bytes()
+                    .windows(secret.len())
+                    .any(|window| window == secret.as_bytes()),
+                "a response header must not contain the router token"
+            );
+        }
+        body.to_vec()
+    }
+
+    #[tokio::test]
+    async fn the_router_sends_its_router_token_and_strips_client_supplied_tokens() {
+        let secret = "router-shared-token-sent";
+        let context = context_with(None, |state| {
+            state.router_token = configured_token(secret);
+        })
+        .await;
+        add_account(&context.control, "account-a", "alice").await;
+        add_session(&context.control, "account-a", "token-a").await;
+        let (fake, mut captured) = fake_capture_app();
+        let endpoint = start_fake_node(fake).await;
+        add_node(
+            &context.control,
+            "node-a",
+            endpoint,
+            eggui_control::now_ms(),
+            8,
+            0,
+            8,
+            0,
+        )
+        .await;
+        place(&context.control, "account-a", "node-a").await;
+
+        let response = context
+            .app
+            .clone()
+            .oneshot(request_with_router_token(
+                Method::GET,
+                "/api/v1/conversations",
+                Some("token-a"),
+                "spoofed-client-token",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let received = captured.recv().await.expect("fake node received request");
+        assert_eq!(received.router_token.as_deref(), Some(secret));
+        assert_ne!(
+            received.router_token.as_deref(),
+            Some("spoofed-client-token")
+        );
+        let _ = read_response_without_secret(response, secret).await;
+    }
+
+    #[tokio::test]
+    async fn an_unconfigured_router_does_not_forward_a_client_supplied_token() {
+        let context = context().await;
+        add_account(&context.control, "account-a", "alice").await;
+        add_session(&context.control, "account-a", "token-a").await;
+        let (fake, mut captured) = fake_capture_app();
+        let endpoint = start_fake_node(fake).await;
+        add_node(
+            &context.control,
+            "node-a",
+            endpoint,
+            eggui_control::now_ms(),
+            8,
+            0,
+            8,
+            0,
+        )
+        .await;
+        place(&context.control, "account-a", "node-a").await;
+
+        let response = context
+            .app
+            .clone()
+            .oneshot(request_with_router_token(
+                Method::GET,
+                "/api/v1/conversations",
+                Some("token-a"),
+                "client-supplied-token",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let received = captured.recv().await.expect("fake node received request");
+        assert_eq!(received.router_token, None);
+        let _ = read_response_without_secret(response, "client-supplied-token").await;
+    }
+
+    #[tokio::test]
+    async fn a_router_with_an_unusable_token_file_refuses_to_forward() {
+        let leaked_reason = "router_token_permissions: /private/path is mode 0644";
+        let secret = "router-should-not-leak";
+        let context = context_with(None, |state| {
+            state.router_token = crate::auth::RouterTokenConfig::Invalid(leaked_reason.into());
+        })
+        .await;
+        add_account(&context.control, "account-a", "alice").await;
+        add_session(&context.control, "account-a", "token-a").await;
+        let (fake, mut captured) = fake_capture_app();
+        let endpoint = start_fake_node(fake).await;
+        add_node(
+            &context.control,
+            "node-a",
+            endpoint,
+            eggui_control::now_ms(),
+            8,
+            0,
+            8,
+            0,
+        )
+        .await;
+        place(&context.control, "account-a", "node-a").await;
+
+        let response = context
+            .app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/api/v1/conversations",
+                Some("token-a"),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = read_response_without_secret(response, secret).await;
+        let body: Value = serde_json::from_slice(&body).expect("decode refusal JSON");
+        assert_eq!(body["error"]["code"], "router_token_unavailable");
+        assert!(!body.to_string().contains(leaked_reason));
+        assert!(
+            captured.try_recv().is_err(),
+            "the request must not reach the node"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_configured_router_token_is_accepted_by_a_configured_node_and_a_mismatch_is_refused()
+    {
+        let limits = test_limits(600, 600);
+        let secret = "router-node-shared-token";
+
+        // Same token on both sides: accepted through the router.
+        let context = context_with(Some(limits), |state| {
+            state.router_token = configured_token(secret);
+        })
+        .await;
+        add_account(&context.control, "account-a", "alice").await;
+        add_session(&context.control, "account-a", "token-a").await;
+        let node = node_gate_app_with_token(
+            context.control.clone(),
+            "node-a",
+            limits,
+            configured_token(secret),
+        );
+        let endpoint = start_fake_node(node).await;
+        add_node(
+            &context.control,
+            "node-a",
+            endpoint,
+            eggui_control::now_ms(),
+            8,
+            0,
+            8,
+            0,
+        )
+        .await;
+        place(&context.control, "account-a", "node-a").await;
+        let accepted = context
+            .app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/api/v1/auth/me",
+                Some("token-a"),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), StatusCode::OK);
+        let _ = read_response_without_secret(accepted, secret).await;
+
+        // Node configured, router unconfigured: the missing token is refused
+        // by the node with the named error.
+        let context = context_with(Some(limits), |_| {}).await;
+        add_account(&context.control, "account-a", "alice").await;
+        add_session(&context.control, "account-a", "token-a").await;
+        let node = node_gate_app_with_token(
+            context.control.clone(),
+            "node-a",
+            limits,
+            configured_token(secret),
+        );
+        let endpoint = start_fake_node(node).await;
+        add_node(
+            &context.control,
+            "node-a",
+            endpoint,
+            eggui_control::now_ms(),
+            8,
+            0,
+            8,
+            0,
+        )
+        .await;
+        place(&context.control, "account-a", "node-a").await;
+        let refused = context
+            .app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/api/v1/auth/me",
+                Some("token-a"),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let body = read_response_without_secret(refused, secret).await;
+        let body: Value = serde_json::from_slice(&body).expect("decode refusal JSON");
+        assert_eq!(body["code"], "router_token_refused");
+
+        // Router configured, node unconfigured: the existing admission rule
+        // still accepts the request during a rolling upgrade.
+        let context = context_with(Some(limits), |state| {
+            state.router_token = configured_token(secret);
+        })
+        .await;
+        add_account(&context.control, "account-a", "alice").await;
+        add_session(&context.control, "account-a", "token-a").await;
+        let node = node_gate_app(context.control.clone(), "node-a", limits);
+        let endpoint = start_fake_node(node).await;
+        add_node(
+            &context.control,
+            "node-a",
+            endpoint,
+            eggui_control::now_ms(),
+            8,
+            0,
+            8,
+            0,
+        )
+        .await;
+        place(&context.control, "account-a", "node-a").await;
+        let accepted = context
+            .app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/api/v1/auth/me",
+                Some("token-a"),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), StatusCode::OK);
+        let _ = read_response_without_secret(accepted, secret).await;
+
+        // Different tokens on the two sides: wrong token is refused.
+        let other_secret = "router-node-different-token";
+        let context = context_with(Some(limits), |state| {
+            state.router_token = configured_token(secret);
+        })
+        .await;
+        add_account(&context.control, "account-a", "alice").await;
+        add_session(&context.control, "account-a", "token-a").await;
+        let node = node_gate_app_with_token(
+            context.control.clone(),
+            "node-a",
+            limits,
+            configured_token(other_secret),
+        );
+        let endpoint = start_fake_node(node).await;
+        add_node(
+            &context.control,
+            "node-a",
+            endpoint,
+            eggui_control::now_ms(),
+            8,
+            0,
+            8,
+            0,
+        )
+        .await;
+        place(&context.control, "account-a", "node-a").await;
+        let refused = context
+            .app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/api/v1/auth/me",
+                Some("token-a"),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let body = read_response_without_secret(refused, secret).await;
+        let body: Value = serde_json::from_slice(&body).expect("decode refusal JSON");
+        assert_eq!(body["code"], "router_token_refused");
+        assert!(!body.to_string().contains(other_secret));
     }
 }

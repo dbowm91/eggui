@@ -383,6 +383,10 @@ pub struct LibraryStorageSummary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PurgedLibraryAsset {
     pub attachment_id: Option<String>,
+    /// H020: the deleted attachment metadata, captured inside the purge
+    /// transaction so a bucket-backed caller never looks the row up after it
+    /// is gone.
+    pub attachment_meta: Option<AttachmentMeta>,
     pub freed_bytes: u64,
 }
 
@@ -398,6 +402,9 @@ pub struct PurgedLibraryBatch {
     pub freed_bytes: u64,
     /// Attachment rows that were removed; the caller deletes these blobs.
     pub attachment_ids: Vec<String>,
+    /// H020: metadata for each removed attachment row, in the same order as
+    /// `attachment_ids`, so the caller can remove bucket objects by SHA.
+    pub attachment_metas: Vec<AttachmentMeta>,
 }
 
 /// The display kinds the Library schema accepts.
@@ -11873,6 +11880,24 @@ impl Store {
         }).await
     }
 
+    /// Count the content attachment rows that name one SHA-256.
+    ///
+    /// H020: content addressing stores identical bytes once per account, so
+    /// a bucket object may be shared by several attachment rows. The
+    /// authoritative count comes from the content database, never from the
+    /// control catalogue.
+    pub async fn attachment_count_by_sha(&self, sha256: String) -> Result<usize, StoreError> {
+        self.call(move |connection| {
+            let count: i64 = connection.query_row(
+                "SELECT COUNT(*) FROM attachments WHERE sha256=?1",
+                [sha256],
+                |row| row.get(0),
+            )?;
+            Ok(usize::try_from(count).unwrap_or(0))
+        })
+        .await
+    }
+
     pub async fn attachment_meta(&self, id: String) -> Result<Option<AttachmentMeta>, StoreError> {
         self.call(move |connection| {
             Ok(connection
@@ -12413,24 +12438,50 @@ impl Store {
         &self,
         older_than_ms: i64,
     ) -> Result<Vec<String>, StoreError> {
+        Ok(self
+            .prune_unreferenced_attachments_returning_meta(older_than_ms)
+            .await?
+            .into_iter()
+            .map(|meta| meta.id)
+            .collect())
+    }
+
+    /// Delete unreferenced old attachment rows and return their metadata.
+    ///
+    /// H020: callers that own bucket objects need the SHA after the row is
+    /// gone; returning the metadata keeps the object cleanup keyed by hash.
+    pub async fn prune_unreferenced_attachments_returning_meta(
+        &self,
+        older_than_ms: i64,
+    ) -> Result<Vec<AttachmentMeta>, StoreError> {
         self.call(move |connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut statement = transaction.prepare(
-                "SELECT a.id FROM attachments a WHERE a.created_at_ms < ?1 \
+                "SELECT a.id,a.name,a.media_type,a.byte_length,a.sha256,a.kind,a.created_at_ms FROM attachments a WHERE a.created_at_ms < ?1 \
                  AND NOT EXISTS(SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=a.id) \
                  AND NOT EXISTS(SELECT 1 FROM library_assets la WHERE la.attachment_id=a.id) \
                  AND NOT EXISTS(SELECT 1 FROM page_assets pa WHERE pa.attachment_id=a.id)",
             )?;
-            let ids = statement
-                .query_map([older_than_ms], |row| row.get(0))?
-                .collect::<Result<Vec<String>, _>>()?;
+            let metas = statement
+                .query_map([older_than_ms], |row| {
+                    Ok(AttachmentMeta {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        media_type: row.get(2)?,
+                        bytes: row.get::<_, i64>(3)? as usize,
+                        sha256: row.get(4)?,
+                        kind: row.get(5)?,
+                        created_at_ms: row.get(6)?,
+                    })
+                })?
+                .collect::<Result<Vec<AttachmentMeta>, _>>()?;
             drop(statement);
-            for id in &ids {
-                transaction.execute("DELETE FROM attachments WHERE id=?1", [id])?;
+            for meta in &metas {
+                transaction.execute("DELETE FROM attachments WHERE id=?1", [&meta.id])?;
             }
             commit_timed(transaction)?;
-            Ok(ids)
+            Ok(metas)
         })
         .await
     }
@@ -12441,6 +12492,23 @@ impl Store {
         &self,
         ids: Vec<String>,
     ) -> Result<Vec<String>, StoreError> {
+        Ok(self
+            .delete_unreferenced_attachments_returning_meta(ids)
+            .await?
+            .into_iter()
+            .map(|meta| meta.id)
+            .collect())
+    }
+
+    /// Delete specific unreferenced attachment rows and return their metadata.
+    ///
+    /// H020: a bucket-backed caller removes the object by SHA after the
+    /// content row is gone, so the metadata is captured in the same
+    /// transaction that checks references and deletes the row.
+    pub async fn delete_unreferenced_attachments_returning_meta(
+        &self,
+        ids: Vec<String>,
+    ) -> Result<Vec<AttachmentMeta>, StoreError> {
         self.call(move |connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -12453,10 +12521,13 @@ impl Store {
                     [&id],
                     |row| row.get(0),
                 )?;
-                if !referenced
+                if referenced {
+                    continue;
+                }
+                if let Some(meta) = attachment_meta_in_connection(&transaction, &id)?
                     && transaction.execute("DELETE FROM attachments WHERE id=?1", [&id])? == 1
                 {
-                    removed.push(id);
+                    removed.push(meta);
                 }
             }
             commit_timed(transaction)?;
@@ -12491,6 +12562,23 @@ impl Store {
     }
 
     pub async fn unregister_attachment(&self, id: String) -> Result<bool, StoreError> {
+        Ok(self
+            .unregister_attachment_returning_meta(id)
+            .await?
+            .is_some())
+    }
+
+    /// Delete one unreferenced attachment row and return the metadata that
+    /// described it, in the same transaction.
+    ///
+    /// H020: the delete path for bucket objects needs the SHA and id before
+    /// the content row is gone. Checking references and removing the row
+    /// atomically keeps the refusal rule intact: when a message, Library row
+    /// or page still names the attachment, the row and its bytes stay.
+    pub async fn unregister_attachment_returning_meta(
+        &self,
+        id: String,
+    ) -> Result<Option<AttachmentMeta>, StoreError> {
         self.call(move |connection| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let (message_reference, library_reference, page_reference) = tx.query_row(
@@ -12521,9 +12609,30 @@ impl Store {
                     "This file is attached to a page. Remove the page reference first.".into(),
                 ));
             }
-            let removed = tx.execute("DELETE FROM attachments WHERE id=?1", [&id])? == 1;
+            let meta = tx
+                .query_row(
+                    "SELECT id,name,media_type,byte_length,sha256,kind,created_at_ms FROM attachments WHERE id=?1",
+                    [&id],
+                    |row| {
+                        Ok(AttachmentMeta {
+                            id: row.get(0)?,
+                            name: row.get(1)?,
+                            media_type: row.get(2)?,
+                            bytes: row.get::<_, i64>(3)? as usize,
+                            sha256: row.get(4)?,
+                            kind: row.get(5)?,
+                            created_at_ms: row.get(6)?,
+                        })
+                    },
+                )
+                .optional()?;
+            if meta.is_none() {
+                commit_timed(tx)?;
+                return Ok(None);
+            }
+            tx.execute("DELETE FROM attachments WHERE id=?1", [&id])?;
             commit_timed(tx)?;
-            Ok(removed)
+            Ok(meta)
         })
         .await
     }
@@ -15089,6 +15198,11 @@ impl Store {
                 [&attachment_id],
                 |row| row.get(0),
             )?;
+            let attachment_meta = if message_reference {
+                None
+            } else {
+                attachment_meta_in_connection(&transaction, &attachment_id)?
+            };
             let removed = if message_reference {
                 None
             } else if transaction.execute("DELETE FROM attachments WHERE id=?1", [&attachment_id])?
@@ -15100,7 +15214,12 @@ impl Store {
             };
             commit_timed(transaction)?;
             Ok(Some(PurgeLibraryOutcome::Purged(PurgedLibraryAsset {
-                attachment_id: removed,
+                attachment_id: removed.clone(),
+                attachment_meta: if removed.is_some() {
+                    attachment_meta
+                } else {
+                    None
+                },
                 freed_bytes: bytes as u64,
             })))
         })
@@ -20601,6 +20720,29 @@ fn ensure_library_assets_for_parts(
     Ok(())
 }
 
+fn attachment_meta_in_connection(
+    connection: &Connection,
+    id: &str,
+) -> Result<Option<AttachmentMeta>, StoreError> {
+    Ok(connection
+        .query_row(
+            "SELECT id,name,media_type,byte_length,sha256,kind,created_at_ms FROM attachments WHERE id=?1",
+            [id],
+            |row| {
+                Ok(AttachmentMeta {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    media_type: row.get(2)?,
+                    bytes: row.get::<_, i64>(3)? as usize,
+                    sha256: row.get(4)?,
+                    kind: row.get(5)?,
+                    created_at_ms: row.get(6)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
 fn purge_library_rows(
     connection: &mut Connection,
     older_than_ms: Option<i64>,
@@ -20639,10 +20781,18 @@ fn purge_library_rows(
             [&attachment_id],
             |row| row.get(0),
         )?;
+        let attachment_meta = if message_reference {
+            None
+        } else {
+            attachment_meta_in_connection(&transaction, &attachment_id)?
+        };
         if !message_reference
             && transaction.execute("DELETE FROM attachments WHERE id=?1", [&attachment_id])? == 1
         {
             batch.attachment_ids.push(attachment_id);
+            if let Some(meta) = attachment_meta {
+                batch.attachment_metas.push(meta);
+            }
         }
         batch.purged += 1;
         batch.freed_bytes += bytes as u64;
@@ -25016,6 +25166,11 @@ mod tests {
             Some(PurgeLibraryOutcome::NotTrashed)
         ));
         store.trash_library_asset(asset.id.clone()).await.unwrap();
+        let expected_meta = store
+            .attachment_meta(attachment_id.clone())
+            .await
+            .unwrap()
+            .expect("the attachment row exists before the purge");
         let purged = store
             .purge_library_asset(asset.id)
             .await
@@ -25025,6 +25180,7 @@ mod tests {
             purged,
             PurgeLibraryOutcome::Purged(PurgedLibraryAsset {
                 attachment_id: Some(attachment_id.clone()),
+                attachment_meta: Some(expected_meta),
                 freed_bytes: 12,
             })
         );
@@ -25523,6 +25679,7 @@ mod tests {
             store.purge_library_asset(loose.id.clone()).await.unwrap(),
             Some(PurgeLibraryOutcome::Purged(PurgedLibraryAsset {
                 attachment_id: Some(_),
+                attachment_meta: Some(_),
                 freed_bytes: 9
             }))
         ));

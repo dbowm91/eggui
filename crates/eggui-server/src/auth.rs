@@ -44,6 +44,149 @@ pub const SESSION_COOKIE: &str = "eggui_session";
 /// from a stale placement is refused rather than served.
 pub const PLACEMENT_GENERATION_HEADER: &str = "x-eggui-placement-generation";
 
+/// H012/H021: the header the router sends its shared trust token in.
+pub const ROUTER_TOKEN_HEADER: &str = "x-eggui-router-token";
+
+/// H012/H021: the environment variable naming the shared router trust token
+/// file. The router and every content node read the same owner-only file.
+pub const ROUTER_TOKEN_FILE_ENV: &str = "EGGUI_ROUTER_TOKEN_FILE";
+
+const ROUTER_TOKEN_MAX_BYTES: usize = 4_096;
+
+/// A router trust token read from a private file.
+///
+/// The value never appears in formatted output, a response, or a log line;
+/// `Debug` prints `<redacted>`.
+#[derive(Clone)]
+pub struct RouterToken(String);
+
+impl RouterToken {
+    /// Validate one token read from the file.
+    pub(crate) fn from_text(raw: &str) -> Result<Self, &'static str> {
+        let token = raw.trim_matches(|character: char| character.is_ascii_whitespace());
+        if token.is_empty() {
+            return Err("is empty");
+        }
+        if token.len() > ROUTER_TOKEN_MAX_BYTES {
+            return Err("holds an over-long token");
+        }
+        if !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err("must hold one token with no internal whitespace or control characters");
+        }
+        Ok(Self(token.to_owned()))
+    }
+
+    /// The token bytes for comparison or the forwarded header.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+
+    /// Compare a presented header value without leaking where it differs.
+    pub fn matches(&self, presented: &[u8]) -> bool {
+        let expected = self.0.as_bytes();
+        if expected.len() != presented.len() {
+            return false;
+        }
+        let mut difference = 0u8;
+        for (left, right) in expected.iter().zip(presented.iter()) {
+            difference |= left ^ right;
+        }
+        difference == 0
+    }
+}
+
+impl std::fmt::Debug for RouterToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("RouterToken(<redacted>)")
+    }
+}
+
+/// How the router trust token is configured for this process.
+///
+/// `Unconfigured` keeps the existing admission rule for deployments with no
+/// token file. When `EGGUI_ROUTER_TOKEN_FILE` is set, a valid file makes a
+/// node require the matching header on every request carrying
+/// `x-eggui-placement-generation`; a malformed or non-private file is
+/// `Invalid` and refuses those requests rather than silently dropping the
+/// check.
+#[derive(Clone)]
+pub enum RouterTokenConfig {
+    /// No token file is configured; existing admission applies.
+    Unconfigured,
+    /// The shared token loaded from the private file.
+    Configured(Arc<RouterToken>),
+    /// A token file was configured but could not be used. The message names
+    /// the reason and remedy, never the token value; a startup refusal hook
+    /// can report it, and the request path refuses without echoing it.
+    Invalid(#[allow(dead_code)] String),
+}
+
+impl RouterTokenConfig {
+    /// Read the token configuration from `EGGUI_ROUTER_TOKEN_FILE`.
+    pub fn from_env() -> Self {
+        Self::from_env_path(std::env::var(ROUTER_TOKEN_FILE_ENV).ok().as_deref())
+    }
+
+    /// Resolve an environment value; tests call this directly rather than
+    /// mutating the process environment.
+    pub fn from_env_path(path: Option<&str>) -> Self {
+        let Some(path) = path.map(str::trim).filter(|path| !path.is_empty()) else {
+            return Self::Unconfigured;
+        };
+        match load_router_token_file(std::path::Path::new(path)) {
+            Ok(token) => Self::Configured(Arc::new(token)),
+            Err(error) => {
+                tracing::warn!(%error, "the router trust token file could not be loaded");
+                Self::Invalid(error)
+            }
+        }
+    }
+}
+
+/// Load the shared router trust token from an owner-only file.
+///
+/// This follows the credential-file rule: every group or world permission is
+/// refused. The file must be a regular file holding one visible-ASCII token;
+/// errors name the path and remedy and never include the token.
+pub fn load_router_token_file(path: &std::path::Path) -> Result<RouterToken, String> {
+    let metadata = std::fs::metadata(path).map_err(|error| {
+        format!(
+            "router_token_unreadable: cannot read {}: {error}; remedy: create the token file with mode 0600",
+            path.display()
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "router_token_invalid: {} is not a regular file; remedy: point {ROUTER_TOKEN_FILE_ENV} at a 0600 token file",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "router_token_permissions: {} is mode {mode:04o} and must not be accessible by group or world; remedy: chmod 600 {}",
+                path.display(),
+                path.display()
+            ));
+        }
+    }
+    let raw = std::fs::read_to_string(path).map_err(|error| {
+        format!(
+            "router_token_unreadable: cannot read {}: {error}; remedy: write one token to the 0600 file",
+            path.display()
+        )
+    })?;
+    RouterToken::from_text(&raw).map_err(|reason| {
+        format!(
+            "router_token_invalid: {} {reason}; remedy: write one visible-ASCII token to the 0600 file",
+            path.display()
+        )
+    })
+}
+
 /// How many failed logins one username and source address may make inside
 /// `LOGIN_FAILURE_WINDOW`.
 pub const LOGIN_FAILURE_LIMIT: usize = 5;
@@ -148,6 +291,13 @@ pub struct AuthState {
     /// H002: the open account runtimes. `None` keeps the single-account
     /// build working: the request then uses the default state.
     pub accounts: Option<Arc<crate::accounts::AccountRegistry>>,
+    /// H012/H021: the shared router trust token configuration.
+    ///
+    /// A node with a configured token refuses a request that carries
+    /// `x-eggui-placement-generation` without the matching
+    /// `x-eggui-router-token` header, before any session, account or account
+    /// database access. An unconfigured node keeps the existing admission.
+    pub router_token: RouterTokenConfig,
     /// H012: the node-side ownership check.
     ///
     /// It is absent in single-host mode and on a router, and present on a
@@ -182,8 +332,45 @@ impl AuthState {
             shared_limits,
             secure_cookies: secure_cookies_from_env(),
             accounts: None,
+            router_token: RouterTokenConfig::from_env(),
             placement: None,
             enforce: !cfg!(test),
+        }
+    }
+}
+
+/// Refuse a router-forwarded request that does not carry the configured
+/// router trust token.
+///
+/// Runs before path policy, session lookup and the account database open.
+/// A node with no token file keeps the existing admission rule; a node that
+/// configured one requires the matching header whenever a request carries
+/// `x-eggui-placement-generation`. Missing and wrong tokens share one refusal
+/// so the response does not say which part failed.
+fn router_token_refusal(state: &AuthState, headers: &HeaderMap) -> Option<Response> {
+    if !headers.contains_key(PLACEMENT_GENERATION_HEADER) {
+        return None;
+    }
+    match &state.router_token {
+        RouterTokenConfig::Unconfigured => None,
+        RouterTokenConfig::Invalid(_) => Some(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "router_token_unavailable",
+            "The node's router trust token is not configured correctly.",
+        )),
+        RouterTokenConfig::Configured(expected) => {
+            let presented = headers
+                .get(ROUTER_TOKEN_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::as_bytes);
+            match presented {
+                Some(presented) if expected.matches(presented) => None,
+                _ => Some(error_response(
+                    StatusCode::FORBIDDEN,
+                    "router_token_refused",
+                    "The request did not carry a valid router trust token.",
+                )),
+            }
         }
     }
 }
@@ -305,6 +492,11 @@ pub async fn require_session(
         // still exercised by this module's own tests, which enforce it.
         return next.run(request).await;
     }
+    // H012/H021: a router-forwarded request must prove it came from a router
+    // holding the shared token before any session, account or database work.
+    if let Some(response) = router_token_refusal(&state, request.headers()) {
+        return response;
+    }
     if !path.starts_with("/api/") {
         // The app shell and its assets are public: the login screen has to
         // load before a session exists.
@@ -349,6 +541,10 @@ pub async fn require_session(
     if account.state != "active" {
         return account_disabled("This account is disabled.");
     }
+    // H021: the single account rate-limit charge for both direct requests and
+    // requests forwarded by the router. The router owns only the source-address
+    // check; charging the account bucket there as well would spend two tokens
+    // per proxied request.
     if let Err(refusal) = state.shared_limits.check_account_request(&account.id).await {
         return rate_limited(Duration::from_secs(refusal.retry_after_seconds));
     }
@@ -1627,5 +1823,204 @@ mod tests {
             body_json(user_me).await["account"]["permissions"],
             serde_json::json!(user_permissions)
         );
+    }
+
+    #[test]
+    fn router_token_file_loading_enforces_private_permissions_and_rejects_malformed_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("router-token");
+        let secret = "router-token-valid-secret";
+        std::fs::write(&path, format!("  {secret}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for mode in [0o640, 0o604, 0o660, 0o620] {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+                let error = load_router_token_file(&path).unwrap_err();
+                assert!(error.contains("router_token_permissions"), "{error}");
+                assert!(error.contains(&format!("{mode:04o}")), "{error}");
+                assert!(
+                    !error.contains(secret),
+                    "the error must not leak the token: {error}"
+                );
+                match RouterTokenConfig::from_env_path(Some(path.to_str().unwrap())) {
+                    RouterTokenConfig::Invalid(error) => {
+                        assert!(error.contains("router_token_permissions"), "{error}");
+                    }
+                    _ => panic!("a non-private token file must be Invalid"),
+                }
+            }
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let token = load_router_token_file(&path).expect("a 0600 token file loads");
+        assert_eq!(token.as_bytes(), secret.as_bytes());
+        assert!(token.matches(secret.as_bytes()));
+        assert!(!token.matches(b"router-token-valid-secre"));
+        assert!(!token.matches(b"router-token-valid-secreT"));
+        assert!(!format!("{token:?}").contains(secret));
+        match RouterTokenConfig::from_env_path(Some(path.to_str().unwrap())) {
+            RouterTokenConfig::Configured(configured) => {
+                assert!(configured.matches(secret.as_bytes()));
+            }
+            _ => panic!("a valid 0600 file must be Configured"),
+        }
+        assert!(matches!(
+            RouterTokenConfig::from_env_path(None),
+            RouterTokenConfig::Unconfigured
+        ));
+        assert!(matches!(
+            RouterTokenConfig::from_env_path(Some("   ")),
+            RouterTokenConfig::Unconfigured
+        ));
+
+        for malformed in ["", " \n\t", "two tokens", "line-one\nline-two", "token-é"] {
+            std::fs::write(&path, malformed).unwrap();
+            let error = load_router_token_file(&path).unwrap_err();
+            assert!(error.contains("router_token_invalid"), "{error}");
+            assert!(!error.contains(secret));
+            assert!(
+                !error.contains("two tokens"),
+                "the error must not include file content: {error}"
+            );
+        }
+        let missing = directory.path().join("absent");
+        let error = load_router_token_file(&missing).unwrap_err();
+        assert!(error.contains("router_token_unreadable"), "{error}");
+        let error = load_router_token_file(directory.path()).unwrap_err();
+        assert!(error.contains("router_token_invalid"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_placement_generation_request_without_the_router_token_is_refused() {
+        let secret = "router-trust-token-node-secret";
+        let configured = RouterTokenConfig::Configured(Arc::new(
+            RouterToken::from_text(secret).expect("test token is valid"),
+        ));
+        let (mut state, store, _directory) = state().await;
+        state.router_token = configured;
+        bootstrap(&store).await.unwrap();
+        let router = router(state);
+        let login = login_call(&router, BOOTSTRAP_USERNAME, BOOTSTRAP_PASSWORD).await;
+        let cookie = session_cookie_of(&login).expect("login sets the session cookie");
+        let cookie_header = format!("{SESSION_COOKIE}={cookie}");
+
+        // Missing token is refused before session authentication.
+        let mut no_session = request("GET", "/api/v1/auth/me", None, None);
+        no_session
+            .headers_mut()
+            .insert(PLACEMENT_GENERATION_HEADER, HeaderValue::from_static("1"));
+        let refused_no_session = router.clone().oneshot(no_session).await.unwrap();
+        assert_eq!(refused_no_session.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            body_json(refused_no_session).await["code"],
+            "router_token_refused"
+        );
+
+        let mut missing = request("GET", "/api/v1/auth/me", None, Some(&cookie_header));
+        missing
+            .headers_mut()
+            .insert(PLACEMENT_GENERATION_HEADER, HeaderValue::from_static("1"));
+        let refused_missing = router.clone().oneshot(missing).await.unwrap();
+        assert_eq!(refused_missing.status(), StatusCode::FORBIDDEN);
+        let body = body_json(refused_missing).await;
+        assert_eq!(body["code"], "router_token_refused");
+        assert!(!body.to_string().contains(secret));
+
+        let wrong_secret = "router-trust-token-wrong";
+        let mut wrong = request("GET", "/api/v1/auth/me", None, Some(&cookie_header));
+        wrong
+            .headers_mut()
+            .insert(PLACEMENT_GENERATION_HEADER, HeaderValue::from_static("1"));
+        wrong
+            .headers_mut()
+            .insert(ROUTER_TOKEN_HEADER, HeaderValue::from_static(wrong_secret));
+        let refused_wrong = router.clone().oneshot(wrong).await.unwrap();
+        assert_eq!(refused_wrong.status(), StatusCode::FORBIDDEN);
+        let body = body_json(refused_wrong).await;
+        assert_eq!(body["code"], "router_token_refused");
+        assert!(!body.to_string().contains(secret));
+        assert!(!body.to_string().contains(wrong_secret));
+
+        let mut valid = request("GET", "/api/v1/auth/me", None, Some(&cookie_header));
+        valid
+            .headers_mut()
+            .insert(PLACEMENT_GENERATION_HEADER, HeaderValue::from_static("1"));
+        valid
+            .headers_mut()
+            .insert(ROUTER_TOKEN_HEADER, HeaderValue::from_static(secret));
+        let accepted = router.clone().oneshot(valid).await.unwrap();
+        assert_eq!(accepted.status(), StatusCode::OK);
+        let accepted_body = body_json(accepted).await;
+        assert!(!accepted_body.to_string().contains(secret));
+
+        // A direct request without a placement generation does not need the
+        // router token.
+        let direct = router
+            .clone()
+            .oneshot(request(
+                "GET",
+                "/api/v1/auth/me",
+                None,
+                Some(&cookie_header),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(direct.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn an_unconfigured_node_keeps_existing_admission_for_placement_generation_requests() {
+        let (mut state, store, _directory) = state().await;
+        state.router_token = RouterTokenConfig::Unconfigured;
+        bootstrap(&store).await.unwrap();
+        let router = router(state);
+        let login = login_call(&router, BOOTSTRAP_USERNAME, BOOTSTRAP_PASSWORD).await;
+        let cookie = session_cookie_of(&login).expect("login sets the session cookie");
+        let mut req = request(
+            "GET",
+            "/api/v1/auth/me",
+            None,
+            Some(&format!("{SESSION_COOKIE}={cookie}")),
+        );
+        req.headers_mut()
+            .insert(PLACEMENT_GENERATION_HEADER, HeaderValue::from_static("1"));
+        let response = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_node_with_an_unusable_router_token_file_refuses_placement_generation_requests() {
+        let directory = tempfile::tempdir().unwrap();
+        let token_path = directory.path().join("router-token");
+        let secret = "router-token-nonprivate-secret";
+        std::fs::write(&token_path, format!("{secret}\n")).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let config = RouterTokenConfig::from_env_path(Some(token_path.to_str().unwrap()));
+        assert!(matches!(config, RouterTokenConfig::Invalid(_)));
+        let (mut state, store, _directory) = state().await;
+        state.router_token = config;
+        bootstrap(&store).await.unwrap();
+        let router = router(state);
+        let login = login_call(&router, BOOTSTRAP_USERNAME, BOOTSTRAP_PASSWORD).await;
+        let cookie = session_cookie_of(&login).expect("login sets the session cookie");
+        let mut req = request(
+            "GET",
+            "/api/v1/auth/me",
+            None,
+            Some(&format!("{SESSION_COOKIE}={cookie}")),
+        );
+        req.headers_mut()
+            .insert(PLACEMENT_GENERATION_HEADER, HeaderValue::from_static("1"));
+        req.headers_mut()
+            .insert(ROUTER_TOKEN_HEADER, HeaderValue::from_static(secret));
+        let response = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = body_json(response).await;
+        assert_eq!(body["code"], "router_token_unavailable");
+        assert!(!body.to_string().contains(secret));
     }
 }

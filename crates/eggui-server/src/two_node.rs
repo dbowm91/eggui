@@ -18,14 +18,27 @@
 //! a socket exactly as it would in an installation. The router itself is
 //! driven in process, because it holds no state that a socket would add.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::{
-    Router,
+    Json, Router,
     body::Body,
     http::{HeaderMap, Method, Request, StatusCode, header},
+    response::Response,
+    routing::{get as axum_get, post as axum_post},
 };
 use eggui_control::{Account, ControlStore};
+use eggui_core::{GenerationEvent, GenerationEventKind};
+use eggui_integrations::catalog::ConnectionInput;
+use futures_util::{StreamExt, TryStreamExt, stream};
 use tower::ServiceExt;
 
 use crate::{
@@ -148,12 +161,30 @@ impl Gate {
     ) -> (StatusCode, HeaderMap, Vec<u8>) {
         // The node asks a state-changing request to say it is JSON, so the
         // header is on every request the gate makes.
-        let builder = Request::builder()
+        self.call_gateway_raw(method, path, cookie, "application/json", None, body)
+            .await
+    }
+
+    /// Send a request to the router with an explicit content type and an
+    /// optional attachment filename, then read the whole answer.
+    async fn call_gateway_raw(
+        &self,
+        method: Method,
+        path: &str,
+        cookie: &str,
+        content_type: &str,
+        filename: Option<&str>,
+        body: Option<Vec<u8>>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut builder = Request::builder()
             .method(method)
             .uri(path)
             .header(header::COOKIE, cookie)
             .header(header::ORIGIN, PUBLIC_ORIGIN)
-            .header(header::CONTENT_TYPE, "application/json");
+            .header(header::CONTENT_TYPE, content_type);
+        if let Some(filename) = filename {
+            builder = builder.header("x-eggui-filename", filename);
+        }
         let request = builder
             .body(body.map(Body::from).unwrap_or_else(Body::empty))
             .expect("the request is well formed");
@@ -165,10 +196,178 @@ impl Gate {
             .expect("the router answers");
         let status = response.status();
         let headers = response.headers().clone();
-        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        let body = axum::body::to_bytes(response.into_body(), 4 << 20)
             .await
             .expect("the router's body is readable");
         (status, headers, body.to_vec())
+    }
+
+    /// Send a GET to the router and return the response with its body still
+    /// streaming, so the caller can read frames as they arrive and drop the
+    /// stream to disconnect.
+    async fn open_gateway_stream(&self, path: &str, cookie: &str) -> Response {
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(path)
+            .header(header::COOKIE, cookie)
+            .header(header::ORIGIN, PUBLIC_ORIGIN)
+            .header(header::ACCEPT, "text/event-stream")
+            .body(Body::empty())
+            .expect("the streaming request is well formed");
+        self.gateway
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("the router answers the streaming request")
+    }
+
+    /// Create a conversation for the logged-in account through the router.
+    async fn create_conversation(&self, cookie: &str) -> String {
+        let (status, _, body) = self
+            .call_gateway(Method::POST, "/api/v1/conversations", cookie, None)
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "the conversation was not created: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let created =
+            serde_json::from_slice::<serde_json::Value>(&body).expect("the answer is JSON");
+        created
+            .get("id")
+            .and_then(|id| id.as_str())
+            .expect("the conversation has an id")
+            .to_owned()
+    }
+
+    /// Start a run through the router and return its id.
+    async fn start_run(&self, cookie: &str, conversation_id: &str, connection_id: &str) -> String {
+        let body = serde_json::json!({
+            "user_content": "hello",
+            "model_connection_id": connection_id,
+            "model_id": "fixture-model",
+        });
+        let (status, _, body) = self
+            .call_gateway(
+                Method::POST,
+                &format!("/api/v1/conversations/{conversation_id}/runs"),
+                cookie,
+                Some(serde_json::to_vec(&body).expect("the run body is JSON")),
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::ACCEPTED,
+            "the run did not start: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let started =
+            serde_json::from_slice::<serde_json::Value>(&body).expect("the run answer is JSON");
+        started
+            .get("id")
+            .and_then(|id| id.as_str())
+            .expect("the run has an id")
+            .to_owned()
+    }
+
+    /// Read one run through the router.
+    async fn run_snapshot(&self, cookie: &str, run_id: &str) -> serde_json::Value {
+        let (status, _, body) = self
+            .call_gateway(Method::GET, &format!("/api/v1/runs/{run_id}"), cookie, None)
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the run was not readable: {}",
+            String::from_utf8_lossy(&body)
+        );
+        serde_json::from_slice(&body).expect("the run answer is JSON")
+    }
+
+    /// Poll a run through the router until it reaches a terminal state.
+    async fn wait_for_run_terminal(
+        &self,
+        cookie: &str,
+        run_id: &str,
+        timeout: Duration,
+    ) -> serde_json::Value {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let run = self.run_snapshot(cookie, run_id).await;
+            let status = run
+                .get("status")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default();
+            if matches!(status, "completed" | "cancelled" | "failed" | "interrupted") {
+                return run;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("the run did not reach a terminal state within {timeout:?}: {run}");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Probe whether an account's shared SSE stream lease is free by taking
+    /// the only slot and releasing the probe.
+    async fn account_stream_lease_free(&self, account_id: &str) -> bool {
+        let now = eggui_control::now_ms();
+        let acquired = self
+            .control
+            .acquire_stream_lease(account_id, "gate-lease-probe", 1, now + 30_000, now)
+            .await
+            .expect("the control plane answers the lease probe");
+        if acquired {
+            self.control
+                .release_stream_lease(account_id, "gate-lease-probe")
+                .await
+                .expect("the probe lease is released");
+        }
+        acquired
+    }
+
+    /// Wait until the account's shared SSE stream lease has been released.
+    async fn wait_for_stream_lease_release(&self, account_id: &str, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if self.account_stream_lease_free(account_id).await {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("the account's SSE stream lease was not released within {timeout:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Add a mock provider connection to one account's runtime.
+    async fn add_mock_provider(
+        &self,
+        node: &NodeHandle,
+        account_id: &str,
+        base_url: String,
+    ) -> String {
+        let runtime = node
+            .registry
+            .runtime(account_id)
+            .await
+            .expect("the account runtime opens");
+        let connection = runtime
+            .providers
+            .create(ConnectionInput {
+                name: "Gate streaming provider".into(),
+                base_url,
+                models_url: None,
+                api_key_env: None,
+                api_key: None,
+                clear_credentials: false,
+                clear_models_url: false,
+                send_opencode_session: None,
+            })
+            .await
+            .expect("the mock provider connection is created");
+        connection.id
     }
 
     /// Send a request straight to one content node.
@@ -413,6 +612,230 @@ fn error_code(body: &[u8]) -> String {
         .to_owned()
 }
 
+/// The mock provider the SSE and drain gates drive. It emits one text delta
+/// immediately and holds the final chunk until the test releases it.
+#[derive(Clone)]
+struct StreamingMockProvider {
+    release: Arc<tokio::sync::Notify>,
+    calls: Arc<AtomicUsize>,
+}
+
+async fn streaming_mock_models() -> Json<serde_json::Value> {
+    Json(serde_json::json!({"data":[{"id":"fixture-model","owned_by":"eggui-test"}]}))
+}
+
+async fn streaming_mock_chat(
+    axum::extract::State(provider): axum::extract::State<StreamingMockProvider>,
+) -> Response {
+    provider.calls.fetch_add(1, Ordering::SeqCst);
+    let release = provider.release.clone();
+    let chunks = stream::unfold((0_u8, release), |(step, release)| async move {
+        match step {
+            0 => Some((
+                Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"streamed first chunk\"},\"finish_reason\":null}]}\n\n",
+                )),
+                (1, release),
+            )),
+            1 => {
+                release.notified().await;
+                Some((
+                    Ok(bytes::Bytes::from_static(
+                        b"data: {\"choices\":[{\"delta\":{\"content\":\" and final chunk\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    )),
+                    (2, release),
+                ))
+            }
+            2 => Some((
+                Ok(bytes::Bytes::from_static(b"data: [DONE]\n\n")),
+                (3, release),
+            )),
+            _ => None,
+        }
+    });
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .body(Body::from_stream(chunks))
+        .expect("the streaming mock provider response is valid")
+}
+
+/// A running mock provider on loopback.
+struct StreamingProvider {
+    base_url: String,
+    release: Arc<tokio::sync::Notify>,
+    calls: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl StreamingProvider {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the mock provider binds a loopback port");
+        let address = listener
+            .local_addr()
+            .expect("the mock provider knows its address");
+        let release = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = StreamingMockProvider {
+            release: release.clone(),
+            calls: calls.clone(),
+        };
+        let application = Router::new()
+            .route("/v1/models", axum_get(streaming_mock_models))
+            .route("/v1/chat/completions", axum_post(streaming_mock_chat))
+            .with_state(provider);
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, application).await;
+        });
+        Self {
+            base_url: format!("http://{address}/v1"),
+            release,
+            calls,
+            task,
+        }
+    }
+
+    fn release_second_chunk(&self) {
+        self.release.notify_one();
+    }
+}
+
+impl Drop for StreamingProvider {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// One incremental reader over an SSE response body.
+struct SseReader {
+    stream: Pin<Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, ()>> + Send>>,
+    buffer: String,
+    ended: bool,
+}
+
+enum SseNext {
+    Event(Box<GenerationEvent>),
+    Closed,
+    Timeout,
+}
+
+impl SseReader {
+    fn new(body: Body) -> Self {
+        let stream = body.into_data_stream().map_err(|_| ());
+        Self {
+            stream: Box::pin(stream),
+            buffer: String::new(),
+            ended: false,
+        }
+    }
+
+    async fn next(&mut self, timeout: Duration) -> SseNext {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some(event) = self.take_complete_event() {
+                return SseNext::Event(Box::new(event));
+            }
+            if self.ended {
+                return SseNext::Closed;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return SseNext::Timeout;
+            }
+            match tokio::time::timeout(remaining, self.stream.next()).await {
+                Ok(Some(Ok(chunk))) => {
+                    self.buffer.push_str(&String::from_utf8_lossy(&chunk));
+                }
+                Ok(Some(Err(()))) | Ok(None) => {
+                    self.ended = true;
+                }
+                Err(_) => return SseNext::Timeout,
+            }
+        }
+    }
+
+    fn take_complete_event(&mut self) -> Option<GenerationEvent> {
+        loop {
+            let index = self.buffer.find("\n\n")?;
+            let frame: String = self.buffer.drain(..index + 2).collect();
+            let data = frame
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if data.trim().is_empty() {
+                continue;
+            }
+            if let Ok(event) = serde_json::from_str::<GenerationEvent>(&data) {
+                return Some(event);
+            }
+        }
+    }
+}
+
+fn is_terminal_generation_event(event: &GenerationEventKind) -> bool {
+    matches!(
+        event,
+        GenerationEventKind::Completed { .. }
+            | GenerationEventKind::Cancelled
+            | GenerationEventKind::Failed { .. }
+            | GenerationEventKind::Interrupted
+    )
+}
+
+async fn next_text_delta(sse: &mut SseReader, needle: &str, timeout: Duration) -> GenerationEvent {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            panic!("timed out waiting for the SSE text delta containing {needle:?}");
+        }
+        match sse.next(remaining).await {
+            SseNext::Event(event) => {
+                let event = *event;
+                if let GenerationEventKind::TextDelta { text } = &event.event
+                    && text.contains(needle)
+                {
+                    return event;
+                }
+            }
+            SseNext::Closed => {
+                panic!("the SSE stream closed before the text delta containing {needle:?}")
+            }
+            SseNext::Timeout => {
+                panic!("timed out waiting for the SSE text delta containing {needle:?}")
+            }
+        }
+    }
+}
+
+async fn next_terminal_event(sse: &mut SseReader, timeout: Duration) -> GenerationEvent {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            panic!("timed out waiting for the SSE terminal event");
+        }
+        match sse.next(remaining).await {
+            SseNext::Event(event) if is_terminal_generation_event(&event.event) => return *event,
+            SseNext::Event(_) => {}
+            SseNext::Closed => panic!("the SSE stream closed without a terminal event"),
+            SseNext::Timeout => panic!("timed out waiting for the SSE terminal event"),
+        }
+    }
+}
+
+async fn expect_sse_closed(sse: &mut SseReader, timeout: Duration) {
+    match sse.next(timeout).await {
+        SseNext::Closed => {}
+        SseNext::Event(event) => {
+            panic!("unexpected SSE event after the terminal event: {event:?}")
+        }
+        SseNext::Timeout => panic!("the SSE stream stayed open after the terminal event"),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_content_nodes_serve_disjoint_accounts_behind_one_router() {
     let gate = Gate::start().await;
@@ -448,6 +871,81 @@ async fn two_content_nodes_serve_disjoint_accounts_behind_one_router() {
         String::from_utf8_lossy(&body).contains(&conversation_id),
         "the conversation is not in the list the router served"
     );
+
+    // Seed the rest of account A's content on node one: a local attachment,
+    // a memory row and a bot. The move has to carry all of it.
+    let attachment_bytes = b"attachment bytes survive the move\n".to_vec();
+    let (status, _, body) = gate
+        .call_gateway_raw(
+            Method::POST,
+            "/api/v1/attachments",
+            &alice,
+            "text/plain",
+            Some("move-me.txt"),
+            Some(attachment_bytes.clone()),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "the attachment was not stored: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let attachment =
+        serde_json::from_slice::<serde_json::Value>(&body).expect("the attachment answer is JSON");
+    let attachment_id = attachment["id"]
+        .as_str()
+        .expect("the attachment has an id")
+        .to_owned();
+    assert_eq!(attachment["name"], "move-me.txt");
+
+    let memory_input = serde_json::json!({
+        "scope": "global",
+        "kind": "preference",
+        "title": "Move memory",
+        "content": "Memory content survives the move",
+        "retrieval_keys": "move memory",
+        "importance": 4,
+    });
+    let (status, _, body) = gate
+        .call_gateway(
+            Method::POST,
+            "/api/v1/memories",
+            &alice,
+            Some(serde_json::to_vec(&memory_input).expect("the memory body is JSON")),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "the memory was not stored: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let memory =
+        serde_json::from_slice::<serde_json::Value>(&body).expect("the memory answer is JSON");
+    let memory_id = memory["id"]
+        .as_str()
+        .expect("the memory has an id")
+        .to_owned();
+
+    let bot_input = serde_json::json!({"name": "Move Bot"});
+    let (status, _, body) = gate
+        .call_gateway(
+            Method::POST,
+            "/api/v1/bots",
+            &alice,
+            Some(serde_json::to_vec(&bot_input).expect("the bot body is JSON")),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "the bot was not stored: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let bot = serde_json::from_slice::<serde_json::Value>(&body).expect("the bot answer is JSON");
+    let bot_id = bot["id"].as_str().expect("the bot has an id").to_owned();
+    assert_eq!(bot["name"], "Move Bot");
 
     // The move. The export quiesces the account first, so the router
     // refuses it while its bytes are in flight.
@@ -491,9 +989,14 @@ async fn two_content_nodes_serve_disjoint_accounts_behind_one_router() {
     assert_eq!(exported.bundle_sha256.len(), 64);
 
     // The target verifies every hash before it writes anything.
-    let imported = account_move::import_account(&bundle, &gate.node2.data_dir, "acct-a")
-        .await
-        .expect("the import verifies every hash");
+    let imported = account_move::import_account(
+        &bundle,
+        &gate.node2.data_dir,
+        "acct-a",
+        account_move::ImportAttachmentVerification::Unavailable,
+    )
+    .await
+    .expect("the import verifies every hash");
     assert_eq!(imported.files, exported.files);
     assert_eq!(imported.account_id, "acct-a");
 
@@ -537,6 +1040,101 @@ async fn two_content_nodes_serve_disjoint_accounts_behind_one_router() {
             .iter()
             .any(|conversation| conversation.id == conversation_id),
         "the conversation is not in node two's store"
+    );
+
+    // The attachment bytes, memory and bot moved with the account and are
+    // readable through the router after the placement changed.
+    let (status, _, body) = gate
+        .call_gateway(
+            Method::GET,
+            &format!("/api/v1/attachments/{attachment_id}"),
+            &alice,
+            None,
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the attachment did not survive the move: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(
+        body, attachment_bytes,
+        "the attachment bytes changed across the move"
+    );
+
+    let (status, _, body) = gate
+        .call_gateway(Method::GET, "/api/v1/memories", &alice, None)
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the memories are not readable: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let memories =
+        serde_json::from_slice::<serde_json::Value>(&body).expect("the memories answer is JSON");
+    let memory_list = memories.as_array().expect("the memory list is an array");
+    assert!(
+        memory_list.iter().any(|item| {
+            item["id"].as_str() == Some(memory_id.as_str())
+                && item["title"].as_str() == Some("Move memory")
+                && item["content"].as_str() == Some("Memory content survives the move")
+        }),
+        "the memory did not survive the move: {memories}"
+    );
+
+    let (status, _, body) = gate
+        .call_gateway(Method::GET, "/api/v1/bots", &alice, None)
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the bots are not readable: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let bots = serde_json::from_slice::<serde_json::Value>(&body).expect("the bots answer is JSON");
+    let bot_list = bots.as_array().expect("the bot list is an array");
+    assert!(
+        bot_list
+            .iter()
+            .any(|item| item["id"].as_str() == Some(bot_id.as_str())
+                && item["name"].as_str() == Some("Move Bot")),
+        "the bot did not survive the move: {bots}"
+    );
+
+    // Node two's own store and attachment directory hold all four.
+    let (_, stored_bytes) = runtime
+        .attachments
+        .get(&attachment_id)
+        .await
+        .expect("node two holds the attachment bytes");
+    assert_eq!(
+        stored_bytes, attachment_bytes,
+        "node two's attachment bytes differ"
+    );
+    let memories_in_store = runtime
+        .store
+        .list_memories(eggui_store::MemoryQuery {
+            scope: Some("global".into()),
+            ..Default::default()
+        })
+        .await
+        .expect("node two lists memories");
+    assert!(
+        memories_in_store.iter().any(|item| item.id == memory_id),
+        "the memory is not in node two's store"
+    );
+    let bots_in_store = runtime
+        .store
+        .list_bots()
+        .await
+        .expect("node two lists bots");
+    assert!(
+        bots_in_store
+            .iter()
+            .any(|item| item.id == bot_id && item.name == "Move Bot"),
+        "the bot is not in node two's store"
     );
 
     // A request for an account that lives on node two, sent to node one,
@@ -600,9 +1198,14 @@ async fn two_content_nodes_serve_disjoint_accounts_behind_one_router() {
     // The node comes back, and the account is restored from the bundle.
     std::fs::remove_dir_all(gate.node2.data_dir.join("accounts").join("acct-a"))
         .expect("the lost account directory is removed");
-    let restored = account_move::import_account(&bundle, &gate.node2.data_dir, "acct-a")
-        .await
-        .expect("the restore verifies every hash");
+    let restored = account_move::import_account(
+        &bundle,
+        &gate.node2.data_dir,
+        "acct-a",
+        account_move::ImportAttachmentVerification::Unavailable,
+    )
+    .await
+    .expect("the restore verifies every hash");
     assert_eq!(restored.files, exported.files);
     assert!(
         gate.control
@@ -668,4 +1271,279 @@ async fn two_content_nodes_serve_disjoint_accounts_behind_one_router() {
         .await;
     assert!(refused.is_err(), "a drained node accepted a new account");
     assert!(refused.unwrap_err().0.contains("placement_node_not_ready"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_streamed_run_cancels_through_the_router_and_releases_its_stream_lease() {
+    let gate = Gate::start().await;
+    let alice = gate.login_through_router("alice").await;
+
+    let provider = StreamingProvider::start().await;
+    let connection_id = gate
+        .add_mock_provider(&gate.node1, "acct-a", provider.base_url.clone())
+        .await;
+
+    let conversation_id = gate.create_conversation(&alice).await;
+    let run_id = gate
+        .start_run(&alice, &conversation_id, &connection_id)
+        .await;
+
+    // Open a real SSE stream through the router and read the first text delta
+    // while the provider is still withholding its final chunk. A buffered
+    // proxy would never deliver this frame before the run finishes.
+    let response = gate
+        .open_gateway_stream(&format!("/api/v1/runs/{run_id}/events?after=0"), &alice)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("text/event-stream"),
+        "the router must pass the SSE content type through"
+    );
+    let mut first_stream = SseReader::new(response.into_body());
+    let first_delta = next_text_delta(
+        &mut first_stream,
+        "streamed first chunk",
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(first_delta.run_id, run_id);
+    assert!(
+        provider.calls.load(Ordering::SeqCst) >= 1,
+        "the node must have reached the provider"
+    );
+
+    // Streaming happened before completion: the run is still in flight while
+    // the provider holds its second chunk.
+    let snapshot = gate.run_snapshot(&alice, &run_id).await;
+    let status = snapshot["status"].as_str().unwrap_or_default();
+    assert!(
+        matches!(status, "queued" | "streaming"),
+        "the run must still be in flight while the first chunk streams: {snapshot}"
+    );
+    assert!(
+        !gate.account_stream_lease_free("acct-a").await,
+        "the open SSE stream must hold the account's shared stream lease"
+    );
+
+    // Disconnect the client mid-stream. The node must observe the disconnect
+    // and release the stream lease while the run itself keeps going.
+    drop(first_stream);
+    gate.wait_for_stream_lease_release("acct-a", Duration::from_secs(3))
+        .await;
+    let snapshot = gate.run_snapshot(&alice, &run_id).await;
+    assert!(
+        matches!(snapshot["status"].as_str(), Some("queued" | "streaming")),
+        "disconnecting the SSE stream must not cancel the run: {snapshot}"
+    );
+
+    // Reconnect (a client resumes via replay) and cancel through the router
+    // while the stream is open. Cancellation must reach the node's run, append
+    // the cancelled terminal event, close the stream and release the lease.
+    let response = gate
+        .open_gateway_stream(&format!("/api/v1/runs/{run_id}/events?after=0"), &alice)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut second_stream = SseReader::new(response.into_body());
+    let _ = next_text_delta(
+        &mut second_stream,
+        "streamed first chunk",
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(
+        !gate.account_stream_lease_free("acct-a").await,
+        "the reconnected SSE stream must hold the account's stream lease"
+    );
+
+    let (status, _, body) = gate
+        .call_gateway(
+            Method::POST,
+            &format!("/api/v1/runs/{run_id}/cancel"),
+            &alice,
+            None,
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the cancel through the router failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let cancelled =
+        serde_json::from_slice::<serde_json::Value>(&body).expect("the cancel answer is JSON");
+    assert_eq!(
+        cancelled["status"], "cancelled",
+        "the cancel answer must report the cancelled run: {cancelled}"
+    );
+
+    let terminal = next_terminal_event(&mut second_stream, Duration::from_secs(5)).await;
+    assert!(
+        matches!(terminal.event, GenerationEventKind::Cancelled),
+        "the SSE stream must end with the cancelled event: {terminal:?}"
+    );
+    expect_sse_closed(&mut second_stream, Duration::from_secs(3)).await;
+
+    let run = gate
+        .wait_for_run_terminal(&alice, &run_id, Duration::from_secs(5))
+        .await;
+    assert_eq!(
+        run["status"], "cancelled",
+        "the run must reach the cancelled state: {run}"
+    );
+    assert!(
+        run["partial_text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("streamed first chunk"),
+        "the cancelled run must keep the streamed partial text: {run}"
+    );
+    gate.wait_for_stream_lease_release("acct-a", Duration::from_secs(3))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn draining_a_node_finishes_in_flight_work_and_refuses_new_placements() {
+    let gate = Gate::start().await;
+    let alice = gate.login_through_router("alice").await;
+
+    let provider = StreamingProvider::start().await;
+    let connection_id = gate
+        .add_mock_provider(&gate.node1, "acct-a", provider.base_url.clone())
+        .await;
+    let conversation_id = gate.create_conversation(&alice).await;
+    let run_id = gate
+        .start_run(&alice, &conversation_id, &connection_id)
+        .await;
+
+    let response = gate
+        .open_gateway_stream(&format!("/api/v1/runs/{run_id}/events?after=0"), &alice)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = SseReader::new(response.into_body());
+    let _ = next_text_delta(&mut stream, "streamed first chunk", Duration::from_secs(5)).await;
+    let snapshot = gate.run_snapshot(&alice, &run_id).await;
+    assert!(
+        matches!(snapshot["status"].as_str(), Some("queued" | "streaming")),
+        "the run must be in flight before the drain: {snapshot}"
+    );
+    assert!(
+        !gate.account_stream_lease_free("acct-a").await,
+        "the in-flight run's SSE stream must hold the account's stream lease"
+    );
+
+    // Drain node one through the admin route. The answer is report-only: it
+    // names the accounts to move and leaves moving their bytes to the runbook.
+    let (status, _, body) = gate
+        .call_gateway(
+            Method::POST,
+            "/api/v1/admin/nodes/node-1/drain",
+            &alice,
+            None,
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the drain failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let report =
+        serde_json::from_slice::<serde_json::Value>(&body).expect("the drain answer is JSON");
+    assert_eq!(report["node_id"], "node-1");
+    let needing_move = report["accounts_needing_move"]
+        .as_array()
+        .expect("the drain reports the accounts that need moving");
+    assert!(
+        needing_move.iter().any(|value| value == "acct-a"),
+        "the in-flight account must be reported for moving: {report}"
+    );
+    assert!(
+        needing_move.iter().any(|value| value == "acct-b"),
+        "the other account on the node must be reported for moving: {report}"
+    );
+    assert!(
+        report["next_step"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("never moves bytes"),
+        "the drain answer must stay report-only: {report}"
+    );
+
+    // No bytes moved: the placement is unchanged and node two has no copy.
+    let held = gate
+        .control
+        .placement_for("acct-a")
+        .await
+        .expect("the control plane answers")
+        .expect("account A is placed");
+    assert_eq!(held.node_id, "node-1");
+    assert!(
+        !gate.node2.data_dir.join("accounts").join("acct-a").exists(),
+        "a drain must not move account bytes to another node"
+    );
+    assert!(
+        gate.node1.data_dir.join("accounts").join("acct-a").exists(),
+        "the in-flight account must stay on its node during a drain"
+    );
+
+    // The in-flight run is not cancelled and its stream stays open.
+    let snapshot = gate.run_snapshot(&alice, &run_id).await;
+    assert!(
+        matches!(snapshot["status"].as_str(), Some("queued" | "streaming")),
+        "a drain must not cancel in-flight work: {snapshot}"
+    );
+    assert!(
+        !gate.account_stream_lease_free("acct-a").await,
+        "the in-flight stream must still hold its lease after the drain"
+    );
+
+    // A new placement on the drained node is refused.
+    let refused = gate
+        .control
+        .place_account("acct-d", "node-1", None, eggui_control::now_ms())
+        .await;
+    assert!(refused.is_err(), "a drained node accepted a new account");
+    assert!(
+        refused.unwrap_err().0.contains("placement_node_not_ready"),
+        "the refusal must name placement_node_not_ready"
+    );
+
+    // Release the provider's final chunk: the in-flight run completes, its
+    // SSE terminal event closes the stream, and the stream lease is released.
+    provider.release_second_chunk();
+    let terminal = next_terminal_event(&mut stream, Duration::from_secs(5)).await;
+    assert!(
+        matches!(terminal.event, GenerationEventKind::Completed { .. }),
+        "the in-flight run must complete: {terminal:?}"
+    );
+    expect_sse_closed(&mut stream, Duration::from_secs(3)).await;
+    let run = gate
+        .wait_for_run_terminal(&alice, &run_id, Duration::from_secs(5))
+        .await;
+    assert_eq!(
+        run["status"], "completed",
+        "the in-flight run must complete after the drain: {run}"
+    );
+    let partial = run["partial_text"].as_str().unwrap_or_default();
+    assert!(
+        partial.contains("streamed first chunk") && partial.contains("and final chunk"),
+        "the whole streamed answer must be committed: {run}"
+    );
+    gate.wait_for_stream_lease_release("acct-a", Duration::from_secs(3))
+        .await;
+
+    // The node stays drained and keeps serving the accounts it already holds.
+    let (status, _, body) = gate
+        .call_gateway(Method::GET, "/api/v1/conversations", &alice, None)
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a drained node must keep serving the accounts it holds: {}",
+        String::from_utf8_lossy(&body)
+    );
 }

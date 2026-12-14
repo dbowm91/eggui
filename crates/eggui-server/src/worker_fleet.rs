@@ -61,9 +61,41 @@ const ACCOUNT_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(15);
 /// Graceful shutdown stops claiming immediately and allows at most ten seconds
 /// for current handlers before aborting them and releasing their account leases.
 pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
-/// A kind whose oldest queued due item is older than this, and that holds no
-/// leased item, makes readiness stalled.
+/// A kind whose oldest due item is older than this, and that holds no
+/// unexpired lease, makes readiness stalled.
 pub const STALLED_QUEUE_MS: i64 = 5 * 60 * 1_000;
+
+/// Configurable timing knobs for a [`WorkerFleet`].
+///
+/// [`FleetTimings::default`] preserves the production values: a 60-second work
+/// and account lease, a 15-second renewal cadence, a 1-second poll and the
+/// 10-second drain bound. Tests shorten these to exercise a handler that
+/// outlives its work-item lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FleetTimings {
+    /// Work-item lease length; crashed work becomes claimable after this.
+    pub work_lease_ms: i64,
+    /// Account lease length; renewed while handlers run.
+    pub account_lease_ms: i64,
+    /// Queue poll and idle interval.
+    pub poll_interval: Duration,
+    /// Interval at which a running handler renews its work and account leases.
+    pub renewal_interval: Duration,
+    /// Graceful shutdown bound before aborting running handlers.
+    pub drain_timeout: Duration,
+}
+
+impl Default for FleetTimings {
+    fn default() -> Self {
+        Self {
+            work_lease_ms: WORK_LEASE_MS,
+            account_lease_ms: ACCOUNT_LEASE_MS,
+            poll_interval: POLL_INTERVAL,
+            renewal_interval: ACCOUNT_LEASE_RENEW_INTERVAL,
+            drain_timeout: DRAIN_TIMEOUT,
+        }
+    }
+}
 
 /// Result of running one claimed work item.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -327,10 +359,10 @@ pub struct WorkerReadiness {
     pub worker_heartbeat: Option<WorkerHeartbeat>,
 }
 
-/// Build readiness fields. stalled becomes true when a kind holds queued
-/// work more than five minutes overdue and holds no unexpired lease:
-/// overdue work that nothing is claiming is a stalled queue, and the HTTP
-/// owner maps that to 503.
+/// Build readiness fields. stalled becomes true when a kind holds due
+/// work (queued, or a lease that has run out) more than five minutes overdue
+/// and holds no unexpired lease: overdue work that nothing is claiming is a
+/// stalled queue, and the HTTP owner maps that to 503.
 ///
 /// A kind with an unexpired lease is being drained, so an overdue backlog
 /// behind it is progress in flight rather than a stall. The scheduled
@@ -347,7 +379,7 @@ pub async fn readiness(
     heartbeat: Option<WorkerHeartbeat>,
     now_ms: i64,
 ) -> Result<(WorkerReadiness, bool), ControlError> {
-    let depths = control.queue_depth().await?;
+    let depths = control.queue_depth(now_ms).await?;
     let oldest_due_at_ms = depths
         .iter()
         .filter_map(|depth| depth.oldest_due_at_ms)
@@ -544,6 +576,7 @@ pub struct WorkerFleet {
     owner_id: String,
     enabled_kinds: Vec<String>,
     concurrency_limit: usize,
+    timings: FleetTimings,
     handlers: HashMap<String, WorkHandler>,
     placement: PlacementGuard,
     shutdown: CancellationToken,
@@ -552,14 +585,37 @@ pub struct WorkerFleet {
 }
 
 impl WorkerFleet {
-    /// Build a fleet. Every enabled kind must have an explicit handler, and the
-    /// owner is unique across restarts of the same node process.
+    /// Build a fleet with the production timing defaults. Every enabled kind
+    /// must have an explicit handler, and the owner is unique across restarts
+    /// of the same node process.
     pub fn new(
         control: Arc<ControlStore>,
         node_id: impl Into<String>,
         enabled_kinds: impl IntoIterator<Item = String>,
         concurrency_limit: usize,
         registry: KindRegistry,
+    ) -> Result<Self, String> {
+        Self::new_with_timings(
+            control,
+            node_id,
+            enabled_kinds,
+            concurrency_limit,
+            registry,
+            FleetTimings::default(),
+        )
+    }
+
+    /// Build a fleet with explicit lease, renewal, poll and drain timings.
+    ///
+    /// [`WorkerFleet::new`] uses [`FleetTimings::default`]; tests shorten the
+    /// lease and cadence to exercise long-running handlers.
+    pub fn new_with_timings(
+        control: Arc<ControlStore>,
+        node_id: impl Into<String>,
+        enabled_kinds: impl IntoIterator<Item = String>,
+        concurrency_limit: usize,
+        registry: KindRegistry,
+        timings: FleetTimings,
     ) -> Result<Self, String> {
         let node_id = node_id.into();
         if concurrency_limit == 0 {
@@ -593,6 +649,7 @@ impl WorkerFleet {
             owner_id: owner_id.clone(),
             enabled_kinds: kinds,
             concurrency_limit,
+            timings,
             handlers: registry.handlers,
             placement,
             shutdown: CancellationToken::new(),
@@ -604,6 +661,10 @@ impl WorkerFleet {
             }),
             task: tokio::sync::Mutex::new(None),
         })
+    }
+
+    fn poll_delay_ms(&self) -> i64 {
+        (self.timings.poll_interval.as_millis() as i64).max(1)
     }
 
     /// The node this fleet serves.
@@ -644,8 +705,9 @@ impl WorkerFleet {
     }
 
     async fn run_loop(self: Arc<Self>) {
-        let mut tasks: JoinSet<String> = JoinSet::new();
-        let mut active_accounts = HashSet::new();
+        let mut tasks: JoinSet<()> = JoinSet::new();
+        let mut active_accounts: HashSet<String> = HashSet::new();
+        let mut task_accounts: HashMap<tokio::task::Id, String> = HashMap::new();
         loop {
             if self.shutdown.is_cancelled() {
                 break;
@@ -660,31 +722,32 @@ impl WorkerFleet {
                         &self.enabled_kinds,
                         available as i64,
                         eggui_control::now_ms(),
-                        WORK_LEASE_MS,
+                        self.timings.work_lease_ms,
                     ) => result,
                 };
                 match claim {
                     Ok(items) => {
                         for item in items {
-                            if !active_accounts.insert(item.account_id.clone()) {
+                            let account_id = item.account_id.clone();
+                            if !active_accounts.insert(account_id.clone()) {
                                 let now = eggui_control::now_ms();
                                 let _ = self
                                     .control
                                     .reschedule_work_item(
                                         &item.id,
                                         &self.owner_id,
-                                        now.saturating_add(POLL_INTERVAL.as_millis() as i64),
+                                        item.attempts,
+                                        now.saturating_add(self.poll_delay_ms()),
                                         now,
                                     )
                                     .await;
                                 continue;
                             }
                             let fleet = self.clone();
-                            tasks.spawn(async move {
-                                let account_id = item.account_id.clone();
+                            let handle = tasks.spawn(async move {
                                 fleet.process_item(item).await;
-                                account_id
                             });
+                            task_accounts.insert(handle.id(), account_id);
                         }
                     }
                     Err(error) => {
@@ -695,26 +758,48 @@ impl WorkerFleet {
             self.update_heartbeat(tasks.len()).await;
             tokio::select! {
                 _ = self.shutdown.cancelled() => break,
-                joined = tasks.join_next(), if !tasks.is_empty() => {
-                    if let Some(Ok(account_id)) = joined {
-                        active_accounts.remove(&account_id);
+                joined = tasks.join_next_with_id(), if !tasks.is_empty() => {
+                    match joined {
+                        Some(Ok((task_id, ()))) => {
+                            release_task_account(task_id, &mut task_accounts, &mut active_accounts);
+                        }
+                        Some(Err(error)) => {
+                            release_task_account(error.id(), &mut task_accounts, &mut active_accounts);
+                        }
+                        None => {}
                     }
                 }
-                _ = tokio::time::sleep(POLL_INTERVAL) => {}
+                _ = tokio::time::sleep(self.timings.poll_interval) => {}
             }
         }
 
         let drain = async {
-            while let Some(joined) = tasks.join_next().await {
-                if let Ok(account_id) = joined {
-                    active_accounts.remove(&account_id);
+            while let Some(joined) = tasks.join_next_with_id().await {
+                match joined {
+                    Ok((task_id, ())) => {
+                        release_task_account(task_id, &mut task_accounts, &mut active_accounts);
+                    }
+                    Err(error) => {
+                        release_task_account(error.id(), &mut task_accounts, &mut active_accounts);
+                    }
                 }
                 self.update_heartbeat(tasks.len()).await;
             }
         };
-        if timeout(DRAIN_TIMEOUT, drain).await.is_err() {
+        if timeout(self.timings.drain_timeout, drain).await.is_err() {
             tasks.abort_all();
-            while tasks.join_next().await.is_some() {}
+            while let Some(joined) = tasks.join_next_with_id().await {
+                match joined {
+                    Ok((task_id, ())) => {
+                        release_task_account(task_id, &mut task_accounts, &mut active_accounts);
+                    }
+                    Err(error) => {
+                        release_task_account(error.id(), &mut task_accounts, &mut active_accounts);
+                    }
+                }
+            }
+            task_accounts.clear();
+            active_accounts.clear();
         }
         self.update_heartbeat(0).await;
     }
@@ -746,7 +831,8 @@ impl WorkerFleet {
                     .reschedule_work_item(
                         &item.id,
                         &self.owner_id,
-                        now.saturating_add(POLL_INTERVAL.as_millis() as i64),
+                        item.attempts,
+                        now.saturating_add(self.poll_delay_ms()),
                         now,
                     )
                     .await;
@@ -758,7 +844,12 @@ impl WorkerFleet {
         let now = eggui_control::now_ms();
         match self
             .control
-            .acquire_account_lease(&item.account_id, &self.owner_id, now, ACCOUNT_LEASE_MS)
+            .acquire_account_lease(
+                &item.account_id,
+                &self.owner_id,
+                now,
+                self.timings.account_lease_ms,
+            )
             .await
         {
             Ok(true) => {}
@@ -768,7 +859,8 @@ impl WorkerFleet {
                     .reschedule_work_item(
                         &item.id,
                         &self.owner_id,
-                        now.saturating_add(POLL_INTERVAL.as_millis() as i64),
+                        item.attempts,
+                        now.saturating_add(self.poll_delay_ms()),
                         now,
                     )
                     .await;
@@ -777,7 +869,13 @@ impl WorkerFleet {
             Err(error) => {
                 let _ = self
                     .control
-                    .fail_work_item(&item.id, &self.owner_id, &error.to_string(), now)
+                    .fail_work_item(
+                        &item.id,
+                        &self.owner_id,
+                        item.attempts,
+                        &error.to_string(),
+                        now,
+                    )
                     .await;
                 return;
             }
@@ -794,48 +892,130 @@ impl WorkerFleet {
             .expect("enabled kinds are validated at fleet construction")
             .clone();
         let mut work = Box::pin(handler(item.clone()));
+        enum RunOutcome {
+            Finished(Result<WorkDisposition, String>),
+            LeaseLost,
+        }
         let outcome = loop {
             tokio::select! {
-                result = &mut work => break result,
-                _ = tokio::time::sleep(ACCOUNT_LEASE_RENEW_INTERVAL) => {
+                result = &mut work => break RunOutcome::Finished(result),
+                _ = tokio::time::sleep(self.timings.renewal_interval) => {
+                    let now = eggui_control::now_ms();
+                    match self.control.renew_work_item_lease(
+                        &item.id,
+                        &self.owner_id,
+                        item.attempts,
+                        now,
+                        self.timings.work_lease_ms,
+                    ).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            tracing::warn!(
+                                item_id = %item.id,
+                                attempts = item.attempts,
+                                "Work item lease was lost while the handler was running"
+                            );
+                            break RunOutcome::LeaseLost;
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                item_id = %item.id,
+                                attempts = item.attempts,
+                                error = %error,
+                                "Work item lease renewal failed while the handler was running"
+                            );
+                            break RunOutcome::LeaseLost;
+                        }
+                    }
                     match self.control.acquire_account_lease(
                         &item.account_id,
                         &self.owner_id,
-                        eggui_control::now_ms(),
-                        ACCOUNT_LEASE_MS,
+                        now,
+                        self.timings.account_lease_ms,
                     ).await {
                         Ok(true) => {}
-                        Ok(false) => break Err("account lease was lost while work was running".into()),
-                        Err(error) => break Err(format!("account lease renewal failed: {error}")),
+                        Ok(false) => {
+                            tracing::warn!(
+                                item_id = %item.id,
+                                account_id = %item.account_id,
+                                "Account lease was lost while the work item was running"
+                            );
+                            break RunOutcome::LeaseLost;
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                item_id = %item.id,
+                                account_id = %item.account_id,
+                                error = %error,
+                                "Account lease renewal failed while the work item was running"
+                            );
+                            break RunOutcome::LeaseLost;
+                        }
                     }
                 }
+            }
+        };
+        let outcome = match outcome {
+            RunOutcome::Finished(result) => result,
+            RunOutcome::LeaseLost => {
+                drop(work);
+                account_lease.release().await;
+                return;
             }
         };
         let now = eggui_control::now_ms();
         match outcome {
             Ok(WorkDisposition::Complete) => {
-                if !self
+                match self
                     .control
-                    .complete_work_item(&item.id, &self.owner_id, now)
+                    .complete_work_item(&item.id, &self.owner_id, item.attempts, now)
                     .await
-                    .unwrap_or(false)
                 {
-                    tracing::warn!(item_id = %item.id, "Work completion lost its lease owner");
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!(
+                            item_id = %item.id,
+                            attempts = item.attempts,
+                            "Work completion lost its lease claim"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(item_id = %item.id, error = %error, "Work completion failed");
+                    }
                 }
             }
             Ok(WorkDisposition::RescheduleAt(next_due_at_ms)) => {
-                if self
+                match self
                     .control
-                    .reschedule_work_item(&item.id, &self.owner_id, next_due_at_ms, now)
+                    .reschedule_work_item(
+                        &item.id,
+                        &self.owner_id,
+                        item.attempts,
+                        next_due_at_ms,
+                        now,
+                    )
                     .await
-                    .unwrap_or(false)
-                    && SCHEDULE_KINDS.contains(&item.kind.as_str())
-                    && let Err(error) = self
-                        .control
-                        .upsert_schedule(&item.account_id, &item.kind, next_due_at_ms, now)
-                        .await
                 {
-                    tracing::warn!(item_id = %item.id, error = %error, "Could not advance H009 schedule after worker run");
+                    Ok(true) => {
+                        if SCHEDULE_KINDS.contains(&item.kind.as_str())
+                            && let Err(error) = self
+                                .control
+                                .upsert_schedule(&item.account_id, &item.kind, next_due_at_ms, now)
+                                .await
+                        {
+                            tracing::warn!(item_id = %item.id, error = %error, "Could not advance H009 schedule after worker run");
+                        }
+                    }
+                    Ok(false) => {
+                        tracing::warn!(
+                            item_id = %item.id,
+                            attempts = item.attempts,
+                            "Work reschedule lost its lease claim"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(item_id = %item.id, error = %error, "Work reschedule failed");
+                    }
                 }
             }
             Ok(WorkDisposition::Fail { error, retry_at_ms }) => {
@@ -844,23 +1024,49 @@ impl WorkerFleet {
                 // is re-armed rather than failed, so a broken account keeps
                 // trying at its own interval and stays visible in the
                 // queue view with the reason it failed.
-                let mut failed = item.clone();
-                failed.state = WorkItemState::Queued;
-                failed.due_at_ms = retry_at_ms;
-                failed.attempts = 0;
-                failed.lease_owner = None;
-                failed.lease_until_ms = None;
-                failed.last_error = Some(error);
-                failed.updated_at_ms = now;
-                if let Err(error) = self.control.enqueue_work_item(&failed).await {
-                    tracing::warn!(item_id = %failed.id, error = %error, "The failed work item could not be re-armed");
+                match self
+                    .control
+                    .rearm_work_item(
+                        &item.id,
+                        &self.owner_id,
+                        item.attempts,
+                        retry_at_ms,
+                        &error,
+                        now,
+                    )
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!(
+                            item_id = %item.id,
+                            attempts = item.attempts,
+                            "The failed work item lost its lease claim and was not re-armed"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(item_id = %item.id, error = %error, "The failed work item could not be re-armed");
+                    }
                 }
             }
             Err(error) => {
-                let _ = self
+                match self
                     .control
-                    .fail_work_item(&item.id, &self.owner_id, &error, now)
-                    .await;
+                    .fail_work_item(&item.id, &self.owner_id, item.attempts, &error, now)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!(
+                            item_id = %item.id,
+                            attempts = item.attempts,
+                            "Work failure lost its lease claim"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(item_id = %item.id, error = %error, "Recording the work failure failed");
+                    }
+                }
             }
         }
         // The existing transactional account-side task/run claim absorbs a
@@ -873,6 +1079,16 @@ impl WorkerFleet {
         let mut heartbeat = self.heartbeat.write().await;
         heartbeat.last_seen_at_ms = eggui_control::now_ms();
         heartbeat.in_flight_count = in_flight_count;
+    }
+}
+
+fn release_task_account(
+    task_id: tokio::task::Id,
+    task_accounts: &mut HashMap<tokio::task::Id, String>,
+    active_accounts: &mut HashSet<String>,
+) {
+    if let Some(account_id) = task_accounts.remove(&task_id) {
+        active_accounts.remove(&account_id);
     }
 }
 
@@ -961,7 +1177,7 @@ pub async fn cancel(control: &ControlStore, item_id: &str) -> Result<bool, Contr
 
 /// Aggregate queue depth for the admin view.
 pub async fn queue_depth(control: &ControlStore) -> Result<Vec<QueueDepth>, ControlError> {
-    control.queue_depth().await
+    control.queue_depth(eggui_control::now_ms()).await
 }
 
 #[cfg(test)]

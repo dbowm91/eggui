@@ -1263,50 +1263,115 @@ impl ControlStore {
         }
     }
 
-    /// Complete an item only when the caller still owns its lease.
+    /// Renew a live claim only while the caller still owns this attempt.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn renew_work_item_lease(
+        &self,
+        id: &str,
+        owner: &str,
+        attempts: i64,
+        now_ms: i64,
+        lease_ms: i64,
+    ) -> Result<bool, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .renew_work_item_lease(id, owner, attempts, now_ms, lease_ms)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .renew_work_item_lease(id, owner, attempts, now_ms, lease_ms)
+                    .await
+            }
+        }
+    }
+
+    /// Complete an item only when the caller still owns this claim generation.
     pub async fn complete_work_item(
         &self,
         id: &str,
         owner: &str,
+        attempts: i64,
         now_ms: i64,
     ) -> Result<bool, ControlError> {
         match &self.inner {
-            Inner::Sqlite(sqlite) => sqlite.complete_work_item(id, owner, now_ms).await,
-            Inner::Postgres(postgres) => postgres.complete_work_item(id, owner, now_ms).await,
+            Inner::Sqlite(sqlite) => sqlite.complete_work_item(id, owner, attempts, now_ms).await,
+            Inner::Postgres(postgres) => {
+                postgres
+                    .complete_work_item(id, owner, attempts, now_ms)
+                    .await
+            }
         }
     }
 
-    /// Retry a failed attempt with bounded exponential backoff, or mark it failed.
+    /// Retry a claimed attempt with bounded exponential backoff, or mark it failed.
     pub async fn fail_work_item(
         &self,
         id: &str,
         owner: &str,
+        attempts: i64,
         error: &str,
         now_ms: i64,
     ) -> Result<bool, ControlError> {
         match &self.inner {
-            Inner::Sqlite(sqlite) => sqlite.fail_work_item(id, owner, error, now_ms).await,
-            Inner::Postgres(postgres) => postgres.fail_work_item(id, owner, error, now_ms).await,
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .fail_work_item(id, owner, attempts, error, now_ms)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .fail_work_item(id, owner, attempts, error, now_ms)
+                    .await
+            }
         }
     }
 
-    /// Return a leased item to the queue at a caller-selected due time.
+    /// Return a claimed item to the queue at a caller-selected due time.
     pub async fn reschedule_work_item(
         &self,
         id: &str,
         owner: &str,
+        attempts: i64,
         due_at_ms: i64,
         now_ms: i64,
     ) -> Result<bool, ControlError> {
         match &self.inner {
             Inner::Sqlite(sqlite) => {
                 sqlite
-                    .reschedule_work_item(id, owner, due_at_ms, now_ms)
+                    .reschedule_work_item(id, owner, attempts, due_at_ms, now_ms)
                     .await
             }
             Inner::Postgres(postgres) => {
                 postgres
-                    .reschedule_work_item(id, owner, due_at_ms, now_ms)
+                    .reschedule_work_item(id, owner, attempts, due_at_ms, now_ms)
+                    .await
+            }
+        }
+    }
+
+    /// Re-arm a claimed item after a recorded failure, resetting attempts while
+    /// keeping the failure reason on the row.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rearm_work_item(
+        &self,
+        id: &str,
+        owner: &str,
+        attempts: i64,
+        due_at_ms: i64,
+        error: &str,
+        now_ms: i64,
+    ) -> Result<bool, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .rearm_work_item(id, owner, attempts, due_at_ms, error, now_ms)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .rearm_work_item(id, owner, attempts, due_at_ms, error, now_ms)
                     .await
             }
         }
@@ -1332,10 +1397,13 @@ impl ControlStore {
     }
 
     /// Count queued, leased, and failed items by kind.
-    pub async fn queue_depth(&self) -> Result<Vec<QueueDepth>, ControlError> {
+    ///
+    /// `oldest_due_at_ms` covers queued items and leased items whose lease has
+    /// expired by `now_ms`.
+    pub async fn queue_depth(&self, now_ms: i64) -> Result<Vec<QueueDepth>, ControlError> {
         match &self.inner {
-            Inner::Sqlite(sqlite) => sqlite.queue_depth().await,
-            Inner::Postgres(postgres) => postgres.queue_depth().await,
+            Inner::Sqlite(sqlite) => sqlite.queue_depth(now_ms).await,
+            Inner::Postgres(postgres) => postgres.queue_depth(now_ms).await,
         }
     }
 

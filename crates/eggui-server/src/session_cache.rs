@@ -17,6 +17,13 @@ pub const SESSION_CACHE_TTL_MS: i64 = 30_000;
 /// The maximum interval between reads of the shared session revocation epoch.
 pub const SESSION_EPOCH_POLL_MS: i64 = 5_000;
 
+/// The minimum wait before retrying the epoch after a failed control read.
+///
+/// A healthy node still polls every five seconds; during an outage this bounds
+/// how often requests retry the control plane, while unexpired cached rows
+/// keep serving until their TTL.
+pub const SESSION_EPOCH_RETRY_MS: i64 = 1_000;
+
 /// The maximum number of session token hashes retained by one node.
 pub const SESSION_CACHE_CAPACITY: usize = 4_096;
 
@@ -44,6 +51,7 @@ struct Cached {
 struct CacheState {
     epoch: i64,
     epoch_checked_at_ms: i64,
+    epoch_retry_at_ms: i64,
     entries: HashMap<String, Cached>,
 }
 
@@ -70,6 +78,7 @@ impl SessionCache {
             state: Mutex::new(CacheState {
                 epoch: 0,
                 epoch_checked_at_ms: now_ms.saturating_sub(SESSION_EPOCH_POLL_MS),
+                epoch_retry_at_ms: 0,
                 entries: HashMap::new(),
             }),
             epoch_refresh: tokio::sync::Mutex::new(()),
@@ -77,28 +86,52 @@ impl SessionCache {
     }
 
     /// Resolve a token hash, refreshing the shared epoch and stale cache rows.
+    ///
+    /// A control-plane outage does not fail an unexpired cached session: a
+    /// failed epoch read backs off for `SESSION_EPOCH_RETRY_MS` and serves
+    /// the cached row until its TTL. Expired or uncached tokens still read the
+    /// session table and fail closed when it cannot be reached.
     pub async fn lookup(&self, token_hash: &str) -> Result<Option<Session>, ControlError> {
         let now_ms = self.clock.now_ms();
         let refresh_due = {
             let state = self.lock_state();
             now_ms.saturating_sub(state.epoch_checked_at_ms) >= SESSION_EPOCH_POLL_MS
+                && now_ms >= state.epoch_retry_at_ms
         };
-        if refresh_due {
-            let _refresh_guard = self.epoch_refresh.lock().await;
+        // try_lock instead of lock: an in-flight epoch read must not serialize
+        // every other request behind a slow or failing control call. Requests
+        // that skip the refresh keep serving cached rows (or fail closed on a
+        // cache miss) and the next attempt is bounded by the retry deadline.
+        if refresh_due && let Ok(_refresh_guard) = self.epoch_refresh.try_lock() {
             let now_ms = self.clock.now_ms();
-            let refresh_due = {
+            let still_due = {
                 let state = self.lock_state();
                 now_ms.saturating_sub(state.epoch_checked_at_ms) >= SESSION_EPOCH_POLL_MS
+                    && now_ms >= state.epoch_retry_at_ms
             };
-            if refresh_due {
-                let epoch = self.control.session_epoch().await?;
-                let checked_at_ms = self.clock.now_ms();
-                let mut state = self.lock_state();
-                if state.epoch != epoch {
-                    state.entries.clear();
-                    state.epoch = epoch;
+            if still_due {
+                match self.control.session_epoch().await {
+                    Ok(epoch) => {
+                        let checked_at_ms = self.clock.now_ms();
+                        let mut state = self.lock_state();
+                        if state.epoch != epoch {
+                            state.entries.clear();
+                            state.epoch = epoch;
+                        }
+                        state.epoch_checked_at_ms = checked_at_ms;
+                        state.epoch_retry_at_ms = 0;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            "the session epoch could not be read; serving cached sessions until their TTL"
+                        );
+                        let retry_at_ms =
+                            self.clock.now_ms().saturating_add(SESSION_EPOCH_RETRY_MS);
+                        let mut state = self.lock_state();
+                        state.epoch_retry_at_ms = retry_at_ms;
+                    }
                 }
-                state.epoch_checked_at_ms = checked_at_ms;
             }
         }
 
@@ -356,6 +389,172 @@ mod tests {
             state
                 .entries
                 .contains_key(&format!("synthetic-{SESSION_CACHE_CAPACITY}"))
+        );
+    }
+
+    /// Make every control-plane session and epoch read fail deterministically
+    /// by moving the tables out of the way on a second SQLite connection.
+    fn hide_control_tables(directory: &tempfile::TempDir, tables: &[&str]) -> Connection {
+        let connection = Connection::open(directory.path().join("control.sqlite3"))
+            .expect("open direct SQLite connection");
+        for table in tables {
+            connection
+                .execute_batch(&format!("ALTER TABLE {table} RENAME TO {table}_offline;"))
+                .expect("hide control-plane table");
+        }
+        connection
+    }
+
+    #[tokio::test]
+    async fn a_cached_session_survives_an_epoch_read_failure_until_the_ttl() {
+        let (node_a, _node_b, directory) = seeded_stores().await;
+        let clock = manual_clock();
+        let cache = SessionCache::with_clock(node_a, clock.clone());
+        let cached = cache
+            .lookup("token-hash-one")
+            .await
+            .expect("seed the cache from a healthy control plane")
+            .expect("session exists");
+        assert_eq!(cached.last_seen_at_ms, START_MS);
+
+        let _connection = hide_control_tables(&directory, &["session_epoch", "sessions"]);
+        clock.advance(SESSION_EPOCH_POLL_MS + 1);
+        let after_poll = cache
+            .lookup("token-hash-one")
+            .await
+            .expect("a cached session must survive an epoch read failure")
+            .expect("session exists");
+        assert_eq!(after_poll.last_seen_at_ms, START_MS);
+
+        clock.advance(SESSION_CACHE_TTL_MS);
+        let expired = cache.lookup("token-hash-one").await;
+        assert!(
+            expired.is_err(),
+            "a cached row past its TTL must fail closed, got {expired:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slow_epoch_refresh_does_not_block_cached_lookups() {
+        let (node_a, _node_b, _directory) = seeded_stores().await;
+        let clock = manual_clock();
+        let cache = SessionCache::with_clock(node_a, clock.clone());
+        cache
+            .lookup("token-hash-one")
+            .await
+            .expect("seed the cache from a healthy control plane")
+            .expect("session exists");
+        clock.advance(SESSION_EPOCH_POLL_MS + 1);
+
+        // Hold the refresh slot as a slow failing control read would.
+        let _guard = cache.epoch_refresh.lock().await;
+        let cached = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            cache.lookup("token-hash-one"),
+        )
+        .await
+        .expect("a request must not queue behind an in-flight epoch refresh")
+        .expect("cached lookup succeeds")
+        .expect("session exists");
+        assert_eq!(cached.last_seen_at_ms, START_MS);
+    }
+
+    #[tokio::test]
+    async fn cached_negative_stays_none_and_an_uncached_token_fails_closed_during_an_outage() {
+        let (node_a, _node_b, directory) = seeded_stores().await;
+        let clock = manual_clock();
+        let cache = SessionCache::with_clock(node_a, clock.clone());
+        cache
+            .lookup("token-hash-one")
+            .await
+            .expect("seed the positive cache entry")
+            .expect("session exists");
+        assert!(
+            cache
+                .lookup("missing-token-hash")
+                .await
+                .expect("seed the negative cache entry")
+                .is_none()
+        );
+
+        let _connection = hide_control_tables(&directory, &["session_epoch", "sessions"]);
+        clock.advance(SESSION_EPOCH_POLL_MS + 1);
+
+        let cached = cache
+            .lookup("token-hash-one")
+            .await
+            .expect("cached positive entry is served during the outage");
+        assert_eq!(cached.expect("session exists").last_seen_at_ms, START_MS);
+        assert!(
+            cache
+                .lookup("missing-token-hash")
+                .await
+                .expect("cached negative entry is served during the outage")
+                .is_none()
+        );
+        let uncached = cache.lookup("never-seen-token-hash").await;
+        assert!(
+            uncached.is_err(),
+            "an uncached token must fail closed during an outage, got {uncached:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_changed_epoch_after_recovery_clears_the_cached_session() {
+        let (node_a, node_b, directory) = seeded_stores().await;
+        let clock = manual_clock();
+        let cache = SessionCache::with_clock(node_a, clock.clone());
+        cache
+            .lookup("token-hash-one")
+            .await
+            .expect("seed the cache from a healthy control plane")
+            .expect("session exists");
+
+        // Hide only the epoch table: the cached row is served after the poll
+        // is due, while the session lookup itself remains available.
+        let connection = hide_control_tables(&directory, &["session_epoch"]);
+        clock.advance(SESSION_EPOCH_POLL_MS + 1);
+        let stale = cache
+            .lookup("token-hash-one")
+            .await
+            .expect("cached session is served while the epoch read fails")
+            .expect("session exists");
+        assert_eq!(stale.revoked_at_ms, None);
+        assert_eq!(
+            cache.lock_state().epoch_retry_at_ms,
+            clock.now_ms() + SESSION_EPOCH_RETRY_MS,
+            "a failed epoch read sets the retry deadline"
+        );
+
+        connection
+            .execute_batch("ALTER TABLE session_epoch_offline RENAME TO session_epoch;")
+            .expect("restore the epoch table");
+        let revoked_at_ms = START_MS + 2;
+        node_b
+            .revoke_session("session-one", revoked_at_ms)
+            .await
+            .expect("revoke session on node B");
+        clock.advance(SESSION_EPOCH_RETRY_MS - 1);
+        let before_retry = cache
+            .lookup("token-hash-one")
+            .await
+            .expect("cached session is still served before the retry deadline")
+            .expect("session exists");
+        assert_eq!(
+            before_retry.revoked_at_ms, None,
+            "the retry deadline suppresses an immediate control read"
+        );
+        clock.advance(1);
+
+        let recovered = cache
+            .lookup("token-hash-one")
+            .await
+            .expect("recovery reads the changed epoch")
+            .expect("revoked session still exists");
+        assert_eq!(
+            recovered.revoked_at_ms,
+            Some(revoked_at_ms),
+            "the cached pre-revocation row must be cleared when the epoch changes"
         );
     }
 }

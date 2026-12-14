@@ -18,7 +18,8 @@ use tokio::sync::{Mutex, Notify};
 use tower::ServiceExt;
 
 use super::{
-    DRAIN_TIMEOUT, KIND_TASKS, KindRegistry, WORKER_KINDS, WorkDisposition, WorkerFleet,
+    ACCOUNT_LEASE_MS, ACCOUNT_LEASE_RENEW_INTERVAL, DRAIN_TIMEOUT, FleetTimings, KIND_TASKS,
+    KindRegistry, POLL_INTERVAL, WORK_LEASE_MS, WORKER_KINDS, WorkDisposition, WorkerFleet,
     WorkersMode, in_process_loops_enabled, readiness, reconcile_due_schedules,
     validate_startup_mode, workers_enabled,
 };
@@ -219,7 +220,7 @@ async fn worker_fleet_expired_lease_retries_without_duplicate_run_effect() {
     assert_eq!(run_claims.len(), 1);
     assert!(
         control
-            .complete_work_item(&second.id, "worker-b", 1_007)
+            .complete_work_item(&second.id, "worker-b", second.attempts, 1_007)
             .await
             .unwrap()
     );
@@ -351,7 +352,7 @@ async fn worker_fleet_no_workers_serves_and_projects_without_running_work() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         control
-            .queue_depth()
+            .queue_depth(eggui_control::now_ms())
             .await
             .unwrap()
             .iter()
@@ -467,14 +468,15 @@ async fn worker_fleet_drain_finishes_current_item_and_stops_claiming() {
 async fn worker_fleet_readiness_is_not_stalled_by_a_drained_backlog() {
     let (control, _directory) = test_control().await;
     let now = eggui_control::now_ms();
-    let overdue = now - 10 * 60 * 1000;
+    let backlog_overdue = now - 10 * 60 * 1000;
+    let expired_overdue = now - 11 * 60 * 1000;
 
-    let mut leased = work_item("leased-item", "account-1", "node-a", overdue);
+    let mut leased = work_item("leased-item", "account-1", "node-a", expired_overdue);
     leased.state = WorkItemState::Leased;
     leased.lease_owner = Some("worker-a".into());
     leased.lease_until_ms = Some(now + 60_000);
     control.enqueue_work_item(&leased).await.unwrap();
-    let backlog = work_item("backlog-item", "account-2", "node-a", overdue);
+    let backlog = work_item("backlog-item", "account-2", "node-a", backlog_overdue);
     control.enqueue_work_item(&backlog).await.unwrap();
 
     let (snapshot, stalled) = readiness(&control, None, now).await.unwrap();
@@ -487,16 +489,532 @@ async fn worker_fleet_readiness_is_not_stalled_by_a_drained_backlog() {
         .expect("the task kind is reported");
     assert_eq!(tasks.queued, 1);
     assert_eq!(tasks.leased, 1);
+    // The unexpired lease is not due work; only the queued backlog is.
+    assert_eq!(tasks.oldest_due_at_ms, Some(backlog_overdue));
 
     // A lease that ran out is not a claimant: the claim path reclaims the
     // row only for a worker that asks for its kind, so a dead worker's
-    // backlog is a stall again.
+    // expired lease counts as due work and makes the kind stalled. Its due
+    // time is older than the backlog's, proving the expired lease itself is
+    // counted rather than passing only because of the backlog.
     let mut expired = leased.clone();
     expired.lease_until_ms = Some(now - 1);
     control.enqueue_work_item(&expired).await.unwrap();
-    let (_snapshot, stalled) = readiness(&control, None, now).await.unwrap();
+    let (snapshot, stalled) = readiness(&control, None, now).await.unwrap();
     assert!(
         stalled,
         "an expired lease is not a worker claiming the work"
     );
+    let tasks = snapshot
+        .queue_depth
+        .iter()
+        .find(|depth| depth.kind == KIND_TASKS)
+        .expect("the task kind is reported");
+    assert_eq!(
+        tasks.oldest_due_at_ms,
+        Some(expired_overdue),
+        "the expired lease's due time is counted as due work"
+    );
+}
+
+/// H019 gate: a handler that outlives a short work-item lease keeps the lease
+/// by renewal, so a second worker finds nothing to reclaim and it runs once.
+#[tokio::test]
+async fn worker_fleet_long_handler_keeps_its_lease_by_renewal() {
+    let (control, _directory) = test_control().await;
+    register_node(control.clone(), "node-a").await;
+    place_account(&control, "long-account", "node-a").await;
+    let now = eggui_control::now_ms();
+    control
+        .enqueue_work_item(&work_item("long-item", "long-account", "node-a", now))
+        .await
+        .unwrap();
+    let timings = FleetTimings {
+        work_lease_ms: 120,
+        renewal_interval: Duration::from_millis(25),
+        poll_interval: Duration::from_millis(10),
+        ..FleetTimings::default()
+    };
+
+    let first_runs = Arc::new(AtomicUsize::new(0));
+    let second_runs = Arc::new(AtomicUsize::new(0));
+    let first_started = Arc::new(Notify::new());
+    let mut first_registry = KindRegistry::new();
+    let runs = first_runs.clone();
+    let started = first_started.clone();
+    first_registry
+        .register(KIND_TASKS, move |_item| {
+            let runs = runs.clone();
+            let started = started.clone();
+            async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+                started.notify_one();
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                Ok(WorkDisposition::Complete)
+            }
+        })
+        .unwrap();
+    let mut second_registry = KindRegistry::new();
+    let runs = second_runs.clone();
+    second_registry
+        .register(KIND_TASKS, move |_item| {
+            let runs = runs.clone();
+            async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Ok(WorkDisposition::Complete)
+            }
+        })
+        .unwrap();
+
+    let first = Arc::new(
+        WorkerFleet::new_with_timings(
+            control.clone(),
+            "node-a",
+            vec![KIND_TASKS.to_owned()],
+            1,
+            first_registry,
+            timings,
+        )
+        .unwrap(),
+    );
+    let second = Arc::new(
+        WorkerFleet::new_with_timings(
+            control.clone(),
+            "node-a",
+            vec![KIND_TASKS.to_owned()],
+            1,
+            second_registry,
+            timings,
+        )
+        .unwrap(),
+    );
+    first.start().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), first_started.notified())
+        .await
+        .expect("the long handler starts");
+    let claimed = control
+        .list_work_items(&WorkItemFilter {
+            node_id: None,
+            kind: None,
+            account_id: Some("long-account".into()),
+            state: None,
+            limit: None,
+        })
+        .await
+        .unwrap()
+        .pop()
+        .expect("the item exists");
+    assert_eq!(claimed.state, WorkItemState::Leased);
+    assert_eq!(claimed.attempts, 1);
+    let initial_until = claimed.lease_until_ms.expect("a claimed item has a lease");
+    second.start().await.unwrap();
+
+    // Wait well past the 120 ms lease while the 600 ms handler is running.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let live = control
+        .list_work_items(&WorkItemFilter {
+            node_id: None,
+            kind: None,
+            account_id: Some("long-account".into()),
+            state: None,
+            limit: None,
+        })
+        .await
+        .unwrap()
+        .pop()
+        .expect("the item exists");
+    assert_eq!(
+        second_runs.load(Ordering::SeqCst),
+        0,
+        "a second worker reclaimed and ran the item while its handler was live"
+    );
+    assert_eq!(live.state, WorkItemState::Leased);
+    assert_eq!(
+        live.attempts, 1,
+        "a live handler's claim must not be reclaimed"
+    );
+    assert_eq!(live.lease_owner.as_deref(), Some(first.owner_id()));
+    assert!(
+        live.lease_until_ms.expect("a renewed claim has a lease") > initial_until,
+        "the work-item lease must be extended while the handler runs"
+    );
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let rows = control
+                .list_work_items(&WorkItemFilter {
+                    node_id: None,
+                    kind: None,
+                    account_id: Some("long-account".into()),
+                    state: Some(WorkItemState::Done),
+                    limit: None,
+                })
+                .await
+                .unwrap();
+            if rows.iter().any(|item| item.id == "long-item") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the original claim completes the item");
+    let done = control
+        .list_work_items(&WorkItemFilter {
+            node_id: None,
+            kind: None,
+            account_id: Some("long-account".into()),
+            state: None,
+            limit: None,
+        })
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(done.attempts, 1);
+    assert_eq!(first_runs.load(Ordering::SeqCst), 1);
+    assert_eq!(second_runs.load(Ordering::SeqCst), 0);
+    let _ = first.drain().await;
+    let _ = second.drain().await;
+}
+
+/// H019 negative-proof gate: a panicking handler must release its account slot
+/// from the fleet's active set so the next item for that account runs here.
+#[tokio::test]
+async fn worker_fleet_panicking_handler_releases_account_for_next_item() {
+    let (control, _directory) = test_control().await;
+    register_node(control.clone(), "node-a").await;
+    place_account(&control, "panic-account", "node-a").await;
+    let now = eggui_control::now_ms();
+    control
+        .enqueue_work_item(&work_item("panic-first", "panic-account", "node-a", now))
+        .await
+        .unwrap();
+    control
+        .enqueue_work_item(&work_item(
+            "panic-second",
+            "panic-account",
+            "node-a",
+            now + 1,
+        ))
+        .await
+        .unwrap();
+
+    let second_runs = Arc::new(AtomicUsize::new(0));
+    let mut registry = KindRegistry::new();
+    let runs = second_runs.clone();
+    registry
+        .register(KIND_TASKS, move |item| {
+            let runs = runs.clone();
+            async move {
+                if item.id == "panic-first" {
+                    panic!("handler panicked");
+                }
+                runs.fetch_add(1, Ordering::SeqCst);
+                Ok(WorkDisposition::Complete)
+            }
+        })
+        .unwrap();
+    let timings = FleetTimings {
+        work_lease_ms: 1_000,
+        renewal_interval: Duration::from_millis(200),
+        poll_interval: Duration::from_millis(10),
+        ..FleetTimings::default()
+    };
+    let fleet = Arc::new(
+        WorkerFleet::new_with_timings(
+            control.clone(),
+            "node-a",
+            vec![KIND_TASKS.to_owned()],
+            1,
+            registry,
+            timings,
+        )
+        .unwrap(),
+    );
+    fleet.start().await.unwrap();
+    let completed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let rows = control
+                .list_work_items(&WorkItemFilter {
+                    node_id: None,
+                    kind: None,
+                    account_id: Some("panic-account".into()),
+                    state: Some(WorkItemState::Done),
+                    limit: None,
+                })
+                .await
+                .unwrap();
+            if rows.iter().any(|item| item.id == "panic-second") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let _ = fleet.drain().await;
+    assert!(
+        completed.is_ok(),
+        "a panicking handler leaked its account and blocked the next item"
+    );
+    assert_eq!(second_runs.load(Ordering::SeqCst), 1);
+}
+
+/// H019 negative-proof gate: a stale handler whose row was reclaimed cannot
+/// overwrite the newer claim when it writes its disposition.
+#[tokio::test]
+async fn worker_fleet_stale_handler_disposition_after_reclaim_leaves_newer_claim_intact() {
+    let (control, _directory) = test_control().await;
+    register_node(control.clone(), "node-a").await;
+    place_account(&control, "reclaim-account", "node-a").await;
+    let now = eggui_control::now_ms();
+    control
+        .enqueue_work_item(&work_item("reclaim-item", "reclaim-account", "node-a", now))
+        .await
+        .unwrap();
+
+    let fleet_owner: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let reclaimed: Arc<Mutex<Option<WorkItem>>> = Arc::new(Mutex::new(None));
+    let handler_finished = Arc::new(Notify::new());
+    let mut registry = KindRegistry::new();
+    let handler_control = control.clone();
+    let owner = fleet_owner.clone();
+    let reclaimed_slot = reclaimed.clone();
+    let finished = handler_finished.clone();
+    registry
+        .register(KIND_TASKS, move |_item| {
+            let control = handler_control.clone();
+            let owner = owner.clone();
+            let reclaimed_slot = reclaimed_slot.clone();
+            let finished = finished.clone();
+            async move {
+                let owner = owner.lock().await.clone();
+                let future_now = eggui_control::now_ms() + WORK_LEASE_MS + 5_000;
+                let claimed = control
+                    .claim_work_items(
+                        "node-a",
+                        &owner,
+                        &[KIND_TASKS.to_owned()],
+                        1,
+                        future_now,
+                        WORK_LEASE_MS,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(claimed.len(), 1, "the simulated reclaim takes the row");
+                assert_eq!(claimed[0].attempts, 2);
+                *reclaimed_slot.lock().await = Some(claimed[0].clone());
+                finished.notify_one();
+                Ok(WorkDisposition::Complete)
+            }
+        })
+        .unwrap();
+    let fleet = Arc::new(
+        WorkerFleet::new(
+            control.clone(),
+            "node-a",
+            vec![KIND_TASKS.to_owned()],
+            1,
+            registry,
+        )
+        .unwrap(),
+    );
+    *fleet_owner.lock().await = fleet.owner_id().to_owned();
+    fleet.start().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), handler_finished.notified())
+        .await
+        .expect("the handler runs");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let row = control
+        .list_work_items(&WorkItemFilter {
+            node_id: None,
+            kind: None,
+            account_id: Some("reclaim-account".into()),
+            state: None,
+            limit: None,
+        })
+        .await
+        .unwrap()
+        .pop()
+        .expect("the item still exists");
+    let newer = reclaimed
+        .lock()
+        .await
+        .clone()
+        .expect("the simulated reclaim recorded the newer claim");
+    let _ = fleet.drain().await;
+    assert_eq!(
+        row.state,
+        WorkItemState::Leased,
+        "a stale disposition overwrote the newer claim"
+    );
+    assert_eq!(row.attempts, 2);
+    assert_eq!(row.lease_owner, newer.lease_owner);
+    assert_eq!(row.lease_until_ms, newer.lease_until_ms);
+}
+
+/// H019 negative-proof gate: the only item for a kind is an expired lease older
+/// than the stall window, so readiness must report stalled.
+#[tokio::test]
+async fn worker_fleet_readiness_reports_lone_expired_lease_as_stalled() {
+    let (control, _directory) = test_control().await;
+    let now = eggui_control::now_ms();
+    let overdue = now - 10 * 60 * 1000;
+    let mut leased = work_item("lone-expired", "account-1", "node-a", overdue);
+    leased.state = WorkItemState::Leased;
+    leased.lease_owner = Some("dead-worker".into());
+    leased.lease_until_ms = Some(now - 1);
+    leased.attempts = 1;
+    control.enqueue_work_item(&leased).await.unwrap();
+
+    let (snapshot, stalled) = readiness(&control, None, now).await.unwrap();
+    assert!(
+        stalled,
+        "a lone expired leased item older than the stall window must make readiness stalled"
+    );
+    let tasks = snapshot
+        .queue_depth
+        .iter()
+        .find(|depth| depth.kind == KIND_TASKS)
+        .expect("the task kind is reported");
+    assert_eq!(tasks.oldest_due_at_ms, Some(overdue));
+}
+
+/// H019: a lone unexpired lease is draining, not stalled, even when its due
+/// time is older than the stall window.
+#[tokio::test]
+async fn worker_fleet_readiness_does_not_stall_a_lone_unexpired_lease() {
+    let (control, _directory) = test_control().await;
+    let now = eggui_control::now_ms();
+    let overdue = now - 10 * 60 * 1000;
+    let mut leased = work_item("lone-live", "account-1", "node-a", overdue);
+    leased.state = WorkItemState::Leased;
+    leased.lease_owner = Some("live-worker".into());
+    leased.lease_until_ms = Some(now + 60_000);
+    leased.attempts = 1;
+    control.enqueue_work_item(&leased).await.unwrap();
+
+    let (snapshot, stalled) = readiness(&control, None, now).await.unwrap();
+    assert!(!stalled, "an unexpired lease is being drained");
+    let tasks = snapshot
+        .queue_depth
+        .iter()
+        .find(|depth| depth.kind == KIND_TASKS)
+        .expect("the task kind is reported");
+    assert_eq!(tasks.oldest_due_at_ms, None);
+    assert_eq!(tasks.leased, 1);
+}
+
+/// H019 gate: a stale handler's failed disposition must not overwrite the
+/// newer claim with the old unconditional enqueue upsert.
+#[tokio::test]
+async fn worker_fleet_stale_fail_disposition_does_not_overwrite_newer_claim() {
+    let (control, _directory) = test_control().await;
+    register_node(control.clone(), "node-a").await;
+    place_account(&control, "fail-reclaim-account", "node-a").await;
+    let now = eggui_control::now_ms();
+    control
+        .enqueue_work_item(&work_item(
+            "fail-reclaim-item",
+            "fail-reclaim-account",
+            "node-a",
+            now,
+        ))
+        .await
+        .unwrap();
+
+    let reclaimed: Arc<Mutex<Option<WorkItem>>> = Arc::new(Mutex::new(None));
+    let handler_finished = Arc::new(Notify::new());
+    let mut registry = KindRegistry::new();
+    let handler_control = control.clone();
+    let reclaimed_slot = reclaimed.clone();
+    let finished = handler_finished.clone();
+    registry
+        .register(KIND_TASKS, move |_item| {
+            let control = handler_control.clone();
+            let reclaimed_slot = reclaimed_slot.clone();
+            let finished = finished.clone();
+            async move {
+                let future_now = eggui_control::now_ms() + WORK_LEASE_MS + 5_000;
+                let claimed = control
+                    .claim_work_items(
+                        "node-a",
+                        "new-worker",
+                        &[KIND_TASKS.to_owned()],
+                        1,
+                        future_now,
+                        WORK_LEASE_MS,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(claimed.len(), 1, "the simulated reclaim takes the row");
+                assert_eq!(claimed[0].attempts, 2);
+                *reclaimed_slot.lock().await = Some(claimed[0].clone());
+                finished.notify_one();
+                Ok(WorkDisposition::Fail {
+                    error: "stale failure".into(),
+                    retry_at_ms: future_now + 123_456,
+                })
+            }
+        })
+        .unwrap();
+    let fleet = Arc::new(
+        WorkerFleet::new(
+            control.clone(),
+            "node-a",
+            vec![KIND_TASKS.to_owned()],
+            1,
+            registry,
+        )
+        .unwrap(),
+    );
+    fleet.start().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), handler_finished.notified())
+        .await
+        .expect("the handler runs");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let row = control
+        .list_work_items(&WorkItemFilter {
+            node_id: None,
+            kind: None,
+            account_id: Some("fail-reclaim-account".into()),
+            state: None,
+            limit: None,
+        })
+        .await
+        .unwrap()
+        .pop()
+        .expect("the item still exists");
+    let newer = reclaimed
+        .lock()
+        .await
+        .clone()
+        .expect("the simulated reclaim recorded the newer claim");
+    let _ = fleet.drain().await;
+    assert_eq!(
+        row.state,
+        WorkItemState::Leased,
+        "a stale fail disposition overwrote the newer claim"
+    );
+    assert_eq!(row.attempts, 2);
+    assert_eq!(row.lease_owner, newer.lease_owner);
+    assert_eq!(row.lease_until_ms, newer.lease_until_ms);
+    assert_eq!(row.due_at_ms, newer.due_at_ms);
+    assert_eq!(row.last_error, None);
+}
+
+#[test]
+fn worker_fleet_default_timings_keep_production_values() {
+    let timings = FleetTimings::default();
+    assert_eq!(timings.work_lease_ms, WORK_LEASE_MS);
+    assert_eq!(timings.account_lease_ms, ACCOUNT_LEASE_MS);
+    assert_eq!(timings.poll_interval, POLL_INTERVAL);
+    assert_eq!(timings.renewal_interval, ACCOUNT_LEASE_RENEW_INTERVAL);
+    assert_eq!(timings.drain_timeout, DRAIN_TIMEOUT);
+    assert_eq!(WORK_LEASE_MS, 60_000);
+    assert_eq!(ACCOUNT_LEASE_MS, 60_000);
+    assert_eq!(POLL_INTERVAL, Duration::from_secs(1));
+    assert_eq!(ACCOUNT_LEASE_RENEW_INTERVAL, Duration::from_secs(15));
 }

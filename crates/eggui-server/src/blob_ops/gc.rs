@@ -14,11 +14,17 @@ pub struct DeleteObjectReport {
     pub failure: Option<String>,
 }
 
-async fn hash_is_referenced(
+/// Count the content attachment rows naming one SHA and whether any of them
+/// is still referenced by a message, Library row or page.
+///
+/// H020: the content database is authoritative. Duplicate bytes are content
+/// addressed to one object, so a SHA still named by any attachment row must
+/// keep its object even when that row is not yet linked to a message.
+async fn attachment_reference_status(
     control: &ControlStore,
     account_id: &str,
     sha256: &str,
-) -> Result<bool, String> {
+) -> Result<(usize, bool), String> {
     let account = control
         .account_by_id(account_id)
         .await
@@ -33,6 +39,13 @@ async fn hash_is_referenced(
     let content = Store::open(database)
         .await
         .map_err(|error| format!("cannot open account {account_id} content database: {error}"))?;
+    let attachment_rows = content
+        .attachment_count_by_sha(sha256.to_owned())
+        .await
+        .map_err(|error| format!("cannot count account {account_id} attachments: {error}"))?;
+    if attachment_rows == 0 {
+        return Ok((0, false));
+    }
     let attachment_ids = content
         .attachment_ids()
         .await
@@ -48,10 +61,10 @@ async fn hash_is_referenced(
                 .await
                 .map_err(|error| format!("cannot check account {account_id} references: {error}"))?
         {
-            return Ok(true);
+            return Ok((attachment_rows, true));
         }
     }
-    Ok(false)
+    Ok((attachment_rows, false))
 }
 
 /// Delete one unreferenced object and its control-plane row.
@@ -64,13 +77,15 @@ pub async fn delete_object(
     account_id: &str,
     sha256: &str,
 ) -> Result<DeleteObjectReport, String> {
-    let rows = control
+    // Keep the control read as the first check so an unreadable catalogue
+    // refuses deletion before any object is removed.
+    let _objects = control
         .list_attachment_objects(account_id)
         .await
         .map_err(|error| error.to_string())?;
-    if rows.iter().filter(|row| row.sha256 == sha256).count() > 1
-        || hash_is_referenced(control, account_id, sha256).await?
-    {
+    let (attachment_rows, referenced) =
+        attachment_reference_status(control, account_id, sha256).await?;
+    if attachment_rows > 0 || referenced {
         return Ok(DeleteObjectReport {
             object_deleted: false,
             row_deleted: false,

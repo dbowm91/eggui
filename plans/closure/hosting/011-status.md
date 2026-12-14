@@ -1,10 +1,24 @@
 # H011 — implementation status: the shared control plane is closed
 
-Status: **closed**, 2026-12-12. All eight acceptance items are now proved
+Status: **closed**, 2026-12-12 (reconciled 2026-12-14 by [H018](018-status.md) and
+[H021](021-status.md)). All eight acceptance items are now proved
 as written, four of them by proofs that did not exist when this record was
 first written: one shared contract suite run against both backends, a
 cross-process revocation bound, a killed process lease that expires, and a
 provider secret checked against a real dump.
+
+**Corrective follow-up (2026-12-14).** The H011–H017 audit found that the real
+cutover measured below covered only the twelve schema-6 tables and that session
+caching and rate accounting diverged from the plan: a control outage broke
+cached sessions within five seconds, and a proxied request charged the account
+budget twice. [H018](018-status.md) makes the cutover, receipt and rollback check
+cover all eighteen tables at schema 9 and fail closed when the declared list and
+the schema disagree, correcting item 5 and the real-cutover evidence.
+[H021](021-status.md) restores the fail-open-for-existing-sessions invariant and
+the single account charge through the router, correcting the implementation
+behind items 2 and 3 without changing the revocation bound or the shared-suite
+results. H011 remains **closed** with both corrective records as discharged
+conditions.
 
 The shared suite found a defect on its way: a fresh Postgres control plane
 carried no roles at all, so every account lookup — which joins the role
@@ -55,7 +69,10 @@ account's own database, so the pending claim and the day's total cannot
 disagree.
 
 **8. Cutover, readiness and doctor**: `eggui control migrate --to postgres
-[--dsn DSN] [--flip]` copies every table in one transaction, verifies a row count
+[--dsn DSN] [--flip]` copies every table in one transaction (as corrected by
+[H018](018-status.md): the original implementation copied only the twelve schema-6
+tables; the cutover, receipt and rollback check now cover all eighteen tables at
+schema 9), verifies a row count
 and content fingerprint per table, writes a receipt, and only then writes
 `control.env`; `eggui control rollback-check` verifies a retained source against
 its receipt. `readyz` reports the backend and the round trip; `doctor` opens the
@@ -149,7 +166,8 @@ provider's non-secret name; it did not carry the key.
 
 A server was started on a fresh data directory, stopped, and moved with `eggui
 control migrate --to postgres --dsn postgres://localhost/eggui_h011_probe --flip`.
-The copy reported twelve tables; the target held `roles` 2, `accounts` 1,
+That measurement was schema 6, before H012–H014 added six tables; H018 corrects
+the coverage gap it exposed. The copy reported twelve tables; the target held `roles` 2, `accounts` 1,
 `account_schedule` 6, `server_settings` 1, `session_epoch` 1 and `rate_buckets`
 1, matching the SQLite source, and the receipt and `control.env` were both mode
 0600. A second run exited 1 with `target_not_empty`. Restarting the server on the
@@ -180,10 +198,30 @@ unit test fails on an edited row.
 | 2 | A session revoked on one process is refused by a second within 30 s | **proved**: 5,113 ms, two operating system processes, the production gate |
 | 3 | A rate limit set to a low value is shared by two processes; neither exceeds it | **proved**: two processes, 3 requests total from a budget of 3 |
 | 4 | A killed process's SSE lease expires and is reusable within 30 s | **proved**: SIGKILLed holder, slot reusable 29,995 ms later |
-| 5 | Cutover on a 10-account fixture preserves every row; rollback restores | **proved** for the fixture's per-table fingerprint, and measured again on a real 12-table cutover |
+| 5 | Cutover on a 10-account fixture preserves every row; rollback restores | **proved** for the fixture's per-table fingerprint, and measured again on a real cutover (the 2026-12-12 measurement was a 12-table schema-6 cutover; [H018](018-status.md) re-proves the copy, receipt and rollback at schema 9 with all eighteen tables and fails closed on an incomplete list or receipt) |
 | 6 | Provider secrets are absent from every Postgres table and every dump | **proved**: 13 tables and 21 cells scanned, 19,876-byte dump inspected, no match |
 | 7 | `readyz` reports the backend and round trip; unreachable returns 503 | **proved**, by the cutover and by the doctor's failing run |
 | 8 | The SQLite single-host path still works | **proved**: the SQLite contract runner and the 1338-test server suite, and the default backend is still SQLite |
+
+## H021 corrective reconciliation
+
+**Session-cache outage.** `SessionCache::lookup` refreshed the shared epoch every five
+seconds and propagated a failed `session_epoch` read with `?` before consulting the
+cached row. A control-plane outage therefore failed every cached session within five
+seconds instead of serving it until the 30-second TTL; the
+"fail-open-for-existing-sessions" invariant in §4 was not met. H021
+([closure record](021-status.md)) adds an epoch retry deadline, backs the epoch poll
+off during an outage and serves an unexpired cached positive entry through epoch or
+session read failures; a cached negative stays unauthenticated, and uncached or
+expired tokens fail closed. Revocation remains bounded by the 30-second TTL.
+
+**Through-router rate charge.** The router and the node's session gate both called
+`check_account_request`, so one proxied request consumed two tokens and an account
+with burst N was refused after about N/2 requests. H021 removes the router's account
+check; the address budget remains enforced once at the router and the account budget
+once at the node's session gate, for direct and proxied requests alike. The
+shared-limit proof (two processes sharing one budget) and the cross-process
+revocation proof stand unchanged.
 
 ## Divergences from the plan
 

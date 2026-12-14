@@ -524,9 +524,14 @@ async fn a_scheduler_written_bundle_restores_through_the_import_path() {
     // The bundle restores into a second directory through the existing
     // import path, with no scheduler-specific code.
     let restore_dir = tempfile::tempdir().expect("a second data directory");
-    let report = account_move::import_account(&bundles[0], restore_dir.path(), "acct-a")
-        .await
-        .expect("the scheduler's bundle restores");
+    let report = account_move::import_account(
+        &bundles[0],
+        restore_dir.path(),
+        "acct-a",
+        account_move::ImportAttachmentVerification::Unavailable,
+    )
+    .await
+    .expect("the scheduler's bundle restores");
     assert_eq!(report.account_id, "acct-a");
     assert!(report.files > 0);
     let restored = restore_dir.path().join("accounts").join("acct-a");

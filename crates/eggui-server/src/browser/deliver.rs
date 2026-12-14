@@ -116,7 +116,7 @@ pub(crate) async fn deliver_file(
         .await
         .is_err()
     {
-        let _ = state.attachments.delete(&attachment_id).await;
+        let _ = state.attachments.delete_record(&record).await;
         return Err(DeliveryError::storage());
     }
     let library_kind = eggui_store::library_kind_for(&record.media_type, &record.name);
@@ -132,11 +132,7 @@ pub(crate) async fn deliver_file(
     {
         Ok(asset) => asset,
         Err(()) => {
-            let _ = state
-                .store
-                .unregister_attachment(attachment_id.clone())
-                .await;
-            let _ = state.attachments.delete(&attachment_id).await;
+            crate::rollback_registered_attachment(state, &record).await;
             return Err(DeliveryError::storage());
         }
     };
@@ -191,7 +187,7 @@ pub(crate) async fn deliver_download(
         .await
         .is_err()
     {
-        let _ = state.attachments.delete(&attachment_id).await;
+        let _ = state.attachments.delete_record(&record).await;
         return Err(DeliveryError::storage());
     }
     let library_kind = eggui_store::library_kind_for(&record.media_type, &record.name);
@@ -207,11 +203,7 @@ pub(crate) async fn deliver_download(
     {
         Ok(asset) => asset,
         Err(()) => {
-            let _ = state
-                .store
-                .unregister_attachment(attachment_id.clone())
-                .await;
-            let _ = state.attachments.delete(&attachment_id).await;
+            crate::rollback_registered_attachment(state, &record).await;
             return Err(DeliveryError::storage());
         }
     };

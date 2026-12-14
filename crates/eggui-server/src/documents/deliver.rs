@@ -102,7 +102,7 @@ pub async fn deliver(
         .await
         .is_err()
     {
-        let _ = state.attachments.delete(&attachment_id).await;
+        let _ = state.attachments.delete_record(&record).await;
         return Err(DocumentError::new(
             "document_write_failed",
             "The document attachment row could not be recorded.",
@@ -124,11 +124,7 @@ pub async fn deliver(
             // No message or Library reference exists yet, so the store
             // accepts the removal. A failure here leaves only an orphan
             // for the existing startup reconciliation.
-            let _ = state
-                .store
-                .unregister_attachment(attachment_id.clone())
-                .await;
-            let _ = state.attachments.delete(&attachment_id).await;
+            crate::rollback_registered_attachment(state, &record).await;
             return Err(DocumentError::new(
                 "document_write_failed",
                 "The document could not be captured to the Library.",

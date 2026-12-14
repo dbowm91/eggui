@@ -1,6 +1,7 @@
 # H016 — implementation status: scheduled per-account backups and the RPO drill are closed
 
-Status: **closed**, 2026-12-14. Implementation commit: `9345198`. Every acceptance
+Status: **closed**, 2026-12-14 (reconciled 2026-12-14 by [H019](019-status.md)).
+Implementation commit: `9345198`. Every acceptance
 item is proved by a gate that runs the shipped code; the drill ran against a real
 account on a real node and restored a real bundle into a second directory. The control-plane schema did not move: the
 interval rides the existing server-settings table, so no migration and no content
@@ -126,11 +127,15 @@ that backlog as a stall from the first second of the sweep and stayed 503 until 
 drained, for as long as 73 minutes on 256 drill-sized accounts. The rule now judges
 each kind: a kind whose oldest due item is more than five minutes overdue **and that
 holds no unexpired lease** is stalled. A kind a worker is draining is progress
-rather than a stall, and a kind whose worker died still turns readiness red once
-its last lease expires: the claim path reclaims an expired item only for a worker
+rather than a stall. H016 intended a kind whose worker died to turn readiness red
+once its last lease expired, but the implementation's `queue_depth` counted only
+queued rows, so a dead worker holding the kind's only item stayed green;
+[H019](019-status.md) fixes `queue_depth` to count expired leased rows as due work,
+adds a lone-expired-lease gate, and updates
+`worker_fleet_readiness_is_not_stalled_by_a_drained_backlog` to assert the expired
+lease's due time. The claim path still reclaims an expired item only for a worker
 that asks for its kind, so counting the stale rows as a drain would hide the stall
-readiness exists to report. `worker_fleet_readiness_is_not_stalled_by_a_drained_backlog`
-fails when the lease is counted without its expiry.
+readiness exists to report.
 
 Three smaller findings are follow-on here, and the recommendation above is
 conditional on them:
@@ -237,11 +242,22 @@ and the restore does not.
 
 | # | Acceptance item | State |
 | --- | --- | --- |
-| 1 | An administrator sets an interval for an account and reads it back; an account with no interval reports the 24-hour default. | **Met**: `backup_interval.rs` holds the route handlers, the default, the refusal above the maximum and the clamping, with eight unit tests, and the route contract and permission entries ship with it. Proved live against the shipped server: an account with no interval reported 86,400,000 ms with the source `default`, a `PUT` of 3,600,000 ms was accepted and read back, and a `PUT` of 172,800,000 ms was refused with HTTP 400 and the code `backup_interval_too_long`, naming the accepted 24-hour value; the refusal left the stored interval unchanged. |
+| 1 | An administrator sets an interval for an account and reads it back; an account with no interval reports the 24-hour default. | **Met**: `backup_interval.rs` holds the route handlers, the default, the refusal above the maximum and the default fallback for an out-of-range stored value (originally described as clamping; corrected by H017), with eight unit tests, and the route contract and permission entries ship with it. Proved live against the shipped server: an account with no interval reported 86,400,000 ms with the source `default`, a `PUT` of 3,600,000 ms was accepted and read back, and a `PUT` of 172,800,000 ms was refused with HTTP 400 and the code `backup_interval_too_long`, naming the accepted 24-hour value; the refusal left the stored interval unchanged. |
 | 2 | The scheduled job writes that account's bundle on the interval and the freshness time moves with it; a failed backup moves neither the bundle nor the time. | **Met**: the drill ran the shipped `eggui worker --kinds backup` against a live node and it wrote the bundle and moved the freshness record; the queue item was re-armed one interval later. A failure returns a disposition that records the reason and re-arms the item a full interval later, and the freshness time moves only after the bundle is written and verified. |
 | 3 | The report marks an account stale against its own interval, and readiness carries the stale count. | **Met**: `freshness_report` judges each account against its own interval, the admin view shows that interval beside the last backup, and readiness carries `stale_backup_accounts`. |
 | 4 | A real drill restores a real bundle into a second directory and states the measured RPO, the measured RTO and the exact loss. | **Met**: the drill above restored a 1-GiB bundle into a second directory with the server stopped and states all three. |
 | 5 | No content schema change and no bundle format change, and the existing import path restores a scheduler-written bundle. | **Met**: the control-plane schema stayed at 9 and the content schema was untouched; the drill's restore used the unchanged `eggui account import` path on a bundle the scheduler wrote. |
+
+## H019 corrective reconciliation
+
+The drill's 68.7-second scheduled backup outlived the fleet's 60-second work-item
+lease. Only the account lease was renewed, so another poll could reclaim the item
+and reject the stale handler's completion. [H019](019-status.md) renews the
+work-item lease alongside the account lease, fences dispositions on the claimed
+`attempts`, replaces the unconditional `Fail` re-arm with a conditional one,
+releases an account on a panicking handler, and makes readiness count expired
+leased rows. No backup interval, handler outcome or bundle format changed, so the
+measured RPO and RTO above stand.
 
 ## Gates
 
@@ -313,3 +329,7 @@ Everything else in this plan is done. The measured RPO and RTO above are the
 baseline a later scale line can compare against; a shared-volume or second-host
 restore, and a drill against high-entropy content, are the measurements the limits
 above name and are not claimed here.
+
+## Recommendation
+
+**closed**, with the H019 corrective discharged; see [H019](019-status.md).

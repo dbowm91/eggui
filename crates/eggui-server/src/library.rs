@@ -252,8 +252,14 @@ pub(crate) async fn purge_asset(state: AppState, AxumPath(id): AxumPath<String>)
                     .previews
                     .revoke_attachments(std::slice::from_ref(attachment_id));
             }
-            if let Some(attachment_id) = purged.attachment_id {
-                let _ = state.attachments.delete(&attachment_id).await;
+            // H020: the purge outcome carries the attachment metadata
+            // captured inside the transaction, so the bucket object and its
+            // catalogue row are removed by SHA rather than looked up after
+            // the content row is already gone.
+            if let Some(meta) = &purged.attachment_meta
+                && let Err(error) = state.attachments.delete_meta(meta).await
+            {
+                return error.into_response();
             }
             Json(json!({
                 "purged": true,
@@ -286,12 +292,14 @@ pub(crate) async fn empty_trash(state: AppState) -> Response {
             // An empty-trash batch reports attachment ids, not Library asset
             // ids, so drop every grant; a preview is cheap to re-mint.
             state.previews.revoke_all();
-            delete_blobs(&state, &batch).await;
-            Json(json!({
-                "purged": batch.purged,
-                "freed_bytes": batch.freed_bytes,
-            }))
-            .into_response()
+            match delete_blobs(&state, &batch).await {
+                Ok(()) => Json(json!({
+                    "purged": batch.purged,
+                    "freed_bytes": batch.freed_bytes,
+                }))
+                .into_response(),
+                Err(error) => error.into_response(),
+            }
         }
         Err(_) => store_error(),
     }
@@ -304,11 +312,29 @@ pub(crate) async fn storage(state: AppState) -> Response {
     }
 }
 
-async fn delete_blobs(state: &AppState, batch: &PurgedLibraryBatch) {
-    for attachment_id in &batch.attachment_ids {
-        // A failed delete leaves an orphan file for the startup reconcile; the
-        // database reference is already gone, never the other way around.
-        let _ = state.attachments.delete(attachment_id).await;
+async fn delete_blobs(
+    state: &AppState,
+    batch: &PurgedLibraryBatch,
+) -> Result<(), crate::AttachmentDeleteError> {
+    let mut failure = None;
+    for meta in &batch.attachment_metas {
+        // H020: delete by the metadata captured in the purge transaction.
+        // The database reference is already gone; a failed object delete
+        // keeps the catalogue row for doctor/GC retry and is reported.
+        if let Err(error) = state.attachments.delete_meta(meta).await {
+            tracing::warn!(
+                attachment_id = %meta.id,
+                sha256 = %meta.sha256,
+                "A purged Library attachment object could not be deleted."
+            );
+            if failure.is_none() {
+                failure = Some(error);
+            }
+        }
+    }
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
 }
 
@@ -434,7 +460,11 @@ async fn purge_expired(state: &AppState) {
                 "Library trash retention purged expired assets"
             );
         }
-        delete_blobs(state, &batch).await;
+        if delete_blobs(state, &batch).await.is_err() {
+            tracing::warn!(
+                "A Library retention attachment object could not be deleted; its catalogue row is kept for retry."
+            );
+        }
     }
 }
 

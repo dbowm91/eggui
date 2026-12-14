@@ -7,7 +7,7 @@
 //! target for one release.
 
 use std::{
-    collections::{BTreeMap, hash_map::DefaultHasher},
+    collections::{BTreeMap, BTreeSet, hash_map::DefaultHasher},
     fs::{self, File, OpenOptions},
     hash::{Hash, Hasher},
     io::Write,
@@ -154,6 +154,74 @@ const TABLES: &[TableSpec] = &[
         columns: &["account_id", "node_id", "count", "expires_at_ms"],
         order_by: "account_id, node_id",
     },
+    TableSpec {
+        name: "nodes",
+        columns: &[
+            "node_id",
+            "endpoint",
+            "node_role",
+            "generation",
+            "capacity_runtimes",
+            "capacity_streams",
+            "open_runtimes",
+            "active_streams",
+            "state",
+            "heartbeat_at_ms",
+            "release",
+        ],
+        order_by: "node_id",
+    },
+    TableSpec {
+        name: "account_placement",
+        columns: &[
+            "account_id",
+            "node_id",
+            "generation",
+            "state",
+            "updated_at_ms",
+        ],
+        order_by: "account_id",
+    },
+    TableSpec {
+        name: "account_move",
+        columns: &[
+            "account_id",
+            "from_node",
+            "to_node",
+            "state",
+            "started_at_ms",
+            "verified_at_ms",
+        ],
+        order_by: "account_id",
+    },
+    TableSpec {
+        name: "work_items",
+        columns: &[
+            "id",
+            "kind",
+            "account_id",
+            "node_id",
+            "due_at_ms",
+            "state",
+            "attempts",
+            "lease_owner",
+            "lease_until_ms",
+            "payload_json",
+            "last_error",
+            "updated_at_ms",
+        ],
+        order_by: "id",
+    },
+    TableSpec {
+        name: "account_lease",
+        columns: &["account_id", "owner", "until_ms"],
+        order_by: "account_id",
+    },
+    TableSpec {
+        name: "attachment_objects",
+        columns: &["account_id", "sha256", "bytes", "backend", "created_at_ms"],
+        order_by: "account_id, sha256",
+    },
 ];
 
 #[derive(Clone, Copy)]
@@ -161,6 +229,130 @@ struct TableSpec {
     name: &'static str,
     columns: &'static [&'static str],
     order_by: &'static str,
+}
+
+fn declared_table_names() -> BTreeSet<String> {
+    TABLES.iter().map(|table| table.name.to_owned()).collect()
+}
+
+fn verify_source_tables_cover_schema(connection: &Connection) -> Result<(), ControlError> {
+    let mut statement = connection.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    )?;
+    let actual = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<BTreeSet<String>, _>>()?;
+    let declared = declared_table_names();
+    let missing_from_list: Vec<String> = actual
+        .iter()
+        .filter(|name| !declared.contains(*name))
+        .cloned()
+        .collect();
+    let missing_from_schema: Vec<String> = declared
+        .iter()
+        .filter(|name| !actual.contains(*name))
+        .cloned()
+        .collect();
+    if missing_from_list.is_empty() && missing_from_schema.is_empty() {
+        Ok(())
+    } else {
+        Err(ControlError(format!(
+            "cutover_schema_mismatch: the SQLite control schema does not match the copy table list; tables missing from the copy list: {missing_from_list:?}; copy-list tables missing from the schema: {missing_from_schema:?}"
+        )))
+    }
+}
+
+fn verify_source_schema_file(source_path: &Path) -> Result<(), ControlError> {
+    let canonical_path = fs::canonicalize(source_path)
+        .map_err(|error| ControlError(format!("control_source_unreadable: {error}")))?;
+    let connection = Connection::open_with_flags(
+        &canonical_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    verify_source_tables_cover_schema(&connection)
+}
+
+fn verify_receipt_coverage(receipt: &MigrationReceipt) -> Result<(), ControlError> {
+    let declared = declared_table_names();
+    let receipt_tables: BTreeSet<String> = receipt.tables.keys().cloned().collect();
+    let receipt_rows: BTreeSet<String> = receipt.copied_rows.keys().cloned().collect();
+    let missing_tables: Vec<String> = declared
+        .iter()
+        .filter(|name| !receipt_tables.contains(*name))
+        .cloned()
+        .collect();
+    let extra_tables: Vec<String> = receipt_tables
+        .iter()
+        .filter(|name| !declared.contains(*name))
+        .cloned()
+        .collect();
+    let missing_copied_rows: Vec<String> = declared
+        .iter()
+        .filter(|name| !receipt_rows.contains(*name))
+        .cloned()
+        .collect();
+    let extra_copied_rows: Vec<String> = receipt_rows
+        .iter()
+        .filter(|name| !declared.contains(*name))
+        .cloned()
+        .collect();
+    if missing_tables.is_empty()
+        && extra_tables.is_empty()
+        && missing_copied_rows.is_empty()
+        && extra_copied_rows.is_empty()
+    {
+        Ok(())
+    } else {
+        Err(ControlError(format!(
+            "control_receipt_incomplete: the migration receipt does not cover the current control schema; missing tables: {missing_tables:?}; extra tables: {extra_tables:?}; missing copied_rows: {missing_copied_rows:?}; extra copied_rows: {extra_copied_rows:?}"
+        )))
+    }
+}
+
+fn verify_receipt_inputs(
+    snapshot: &SourceSnapshot,
+    report: &eggui_control::CutoverReport,
+) -> Result<(), ControlError> {
+    let declared = declared_table_names();
+    let snapshot_tables: BTreeSet<String> = snapshot.tables.keys().cloned().collect();
+    let report_tables: BTreeSet<String> = report
+        .tables
+        .iter()
+        .map(|table| table.table.clone())
+        .collect();
+    let snapshot_missing: Vec<String> = declared
+        .iter()
+        .filter(|name| !snapshot_tables.contains(*name))
+        .cloned()
+        .collect();
+    let snapshot_extra: Vec<String> = snapshot_tables
+        .iter()
+        .filter(|name| !declared.contains(*name))
+        .cloned()
+        .collect();
+    let report_missing: Vec<String> = declared
+        .iter()
+        .filter(|name| !report_tables.contains(*name))
+        .cloned()
+        .collect();
+    let report_extra: Vec<String> = report_tables
+        .iter()
+        .filter(|name| !declared.contains(*name))
+        .cloned()
+        .collect();
+    let duplicate_report_tables = report.tables.len() != report_tables.len();
+    if snapshot_missing.is_empty()
+        && snapshot_extra.is_empty()
+        && report_missing.is_empty()
+        && report_extra.is_empty()
+        && !duplicate_report_tables
+    {
+        Ok(())
+    } else {
+        Err(ControlError(format!(
+            "cutover_schema_mismatch: migration receipt inputs do not cover the current control schema; snapshot missing tables: {snapshot_missing:?}; snapshot extra tables: {snapshot_extra:?}; copy report missing tables: {report_missing:?}; copy report extra tables: {report_extra:?}; copy report has duplicate tables: {duplicate_report_tables}"
+        )))
+    }
 }
 
 /// A 64-bit content fingerprint, not a cryptographic digest or a detector of
@@ -286,6 +478,7 @@ pub fn rollback_check(
             receipt_path.display()
         ))
     })?;
+    verify_receipt_coverage(&receipt)?;
     let source_path = PathBuf::from(&receipt.source_path);
     let current = match source_snapshot(&source_path) {
         Ok(snapshot) => snapshot,
@@ -295,10 +488,26 @@ pub fn rollback_check(
             ));
         }
     };
+    let mut changed_tables: BTreeSet<&str> = BTreeSet::new();
+    for name in current.tables.keys() {
+        if receipt.tables.get(name) != current.tables.get(name) {
+            changed_tables.insert(name.as_str());
+        }
+    }
+    for name in receipt.tables.keys() {
+        if !current.tables.contains_key(name) {
+            changed_tables.insert(name.as_str());
+        }
+    }
+    if !changed_tables.is_empty() {
+        return Err(ControlError(format!(
+            "rollback_source_changed: the retained SQLite control file changed table(s): {}.",
+            changed_tables.into_iter().collect::<Vec<_>>().join(", ")
+        )));
+    }
     if current.source_byte_length != receipt.source_byte_length
         || current.source_mtime_unix_ms != receipt.source_mtime_unix_ms
         || current.pragma_user_version != receipt.pragma_user_version
-        || current.tables != receipt.tables
     {
         return Err(ControlError(
             "rollback_source_changed: the retained SQLite control file no longer matches its migration receipt.".into(),
@@ -331,6 +540,8 @@ async fn plan_source(source_path: &Path) -> Result<SourceSnapshot, ControlError>
         )));
     }
     drop(source);
+    // Refuse an unlisted or missing base table before fingerprinting any row.
+    verify_source_schema_file(source_path)?;
     let snapshot = source_snapshot(source_path)?;
     if snapshot.pragma_user_version != CONTROL_SCHEMA_VERSION {
         return Err(ControlError(format!(
@@ -353,6 +564,7 @@ fn source_snapshot(source_path: &Path) -> Result<SourceSnapshot, ControlError> {
         &canonical_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    verify_source_tables_cover_schema(&connection)?;
     let pragma_user_version =
         connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     let mut tables = BTreeMap::new();
@@ -451,6 +663,7 @@ fn write_receipt(
     target_dsn: &str,
     report: &eggui_control::CutoverReport,
 ) -> Result<PathBuf, ControlError> {
+    verify_receipt_inputs(snapshot, report)?;
     let timestamp_unix_ms = now_unix_ms()?;
     let copied_rows = report
         .tables
@@ -876,5 +1089,339 @@ mod tests {
             .await
             .expect_err("a live server lock must refuse the cutover");
         assert!(error.to_string().contains("data_dir_in_use"));
+    }
+
+    fn schema_9_fixture() -> tempfile::TempDir {
+        let directory = ten_account_fixture();
+        let source = directory.path().join("data/control.sqlite3");
+        let connection = Connection::open(&source).expect("the fixture database reopens");
+        connection
+            .execute_batch(
+                "INSERT INTO account_schedule(account_id, kind, next_at_ms, lease_owner, lease_until_ms, updated_at_ms) VALUES('account-00', 'tasks', 1700000000000, NULL, NULL, 1700000000000);
+                 INSERT INTO rate_buckets(key, refilled_at_ms, tokens_milli, updated_at_ms) VALUES('fixture-bucket', 1700000000000, 1000, 1700000000000);
+                 INSERT INTO stream_leases(account_id, node_id, count, expires_at_ms) VALUES('account-00', 'fixture-node', 1, 1700000060000);
+                 INSERT INTO nodes(node_id, endpoint, node_role, generation, capacity_runtimes, capacity_streams, open_runtimes, active_streams, state, heartbeat_at_ms, release) VALUES('fixture-node', 'http://127.0.0.1:8080/fixture-node', 'content', 1, 32, 16, 1, 1, 'ready', 1700000000000, 'fixture');
+                 INSERT INTO account_placement(account_id, node_id, generation, state, updated_at_ms) VALUES('account-00', 'fixture-node', 1, 'ready', 1700000000000);
+                 INSERT INTO account_move(account_id, from_node, to_node, state, started_at_ms, verified_at_ms) VALUES('account-00', 'fixture-node-zero', 'fixture-node', 'moving', 1700000000000, NULL);
+                 INSERT INTO work_items(id, kind, account_id, node_id, due_at_ms, state, attempts, lease_owner, lease_until_ms, payload_json, last_error, updated_at_ms) VALUES('fixture-work-item', 'memory.refresh', 'account-00', 'fixture-node', 1700000000000, 'queued', 0, NULL, NULL, NULL, NULL, 1700000000000);
+                 INSERT INTO account_lease(account_id, owner, until_ms) VALUES('account-00', 'fixture-owner', 1700000060000);
+                 INSERT INTO attachment_objects(account_id, sha256, bytes, backend, created_at_ms) VALUES('account-00', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1234, 'local', 1700000000000);",
+            )
+            .expect("the schema-9 fixture rows are inserted");
+        directory
+    }
+
+    fn sqlite_base_tables(path: &Path) -> Vec<String> {
+        let connection = Connection::open(path).expect("the fixture database opens");
+        let mut statement = connection
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .expect("sqlite_master is readable");
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("schema tables are queryable")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("schema tables are readable")
+    }
+
+    fn sqlite_row_counts(path: &Path, tables: &[String]) -> BTreeMap<String, u64> {
+        let connection = Connection::open(path).expect("the fixture database opens");
+        tables
+            .iter()
+            .map(|table| {
+                let count: i64 = connection
+                    .query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |row| {
+                        row.get(0)
+                    })
+                    .expect("the schema table is countable");
+                (table.clone(), count as u64)
+            })
+            .collect()
+    }
+
+    fn write_snapshot_receipt(data_dir: &Path, snapshot: &SourceSnapshot) -> PathBuf {
+        let report = eggui_control::CutoverReport {
+            tables: snapshot
+                .tables
+                .iter()
+                .map(|(table, fingerprint)| eggui_control::TableFingerprint {
+                    table: table.clone(),
+                    rows: fingerprint.row_count as i64,
+                    hash: 0,
+                })
+                .collect(),
+        };
+        write_receipt(
+            data_dir,
+            snapshot,
+            "postgres://eggui@localhost/control",
+            &report,
+        )
+        .expect("the receipt is written")
+    }
+
+    #[tokio::test]
+    async fn a_schema_9_fixture_fingerprints_and_receipts_every_table() {
+        let directory = schema_9_fixture();
+        let data_dir = directory.path().join("data");
+        let config_dir = directory.path().join("config");
+        fs::create_dir_all(&config_dir).expect("the config directory is created");
+        let source = data_dir.join("control.sqlite3");
+        let schema_tables = sqlite_base_tables(&source);
+        assert_eq!(
+            schema_tables.len(),
+            18,
+            "schema 9 must have eighteen base tables: {schema_tables:?}"
+        );
+        for newer in [
+            "nodes",
+            "account_placement",
+            "account_move",
+            "work_items",
+            "account_lease",
+            "attachment_objects",
+        ] {
+            assert!(
+                schema_tables.iter().any(|name| name == newer),
+                "the schema-9 fixture lacks {newer}"
+            );
+        }
+        let actual_counts = sqlite_row_counts(&source, &schema_tables);
+        let snapshot = plan_source(&source)
+            .await
+            .expect("the SQLite plan is valid");
+        let receipt_path = write_snapshot_receipt(&data_dir, &snapshot);
+        let receipt: MigrationReceipt =
+            serde_json::from_slice(&fs::read(&receipt_path).expect("the receipt is readable"))
+                .expect("the receipt parses");
+
+        let mut mismatches = Vec::new();
+        for name in &schema_tables {
+            if !snapshot.tables.contains_key(name) {
+                mismatches.push(format!("snapshot fingerprints missing schema table {name}"));
+            } else {
+                let count = snapshot.tables[name].row_count;
+                if count == 0 {
+                    mismatches.push(format!("the fixture did not seed {name}"));
+                }
+                if count != actual_counts[name] {
+                    mismatches.push(format!(
+                        "snapshot row count for {name} is {count}, schema has {}",
+                        actual_counts[name]
+                    ));
+                }
+            }
+            if !receipt.tables.contains_key(name) {
+                mismatches.push(format!("receipt.tables missing schema table {name}"));
+            }
+            if !receipt.copied_rows.contains_key(name) {
+                mismatches.push(format!("receipt.copied_rows missing schema table {name}"));
+            }
+        }
+        for name in snapshot.tables.keys() {
+            if !schema_tables.contains(name) {
+                mismatches.push(format!(
+                    "snapshot names {name} which is absent from the schema"
+                ));
+            }
+        }
+        for name in receipt.tables.keys() {
+            if !schema_tables.contains(name) {
+                mismatches.push(format!(
+                    "receipt.tables names {name} which is absent from the schema"
+                ));
+            }
+        }
+        for name in receipt.copied_rows.keys() {
+            if !schema_tables.contains(name) {
+                mismatches.push(format!(
+                    "receipt.copied_rows names {name} which is absent from the schema"
+                ));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "schema-9 snapshot/receipt coverage mismatch: {mismatches:#?}"
+        );
+        assert_eq!(snapshot.tables.len(), 18);
+        assert_eq!(receipt.tables.len(), 18);
+        assert_eq!(receipt.copied_rows.len(), 18);
+        assert_eq!(
+            receipt.tables.keys().collect::<Vec<_>>(),
+            schema_tables.iter().collect::<Vec<_>>(),
+            "receipt tables must be in deterministic schema order"
+        );
+        assert_eq!(
+            receipt.copied_rows.keys().collect::<Vec<_>>(),
+            schema_tables.iter().collect::<Vec<_>>(),
+            "copied_rows must be in deterministic schema order"
+        );
+        for name in &schema_tables {
+            assert_eq!(receipt.tables[name], snapshot.tables[name]);
+            assert_eq!(receipt.copied_rows[name], snapshot.tables[name].row_count);
+        }
+        rollback_check(&data_dir, &config_dir, Some(&receipt_path))
+            .expect("the unchanged schema-9 source passes the rollback check");
+    }
+
+    #[tokio::test]
+    async fn rollback_check_fails_when_a_row_changes_in_nodes_work_items_or_attachment_objects() {
+        let changes = [
+            (
+                "nodes",
+                "UPDATE nodes SET release='changed' WHERE node_id='fixture-node'",
+            ),
+            (
+                "work_items",
+                "UPDATE work_items SET state='done' WHERE id='fixture-work-item'",
+            ),
+            (
+                "attachment_objects",
+                "UPDATE attachment_objects SET bytes=9999 WHERE account_id='account-00'",
+            ),
+        ];
+        for (table, update_sql) in changes {
+            let directory = schema_9_fixture();
+            let data_dir = directory.path().join("data");
+            let config_dir = directory.path().join("config");
+            fs::create_dir_all(&config_dir).expect("the config directory is created");
+            let source = data_dir.join("control.sqlite3");
+            let snapshot = plan_source(&source)
+                .await
+                .expect("the SQLite plan is valid");
+            let receipt_path = write_snapshot_receipt(&data_dir, &snapshot);
+            let connection = Connection::open(&source).expect("the fixture database reopens");
+            connection
+                .execute_batch(update_sql)
+                .expect("the fixture row changes");
+            drop(connection);
+            let error = rollback_check(&data_dir, &config_dir, Some(&receipt_path))
+                .expect_err("a changed source table must fail the rollback check");
+            let message = error.to_string();
+            assert!(
+                message.contains("rollback_source_changed"),
+                "a change to {table} must return rollback_source_changed: {message}"
+            );
+            assert!(
+                message.contains(table),
+                "the rollback error must name changed table {table}: {message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rollback_check_refuses_an_old_twelve_table_receipt() {
+        let directory = schema_9_fixture();
+        let data_dir = directory.path().join("data");
+        let config_dir = directory.path().join("config");
+        fs::create_dir_all(&config_dir).expect("the config directory is created");
+        let source = data_dir.join("control.sqlite3");
+        let snapshot = plan_source(&source)
+            .await
+            .expect("the SQLite plan is valid");
+        let newer = [
+            "nodes",
+            "account_placement",
+            "account_move",
+            "work_items",
+            "account_lease",
+            "attachment_objects",
+        ];
+        let mut old_tables = BTreeMap::new();
+        let mut old_copied_rows = BTreeMap::new();
+        for (name, fingerprint) in &snapshot.tables {
+            if newer.contains(&name.as_str()) {
+                continue;
+            }
+            old_tables.insert(name.clone(), fingerprint.clone());
+            old_copied_rows.insert(name.clone(), fingerprint.row_count);
+        }
+        assert_eq!(
+            old_tables.len(),
+            12,
+            "the legacy receipt names the twelve schema-6 tables"
+        );
+        let receipt = MigrationReceipt {
+            source_path: snapshot.source_path.to_string_lossy().into_owned(),
+            source_byte_length: snapshot.source_byte_length,
+            source_mtime_unix_ms: snapshot.source_mtime_unix_ms,
+            pragma_user_version: snapshot.pragma_user_version,
+            tables: old_tables,
+            copied_rows: old_copied_rows,
+            target_redacted_dsn: "postgres://eggui@localhost/control".into(),
+            timestamp_unix_ms: 1,
+            rollback_instructions: "legacy twelve-table receipt".into(),
+        };
+        let receipt_path = data_dir.join("control-migrate-1.json");
+        fs::write(
+            &receipt_path,
+            serde_json::to_vec_pretty(&receipt).expect("the legacy receipt serialises"),
+        )
+        .expect("the legacy receipt is written");
+        let error = rollback_check(&data_dir, &config_dir, Some(&receipt_path))
+            .expect_err("an old twelve-table receipt must be refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("control_receipt_incomplete"),
+            "the old receipt must fail with a named incomplete-receipt error: {message}"
+        );
+        assert!(
+            message.contains("does not cover") || message.contains("current control schema"),
+            "the incomplete-receipt error must say the receipt does not cover the current schema: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_and_snapshot_refuse_a_source_table_missing_from_the_declared_list() {
+        let directory = schema_9_fixture();
+        let source = directory.path().join("data/control.sqlite3");
+        let connection = Connection::open(&source).expect("the fixture database opens");
+        connection
+            .execute_batch("CREATE TABLE future_schema_table (id TEXT PRIMARY KEY)")
+            .expect("the unlisted source table is created");
+        drop(connection);
+        let plan_error = plan_source(&source)
+            .await
+            .expect_err("plan_source must refuse an unlisted schema table");
+        let plan_message = plan_error.to_string();
+        assert!(
+            plan_message.contains("cutover_schema_mismatch"),
+            "plan_source must return a named schema-mismatch error: {plan_message}"
+        );
+        assert!(
+            plan_message.contains("future_schema_table"),
+            "plan_source must name the unlisted table: {plan_message}"
+        );
+        let snapshot_error = source_snapshot(&source)
+            .expect_err("source_snapshot must refuse an unlisted schema table");
+        let snapshot_message = snapshot_error.to_string();
+        assert!(
+            snapshot_message.contains("cutover_schema_mismatch"),
+            "source_snapshot must return a named schema-mismatch error: {snapshot_message}"
+        );
+        assert!(
+            snapshot_message.contains("future_schema_table"),
+            "source_snapshot must name the unlisted table: {snapshot_message}"
+        );
+
+        let directory = schema_9_fixture();
+        let source = directory.path().join("data/control.sqlite3");
+        let connection = Connection::open(&source).expect("the fixture database opens");
+        connection
+            .execute_batch("DROP TABLE attachment_objects")
+            .expect("the declared schema table is dropped");
+        drop(connection);
+        let snapshot_error = source_snapshot(&source)
+            .expect_err("source_snapshot must refuse a schema missing a declared table");
+        let snapshot_message = snapshot_error.to_string();
+        assert!(
+            snapshot_message.contains("cutover_schema_mismatch"),
+            "source_snapshot must return a named schema-mismatch error: {snapshot_message}"
+        );
+        assert!(
+            snapshot_message.contains("attachment_objects"),
+            "source_snapshot must name the declared table absent from the schema: {snapshot_message}"
+        );
     }
 }

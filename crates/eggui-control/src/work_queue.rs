@@ -218,30 +218,59 @@ impl SqliteControl {
         .await
     }
 
-    /// Complete an item only when the caller still owns its lease.
-    pub async fn complete_work_item(
+    /// Renew a live claim only while the caller still owns this attempt.
+    pub async fn renew_work_item_lease(
         &self,
         id: &str,
         owner: &str,
+        attempts: i64,
         now_ms: i64,
+        lease_ms: i64,
     ) -> Result<bool, ControlError> {
         let id = id.to_owned();
         let owner = owner.to_owned();
         self.call(move |connection| {
             let changed = connection.execute(
-                "UPDATE work_items SET state='done',lease_owner=NULL,lease_until_ms=NULL,updated_at_ms=?3 WHERE id=?1 AND lease_owner=?2",
-                rusqlite::params![id, owner, now_ms],
+                "UPDATE work_items SET lease_until_ms=?4,updated_at_ms=?3 WHERE id=?1 AND state='leased' AND lease_owner=?2 AND attempts=?5 AND lease_until_ms IS NOT NULL AND lease_until_ms>?3",
+                rusqlite::params![
+                    id,
+                    owner,
+                    now_ms,
+                    now_ms.saturating_add(lease_ms),
+                    attempts
+                ],
             )?;
             Ok(changed == 1)
         })
         .await
     }
 
-    /// Retry a failed attempt with bounded exponential backoff, or mark it failed.
+    /// Complete an item only when the caller still owns this claim generation.
+    pub async fn complete_work_item(
+        &self,
+        id: &str,
+        owner: &str,
+        attempts: i64,
+        now_ms: i64,
+    ) -> Result<bool, ControlError> {
+        let id = id.to_owned();
+        let owner = owner.to_owned();
+        self.call(move |connection| {
+            let changed = connection.execute(
+                "UPDATE work_items SET state='done',lease_owner=NULL,lease_until_ms=NULL,updated_at_ms=?4 WHERE id=?1 AND state='leased' AND lease_owner=?2 AND attempts=?3",
+                rusqlite::params![id, owner, attempts, now_ms],
+            )?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+
+    /// Retry a claimed attempt with bounded exponential backoff, or mark it failed.
     pub async fn fail_work_item(
         &self,
         id: &str,
         owner: &str,
+        attempts: i64,
         error: &str,
         now_ms: i64,
     ) -> Result<bool, ControlError> {
@@ -249,39 +278,26 @@ impl SqliteControl {
         let owner = owner.to_owned();
         let error: String = error.chars().take(512).collect();
         self.call(move |connection| {
-            let transaction = connection
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let attempts: Option<i64> = transaction
-                .query_row(
-                    "SELECT attempts FROM work_items WHERE id=?1 AND lease_owner=?2",
-                    rusqlite::params![id, owner],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let Some(attempts) = attempts else {
-                transaction.commit()?;
-                return Ok(false);
-            };
             let (state, due_at_ms) = if attempts >= 5 {
                 ("failed", None)
             } else {
                 ("queued", Some(now_ms.saturating_add(retry_backoff_ms(attempts))))
             };
-            let changed = transaction.execute(
-                "UPDATE work_items SET state=?3,due_at_ms=COALESCE(?4,due_at_ms),lease_owner=NULL,lease_until_ms=NULL,last_error=?5,updated_at_ms=?6 WHERE id=?1 AND lease_owner=?2",
-                rusqlite::params![id, owner, state, due_at_ms, error, now_ms],
+            let changed = connection.execute(
+                "UPDATE work_items SET state=?4,due_at_ms=COALESCE(?5,due_at_ms),lease_owner=NULL,lease_until_ms=NULL,last_error=?6,updated_at_ms=?7 WHERE id=?1 AND state='leased' AND lease_owner=?2 AND attempts=?3",
+                rusqlite::params![id, owner, attempts, state, due_at_ms, error, now_ms],
             )?;
-            transaction.commit()?;
             Ok(changed == 1)
         })
         .await
     }
 
-    /// Return a leased item to the queue at a caller-selected due time.
+    /// Return a claimed item to the queue at a caller-selected due time.
     pub async fn reschedule_work_item(
         &self,
         id: &str,
         owner: &str,
+        attempts: i64,
         due_at_ms: i64,
         now_ms: i64,
     ) -> Result<bool, ControlError> {
@@ -289,8 +305,32 @@ impl SqliteControl {
         let owner = owner.to_owned();
         self.call(move |connection| {
             let changed = connection.execute(
-                "UPDATE work_items SET state='queued',due_at_ms=?3,lease_owner=NULL,lease_until_ms=NULL,updated_at_ms=?4 WHERE id=?1 AND lease_owner=?2",
-                rusqlite::params![id, owner, due_at_ms, now_ms],
+                "UPDATE work_items SET state='queued',due_at_ms=?4,lease_owner=NULL,lease_until_ms=NULL,updated_at_ms=?5 WHERE id=?1 AND state='leased' AND lease_owner=?2 AND attempts=?3",
+                rusqlite::params![id, owner, attempts, due_at_ms, now_ms],
+            )?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+
+    /// Re-arm a claimed item after a recorded failure, resetting attempts while
+    /// keeping the failure reason on the row.
+    pub async fn rearm_work_item(
+        &self,
+        id: &str,
+        owner: &str,
+        attempts: i64,
+        due_at_ms: i64,
+        error: &str,
+        now_ms: i64,
+    ) -> Result<bool, ControlError> {
+        let id = id.to_owned();
+        let owner = owner.to_owned();
+        let error: String = error.chars().take(512).collect();
+        self.call(move |connection| {
+            let changed = connection.execute(
+                "UPDATE work_items SET state='queued',due_at_ms=?4,attempts=0,lease_owner=NULL,lease_until_ms=NULL,last_error=?5,updated_at_ms=?6 WHERE id=?1 AND state='leased' AND lease_owner=?2 AND attempts=?3",
+                rusqlite::params![id, owner, attempts, due_at_ms, error, now_ms],
             )?;
             Ok(changed == 1)
         })
@@ -338,12 +378,15 @@ impl SqliteControl {
     }
 
     /// Count queued, leased, and failed items by kind.
-    pub async fn queue_depth(&self) -> Result<Vec<QueueDepth>, ControlError> {
-        self.call(|connection| {
+    ///
+    /// `oldest_due_at_ms` covers queued items and leased items whose lease has
+    /// expired by `now_ms`, so a dead worker's only item counts as due work.
+    pub async fn queue_depth(&self, now_ms: i64) -> Result<Vec<QueueDepth>, ControlError> {
+        self.call(move |connection| {
             let mut statement = connection.prepare(
-                "SELECT kind,SUM(CASE WHEN state='queued' THEN 1 ELSE 0 END),SUM(CASE WHEN state='leased' THEN 1 ELSE 0 END),SUM(CASE WHEN state='failed' THEN 1 ELSE 0 END),MIN(CASE WHEN state='queued' THEN due_at_ms END) FROM work_items GROUP BY kind ORDER BY kind",
+                "SELECT kind,SUM(CASE WHEN state='queued' THEN 1 ELSE 0 END),SUM(CASE WHEN state='leased' THEN 1 ELSE 0 END),SUM(CASE WHEN state='failed' THEN 1 ELSE 0 END),MIN(CASE WHEN state='queued' OR (state='leased' AND lease_until_ms IS NOT NULL AND lease_until_ms<=?1) THEN due_at_ms END) FROM work_items GROUP BY kind ORDER BY kind",
             )?;
-            let rows = statement.query_map([], |row| {
+            let rows = statement.query_map(rusqlite::params![now_ms], |row| {
                 Ok(QueueDepth {
                     kind: row.get(0)?,
                     queued: row.get(1)?,

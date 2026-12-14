@@ -1,9 +1,18 @@
 # H013 — implementation status: the background worker fleet is closed
 
-Status: **closed**, 2026-12-12, at control schema 8. Five of the six acceptance
+Status: **closed**, 2026-12-12, at control schema 8 (reconciled 2026-12-14 by
+[H019](019-status.md)). Five of the six acceptance
 items are proved by a gate that runs real workers against a real control
 database; the sixth is the single-host behaviour, which the gate's
 `--no-workers` case covers.
+
+**H019 corrective follow-up.** The 2026-12-14 audit found that acceptance item 2
+was proved by a gate that simulated lease expiry at the claim API and modeled the
+run with an in-memory set, never by a handler outliving its lease. [H019](019-status.md)
+renews the work-item lease, fences every disposition on the claimed `attempts`,
+releases an account on a panicking handler and counts expired leases in the
+readiness stall rule; the new gates and their negative proofs are in the H019
+record. The original gate remains as the claim-API expiry check.
 
 The gate is `crates/eggui-server/src/worker_fleet/gate.rs`. It uses the
 shipped control store, the shipped claim statement and the shipped fleet, so
@@ -88,11 +97,24 @@ report its depth, retry a failed item and cancel a queued one.
 | # | Acceptance item | State |
 | --- | --- | --- |
 | 1 | Two workers process 100 due items exactly once each; the run count equals the item count | **proved**: the gate ran two fleets over 100 due items and every item ran once |
-| 2 | A killed worker's item is retried after lease expiry and no run is duplicated | **proved**: the gate expired a lease and the account-side effect happened once |
+| 2 | A killed worker's item is retried after lease expiry and no run is duplicated | **proved for the claim API, qualified and extended by [H019](019-status.md)**: the original gate called `claim_work_items` directly at `+6 ms` and modeled the run with an in-memory set, never a handler outliving its lease. H019 adds a real fleet gate with a short lease and a second worker: the handler's lease is renewed, nothing is reclaimed, and the item runs and completes once. The original claim-API expiry check remains |
 | 3 | A worker refuses work for an account placed on another node | **proved**: the gate saw the refusal and the redirect, and no account store opened |
 | 4 | A web node with `--no-workers` serves requests and runs no scheduled task | **proved**: the gate's web mode served and projected and ran nothing |
 | 5 | Queue depth and oldest due age are visible in `readyz`; a stalled queue returns 503 | **proved**: the readiness test saw the depth and the 503 |
 | 6 | Single-host behaviour is unchanged when the fleet is not enabled | **proved**: without the flag the in-process loops spawn as before, and without a worker's fresh announcement a manual run still runs on the node that received it |
+
+## H019 corrective reconciliation
+
+The H016 drill's 68.7-second scheduled backup outlived the fixed 60-second
+work-item lease. Only the account lease was renewed, so another poll could reclaim
+the item; the old handler's completion was rejected and the item ran again.
+[H019](019-status.md) adds `renew_work_item_lease` in both backends, renews both
+leases in the fleet's handler loop (cancelling a handler whose lease is lost),
+and fences `complete_work_item`, `fail_work_item`, `reschedule_work_item` and a new
+conditional `rearm_work_item` on the claimed `attempts`. `WorkDisposition::Fail`
+no longer uses the unconditional enqueue. A panicking handler now releases its
+active account, and `queue_depth` counts expired leased rows so a lone expired
+lease turns readiness red.
 
 ## Divergences from the plan
 

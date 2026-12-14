@@ -549,6 +549,7 @@ async fn blob_ops_bucket_account_keeps_its_bytes_out_of_the_node_directory() {
             account_id: account_id.clone(),
             content: content.clone(),
             control: control.clone().into(),
+            cache: Arc::new(crate::blob_ops::cache::BlobReadCache::default()),
         },
     );
 
@@ -615,10 +616,16 @@ async fn blob_ops_bucket_account_keeps_its_bytes_out_of_the_node_directory() {
     assert_eq!(object.backend, "s3");
     assert_eq!(object.bytes, record.bytes as i64);
 
-    // The delete removes the object and the row.
+    // The delete removes the object and the row once the content row is
+    // unregistered (H020: the metadata is captured before the row is gone).
+    let meta = content
+        .unregister_attachment_returning_meta(record.id.clone())
+        .await
+        .expect("unregister the attachment")
+        .expect("the attachment row exists");
     assert!(
         attachments
-            .delete(&record.id)
+            .delete_meta(&meta)
             .await
             .expect("delete the attachment")
     );
@@ -655,6 +662,7 @@ async fn blob_ops_backend_refuses_a_corrupted_object() {
             account_id: account_id.clone(),
             content: content.clone(),
             control: control.clone().into(),
+            cache: Arc::new(crate::blob_ops::cache::BlobReadCache::default()),
         },
     );
     let record = attachments
@@ -764,6 +772,7 @@ async fn blob_ops_backend_reads_a_pre_migration_attachment_from_the_node() {
             account_id: account_id.clone(),
             content: content.clone(),
             control: control.clone().into(),
+            cache: Arc::new(crate::blob_ops::cache::BlobReadCache::default()),
         },
     );
 
@@ -788,4 +797,989 @@ async fn blob_ops_backend_reads_a_pre_migration_attachment_from_the_node() {
         .expect("the legacy attachment is still readable");
     assert_eq!(bytes, b"legacy bytes");
     assert_eq!(record.sha256, legacy.1);
+}
+
+// ---------------------------------------------------------------------------
+// H020 negative-proof and corrective gates.
+// ---------------------------------------------------------------------------
+
+async fn h020_bucket_state_with_cache(
+    backend_store: Option<Arc<dyn BlobStore>>,
+    cache: Arc<crate::blob_ops::cache::BlobReadCache>,
+) -> (tempfile::TempDir, crate::AppState) {
+    let directory = tempfile::tempdir().expect("state directory");
+    let providers =
+        eggui_integrations::ProviderManager::open(directory.path().join("providers.toml"))
+            .await
+            .expect("open providers");
+    let store = eggui_store::Store::open(directory.path().join("eggui.sqlite3"))
+        .await
+        .expect("open content store");
+    let mut state = crate::AppState::new("127.0.0.1:1", providers, store);
+    let attachments_directory = directory.path().join("attachments");
+    std::fs::create_dir_all(&attachments_directory).expect("attachment directory");
+    state.attachments = crate::AttachmentStore::with_backend(
+        attachments_directory,
+        crate::AttachmentBackend {
+            name: "s3".to_owned(),
+            store: backend_store,
+            account_id: "local".to_owned(),
+            content: state.store.clone(),
+            control: state.auth.control.clone(),
+            cache,
+        },
+    );
+    (directory, state)
+}
+
+async fn h020_bucket_state(
+    backend_store: Option<Arc<dyn BlobStore>>,
+) -> (tempfile::TempDir, crate::AppState) {
+    h020_bucket_state_with_cache(
+        backend_store,
+        Arc::new(crate::blob_ops::cache::BlobReadCache::default()),
+    )
+    .await
+}
+
+async fn h020_local_bucket_store(directory: &Path) -> Arc<LocalBlobStore> {
+    let bucket_directory = directory.join("bucket");
+    std::fs::create_dir_all(&bucket_directory).expect("bucket directory");
+    Arc::new(LocalBlobStore::new(bucket_directory))
+}
+
+async fn h020_put_registered(state: &crate::AppState, bytes: &[u8]) -> crate::AttachmentRecord {
+    let record = state
+        .attachments
+        .put("note.txt".to_owned(), "text/plain".to_owned(), bytes)
+        .await
+        .expect("put attachment in bucket");
+    state
+        .store
+        .register_attachment(
+            record.id.clone(),
+            record.name.clone(),
+            record.media_type.clone(),
+            record.bytes,
+            record.sha256.clone(),
+            record.kind().as_str().to_owned(),
+        )
+        .await
+        .expect("register attachment");
+    record
+}
+
+async fn h020_error_code(response: axum::response::Response) -> (StatusCode, String) {
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("read response body");
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    let code = value
+        .get("code")
+        .and_then(|code| code.as_str())
+        .or_else(|| {
+            value
+                .get("error")
+                .and_then(|error| error.get("code"))
+                .and_then(|code| code.as_str())
+        })
+        .unwrap_or_default()
+        .to_owned();
+    (status, code)
+}
+
+fn h020_local_blob_files(directory: &Path) -> usize {
+    std::fs::read_dir(directory)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".blob"))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+struct CountingBlobStore {
+    inner: LocalBlobStore,
+    gets: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingBlobStore {
+    fn new(root: &Path) -> Self {
+        Self {
+            inner: LocalBlobStore::new(root),
+            gets: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn gets(&self) -> usize {
+        self.gets.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl BlobStore for CountingBlobStore {
+    async fn put(&self, key: &str, bytes: &[u8], sha256: &str) -> Result<ObjectStat, BlobError> {
+        self.inner.put(key, bytes, sha256).await
+    }
+
+    async fn get(&self, key: &str) -> Result<Vec<u8>, BlobError> {
+        self.inner.get(key).await
+    }
+
+    async fn get_verified(&self, key: &str) -> Result<Vec<u8>, BlobError> {
+        self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.get_verified(key).await
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        range: crate::blob::ByteRange,
+    ) -> Result<Vec<u8>, BlobError> {
+        self.inner.get_range(key, range).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<bool, BlobError> {
+        self.inner.delete(key).await
+    }
+
+    async fn stat(&self, key: &str) -> Result<ObjectStat, BlobError> {
+        self.inner.stat(key).await
+    }
+
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectStat>, BlobError> {
+        self.inner.list_prefix(prefix).await
+    }
+}
+
+#[tokio::test]
+async fn blob_ops_attachment_http_delete_removes_bucket_object_and_row() {
+    let directory = tempfile::tempdir().expect("state directory");
+    let bucket = h020_local_bucket_store(directory.path()).await;
+    let store: Arc<dyn BlobStore> = bucket.clone();
+    let (_state_dir, state) = h020_bucket_state(Some(store)).await;
+    let record = h020_put_registered(&state, b"http delete bytes").await;
+    let key = object_key("local", &record.sha256);
+
+    let response =
+        crate::delete_attachment(state.clone(), axum::extract::Path(record.id.clone())).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    assert!(
+        matches!(bucket.get(&key).await, Err(BlobError::NotFound(_))),
+        "HTTP delete left the bucket object behind"
+    );
+    assert!(
+        state
+            .auth
+            .control
+            .attachment_object("local", &record.sha256)
+            .await
+            .unwrap()
+            .is_none(),
+        "HTTP delete left the attachment_objects row behind"
+    );
+    assert!(
+        state
+            .store
+            .attachment_meta(record.id.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn blob_ops_attachment_shared_hash_survives_first_delete() {
+    let directory = tempfile::tempdir().expect("state directory");
+    let bucket = h020_local_bucket_store(directory.path()).await;
+    let store: Arc<dyn BlobStore> = bucket.clone();
+    let (_state_dir, state) = h020_bucket_state(Some(store)).await;
+    let bytes = b"identical attachment bytes";
+    let first = h020_put_registered(&state, bytes).await;
+    let second = h020_put_registered(&state, bytes).await;
+    assert_eq!(first.sha256, second.sha256);
+    let key = object_key("local", &first.sha256);
+
+    // Warm the cache so the shared read path is exercised too.
+    let _ = state.attachments.get(&first.id).await.expect("first read");
+
+    // Deleting the first attachment through the HTTP route keeps the shared
+    // object, the catalogue row and the second attachment readable.
+    let response =
+        crate::delete_attachment(state.clone(), axum::extract::Path(first.id.clone())).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(
+        bucket.get(&key).await.is_ok(),
+        "the shared object was removed while another attachment referenced it"
+    );
+    assert!(
+        state
+            .auth
+            .control
+            .attachment_object("local", &first.sha256)
+            .await
+            .expect("read the object row")
+            .is_some(),
+        "the shared attachment_objects row was removed while another attachment referenced it"
+    );
+    let (_, second_bytes) = state
+        .attachments
+        .get(&second.id)
+        .await
+        .expect("the second attachment sharing the hash must remain readable");
+    assert_eq!(second_bytes, bytes);
+    assert!(
+        state
+            .attachments
+            .blob_backend()
+            .expect("backend")
+            .cache
+            .get(&first.sha256)
+            .await
+            .is_some(),
+        "the cache entry must stay while another attachment references the hash"
+    );
+
+    // Deleting the last attachment removes the shared object, the catalogue
+    // row and the cache entry.
+    let response =
+        crate::delete_attachment(state.clone(), axum::extract::Path(second.id.clone())).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(
+        matches!(bucket.get(&key).await, Err(BlobError::NotFound(_))),
+        "the last delete left the shared object behind"
+    );
+    assert!(
+        state
+            .auth
+            .control
+            .attachment_object("local", &first.sha256)
+            .await
+            .expect("read the object row")
+            .is_none(),
+        "the last delete left the shared catalogue row behind"
+    );
+    assert!(
+        state
+            .attachments
+            .blob_backend()
+            .expect("backend")
+            .cache
+            .get(&first.sha256)
+            .await
+            .is_none(),
+        "the last delete did not invalidate the shared cache entry"
+    );
+}
+
+#[tokio::test]
+async fn blob_ops_attachment_in_use_delete_leaves_object_and_row() {
+    let directory = tempfile::tempdir().expect("state directory");
+    let bucket = h020_local_bucket_store(directory.path()).await;
+    let store: Arc<dyn BlobStore> = bucket.clone();
+    let (_state_dir, state) = h020_bucket_state(Some(store)).await;
+    let record = h020_put_registered(&state, b"in use bytes").await;
+    state
+        .store
+        .register_library_asset(eggui_store::NewLibraryAsset {
+            attachment_id: record.id.clone(),
+            origin: "uploaded".into(),
+            kind: None,
+            title: Some("In Use".into()),
+            source_conversation_id: None,
+            source_message_id: None,
+            source_run_id: None,
+        })
+        .await
+        .expect("register library asset");
+    let key = object_key("local", &record.sha256);
+
+    let response =
+        crate::delete_attachment(state.clone(), axum::extract::Path(record.id.clone())).await;
+    let (status, code) = h020_error_code(response).await;
+    assert_eq!(
+        (status, code.as_str()),
+        (StatusCode::CONFLICT, "attachment_in_use")
+    );
+    assert!(
+        bucket.get(&key).await.is_ok(),
+        "an in-use refusal removed the bucket object"
+    );
+    assert!(
+        state
+            .auth
+            .control
+            .attachment_object("local", &record.sha256)
+            .await
+            .expect("read the object row")
+            .is_some(),
+        "an in-use refusal removed the attachment_objects row"
+    );
+    assert!(
+        state
+            .store
+            .attachment_meta(record.id.clone())
+            .await
+            .expect("read the content row")
+            .is_some(),
+        "an in-use refusal removed the content row"
+    );
+}
+
+#[tokio::test]
+async fn blob_ops_attachment_upload_rollback_leaves_no_object_or_row() {
+    let directory = tempfile::tempdir().expect("state directory");
+    let bucket = h020_local_bucket_store(directory.path()).await;
+    let store: Arc<dyn BlobStore> = bucket.clone();
+    let (_state_dir, state) = h020_bucket_state(Some(store)).await;
+    let connection = rusqlite::Connection::open(state.store.path()).expect("open content db");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER h020_fail_attachment_insert BEFORE INSERT ON attachments \
+             BEGIN SELECT RAISE(ABORT, 'forced attachment insert failure'); END;",
+        )
+        .expect("install failure trigger");
+    drop(connection);
+
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        "text/plain".parse().unwrap(),
+    );
+    headers.insert("x-eggui-filename", "rollback.txt".parse().unwrap());
+    let response = crate::upload_attachment(
+        state.clone(),
+        headers,
+        bytes::Bytes::from_static(b"rollback bytes"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let sha256 = sha256_hex(b"rollback bytes");
+    let key = object_key("local", &sha256);
+    assert!(
+        matches!(bucket.get(&key).await, Err(BlobError::NotFound(_))),
+        "failed registration rollback left the bucket object behind"
+    );
+    assert!(
+        state
+            .auth
+            .control
+            .attachment_object("local", &sha256)
+            .await
+            .unwrap()
+            .is_none(),
+        "failed registration rollback left the attachment_objects row behind"
+    );
+}
+
+#[tokio::test]
+async fn blob_ops_attachment_report_discard_leaves_no_object_or_row() {
+    let directory = tempfile::tempdir().expect("state directory");
+    let bucket = h020_local_bucket_store(directory.path()).await;
+    let store: Arc<dyn BlobStore> = bucket.clone();
+    let (_state_dir, state) = h020_bucket_state(Some(store)).await;
+    let stored = crate::store_report_attachments(
+        &state,
+        "Discard Report",
+        0,
+        b"%PDF-1.4\n%%EOF\n",
+        "# Discard Report\n",
+    )
+    .await
+    .expect("store report attachments");
+    let pdf_sha = stored.pdf.sha256.clone();
+    let markdown_sha = stored.markdown.as_ref().expect("markdown").sha256.clone();
+    crate::discard_report_attachments(&state, &stored.records()).await;
+
+    for sha in [pdf_sha, markdown_sha] {
+        let key = object_key("local", &sha);
+        assert!(
+            matches!(bucket.get(&key).await, Err(BlobError::NotFound(_))),
+            "report discard left object {sha} behind"
+        );
+        assert!(
+            state
+                .auth
+                .control
+                .attachment_object("local", &sha)
+                .await
+                .unwrap()
+                .is_none(),
+            "report discard left the attachment_objects row for {sha} behind"
+        );
+    }
+}
+
+#[tokio::test]
+async fn blob_ops_attachment_library_purge_leaves_no_object_or_row() {
+    let directory = tempfile::tempdir().expect("state directory");
+    let bucket = h020_local_bucket_store(directory.path()).await;
+    let store: Arc<dyn BlobStore> = bucket.clone();
+    let (_state_dir, state) = h020_bucket_state(Some(store)).await;
+    let record = h020_put_registered(&state, b"library purge bytes").await;
+    let (asset, _) = state
+        .store
+        .register_library_asset(eggui_store::NewLibraryAsset {
+            attachment_id: record.id.clone(),
+            origin: "uploaded".into(),
+            kind: None,
+            title: Some("Purge Fixture".into()),
+            source_conversation_id: None,
+            source_message_id: None,
+            source_run_id: None,
+        })
+        .await
+        .expect("register library asset");
+    state
+        .store
+        .trash_library_asset(asset.id.clone())
+        .await
+        .unwrap();
+    let response =
+        crate::library::purge_asset(state.clone(), axum::extract::Path(asset.id.clone())).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let key = object_key("local", &record.sha256);
+    assert!(
+        matches!(bucket.get(&key).await, Err(BlobError::NotFound(_))),
+        "library purge left the bucket object behind"
+    );
+    assert!(
+        state
+            .auth
+            .control
+            .attachment_object("local", &record.sha256)
+            .await
+            .unwrap()
+            .is_none(),
+        "library purge left the attachment_objects row behind"
+    );
+}
+
+#[tokio::test]
+async fn blob_ops_attachment_gc_keeps_object_while_attachment_row_shares_hash() {
+    let control_directory = tempfile::tempdir().expect("control directory");
+    let control = control_store(&control_directory).await;
+    let blob_directory = tempfile::tempdir().expect("blob store");
+    let content_directory = tempfile::tempdir().expect("account content store");
+    let store = LocalBlobStore::new(blob_directory.path());
+    let account_id = "blob-ops-shared-gc";
+    let now = eggui_control::now_ms();
+    control
+        .insert_account(&eggui_control::Account {
+            id: account_id.to_owned(),
+            username: "blob-ops-shared-gc@example.test".to_owned(),
+            display_name: account_id.to_owned(),
+            password_hash: "test-hash".to_owned(),
+            role: "admin".to_owned(),
+            role_id: "admin".to_owned(),
+            state: "active".to_owned(),
+            data_root: content_directory.path().to_string_lossy().into_owned(),
+            disabled_at_ms: None,
+            must_change_password: false,
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_login_at_ms: None,
+        })
+        .await
+        .expect("create GC account");
+    let content = eggui_store::Store::open(content_directory.path().join("eggui.sqlite3"))
+        .await
+        .expect("open content store");
+    let bytes = b"shared gc attachment bytes";
+    let hash = sha256_hex(bytes);
+    let key = object_key(account_id, &hash);
+    store.put(&key, bytes, &hash).await.expect("put object");
+    record_object(&control, account_id, &hash, bytes.len(), "local").await;
+    for id in ["gc-share-one", "gc-share-two"] {
+        content
+            .register_attachment(
+                id.to_owned(),
+                "shared.txt".to_owned(),
+                "text/plain".to_owned(),
+                bytes.len(),
+                hash.clone(),
+                "text".to_owned(),
+            )
+            .await
+            .expect("register shared attachment");
+    }
+    let report = gc::delete_object(&store, &control, account_id, &hash)
+        .await
+        .expect("gc report");
+    assert!(
+        report.skipped_referenced,
+        "GC deleted an object still named by attachment rows: {report:?}"
+    );
+    assert!(!report.object_deleted);
+    assert!(store.get(&key).await.is_ok());
+    assert!(
+        control
+            .attachment_object(account_id, &hash)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn blob_ops_attachment_cache_serves_second_read_without_bucket_call() {
+    let directory = tempfile::tempdir().expect("state directory");
+    let bucket_directory = directory.path().join("bucket");
+    std::fs::create_dir_all(&bucket_directory).expect("bucket directory");
+    let counting = Arc::new(CountingBlobStore::new(&bucket_directory));
+    let store: Arc<dyn BlobStore> = counting.clone();
+    let (_state_dir, state) = h020_bucket_state(Some(store)).await;
+    let record = h020_put_registered(&state, b"cached bytes").await;
+
+    let (_, first) = state.attachments.get(&record.id).await.expect("first read");
+    let (_, second) = state
+        .attachments
+        .get(&record.id)
+        .await
+        .expect("second read");
+    assert_eq!(first, b"cached bytes");
+    assert_eq!(second, b"cached bytes");
+    assert_eq!(
+        counting.gets(),
+        1,
+        "the second read must be served from the read cache without a bucket call"
+    );
+}
+
+#[tokio::test]
+async fn blob_ops_attachment_unknown_backend_upload_fails_closed() {
+    let directory = tempfile::tempdir().expect("state directory");
+    let providers =
+        eggui_integrations::ProviderManager::open(directory.path().join("providers.toml"))
+            .await
+            .expect("open providers");
+    let store = eggui_store::Store::open(directory.path().join("eggui.sqlite3"))
+        .await
+        .expect("open content store");
+    let mut state = crate::AppState::new("127.0.0.1:1", providers, store);
+    let attachments_directory = directory.path().join("attachments");
+    std::fs::create_dir_all(&attachments_directory).expect("attachment directory");
+    state
+        .auth
+        .control
+        .set_server_setting("attachment_backend/local", "bogus")
+        .await
+        .expect("set unknown backend");
+    state.attachments = crate::blob_service::attachment_store(
+        attachments_directory.clone(),
+        "local",
+        &state.store,
+        state.auth.control.clone(),
+    )
+    .await;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        "text/plain".parse().unwrap(),
+    );
+    headers.insert("x-eggui-filename", "closed.txt".parse().unwrap());
+    let response = crate::upload_attachment(
+        state.clone(),
+        headers,
+        bytes::Bytes::from_static(b"must not be local"),
+    )
+    .await;
+    let (status, code) = h020_error_code(response).await;
+    assert_eq!(
+        (status, code.as_str()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "attachment_backend_unavailable"
+        ),
+        "an unknown backend must fail closed"
+    );
+    assert_eq!(
+        h020_local_blob_files(&attachments_directory),
+        0,
+        "an unknown backend wrote bytes to the node's attachment directory"
+    );
+    let random = uuid::Uuid::new_v4().to_string();
+    let read = crate::read_attachment(
+        state.clone(),
+        axum::extract::Path(random.clone()),
+        axum::http::HeaderMap::new(),
+    )
+    .await;
+    let (status, code) = h020_error_code(read).await;
+    assert_eq!(
+        (status, code.as_str()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "attachment_backend_unavailable"
+        ),
+        "a read on an unknown backend must fail closed"
+    );
+    let delete = crate::delete_attachment(state.clone(), axum::extract::Path(random)).await;
+    let (status, code) = h020_error_code(delete).await;
+    assert_eq!(
+        (status, code.as_str()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "attachment_backend_unavailable"
+        ),
+        "a delete on an unknown backend must fail closed"
+    );
+    assert_eq!(
+        h020_local_blob_files(&attachments_directory),
+        0,
+        "an unknown backend read/delete wrote bytes to the node's attachment directory"
+    );
+}
+
+#[tokio::test]
+async fn blob_ops_attachment_control_read_failure_upload_fails_closed() {
+    let directory = tempfile::tempdir().expect("state directory");
+    let providers =
+        eggui_integrations::ProviderManager::open(directory.path().join("providers.toml"))
+            .await
+            .expect("open providers");
+    let store = eggui_store::Store::open(directory.path().join("eggui.sqlite3"))
+        .await
+        .expect("open content store");
+    let mut state = crate::AppState::new("127.0.0.1:1", providers, store);
+    let attachments_directory = directory.path().join("attachments");
+    std::fs::create_dir_all(&attachments_directory).expect("attachment directory");
+    let control_path = directory.path().join("control.sqlite3");
+    let connection = rusqlite::Connection::open(&control_path).expect("open control db");
+    connection
+        .execute_batch("DROP TABLE server_settings;")
+        .expect("make the control backend setting unreadable");
+    drop(connection);
+    state.attachments = crate::blob_service::attachment_store(
+        attachments_directory.clone(),
+        "local",
+        &state.store,
+        state.auth.control.clone(),
+    )
+    .await;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        "text/plain".parse().unwrap(),
+    );
+    headers.insert("x-eggui-filename", "outage.txt".parse().unwrap());
+    let response = crate::upload_attachment(
+        state.clone(),
+        headers,
+        bytes::Bytes::from_static(b"must not be local"),
+    )
+    .await;
+    let (status, code) = h020_error_code(response).await;
+    assert_eq!(
+        (status, code.as_str()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "attachment_backend_unavailable"
+        ),
+        "a control read failure must fail closed"
+    );
+    assert_eq!(
+        h020_local_blob_files(&attachments_directory),
+        0,
+        "a control read failure wrote bytes to the node's attachment directory"
+    );
+    let random = uuid::Uuid::new_v4().to_string();
+    let read = crate::read_attachment(
+        state.clone(),
+        axum::extract::Path(random.clone()),
+        axum::http::HeaderMap::new(),
+    )
+    .await;
+    let (status, code) = h020_error_code(read).await;
+    assert_eq!(
+        (status, code.as_str()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "attachment_backend_unavailable"
+        ),
+        "a read during a control read failure must fail closed"
+    );
+    let delete = crate::delete_attachment(state.clone(), axum::extract::Path(random)).await;
+    let (status, code) = h020_error_code(delete).await;
+    assert_eq!(
+        (status, code.as_str()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "attachment_backend_unavailable"
+        ),
+        "a delete during a control read failure must fail closed"
+    );
+    assert_eq!(
+        h020_local_blob_files(&attachments_directory),
+        0,
+        "a control read failure read/delete wrote bytes to the node's attachment directory"
+    );
+}
+
+#[tokio::test]
+async fn blob_ops_attachment_s3_unavailable_gate() {
+    let (_state_dir, state) = h020_bucket_state(None).await;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        "text/plain".parse().unwrap(),
+    );
+    headers.insert("x-eggui-filename", "unavailable.txt".parse().unwrap());
+    let response = crate::upload_attachment(
+        state.clone(),
+        headers,
+        bytes::Bytes::from_static(b"unavailable bucket"),
+    )
+    .await;
+    let (status, code) = h020_error_code(response).await;
+    assert_eq!(
+        (status, code.as_str()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "attachment_backend_unavailable"
+        )
+    );
+    let read = crate::read_attachment(
+        state.clone(),
+        axum::extract::Path(uuid::Uuid::new_v4().to_string()),
+        axum::http::HeaderMap::new(),
+    )
+    .await;
+    let (status, code) = h020_error_code(read).await;
+    assert_eq!(
+        (status, code.as_str()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "attachment_backend_unavailable"
+        ),
+        "read on an unreachable bucket must report 503"
+    );
+    let delete = crate::delete_attachment(
+        state.clone(),
+        axum::extract::Path(uuid::Uuid::new_v4().to_string()),
+    )
+    .await;
+    let (status, code) = h020_error_code(delete).await;
+    assert_eq!(
+        (status, code.as_str()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "attachment_backend_unavailable"
+        ),
+        "delete on an unreachable bucket must report 503"
+    );
+}
+struct DeleteFailureStore {
+    inner: LocalBlobStore,
+}
+
+#[async_trait]
+impl BlobStore for DeleteFailureStore {
+    async fn put(&self, key: &str, bytes: &[u8], sha256: &str) -> Result<ObjectStat, BlobError> {
+        self.inner.put(key, bytes, sha256).await
+    }
+
+    async fn get(&self, key: &str) -> Result<Vec<u8>, BlobError> {
+        self.inner.get(key).await
+    }
+
+    async fn get_verified(&self, key: &str) -> Result<Vec<u8>, BlobError> {
+        self.inner.get_verified(key).await
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        range: crate::blob::ByteRange,
+    ) -> Result<Vec<u8>, BlobError> {
+        self.inner.get_range(key, range).await
+    }
+
+    async fn delete(&self, _key: &str) -> Result<bool, BlobError> {
+        Err(BlobError::Backend("injected delete failure".to_owned()))
+    }
+
+    async fn stat(&self, key: &str) -> Result<ObjectStat, BlobError> {
+        self.inner.stat(key).await
+    }
+
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectStat>, BlobError> {
+        self.inner.list_prefix(prefix).await
+    }
+}
+
+#[tokio::test]
+async fn blob_ops_attachment_delete_failure_keeps_catalogue_row_and_reports_500() {
+    let directory = tempfile::tempdir().expect("state directory");
+    let bucket_directory = directory.path().join("bucket");
+    std::fs::create_dir_all(&bucket_directory).expect("bucket directory");
+    let failing = Arc::new(DeleteFailureStore {
+        inner: LocalBlobStore::new(&bucket_directory),
+    });
+    let store: Arc<dyn BlobStore> = failing.clone();
+    let (_state_dir, state) = h020_bucket_state(Some(store)).await;
+    let record = h020_put_registered(&state, b"delete failure bytes").await;
+
+    let response =
+        crate::delete_attachment(state.clone(), axum::extract::Path(record.id.clone())).await;
+    let (status, _) = h020_error_code(response).await;
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "a failed object delete must report 500 rather than 204"
+    );
+    assert!(
+        state
+            .auth
+            .control
+            .attachment_object("local", &record.sha256)
+            .await
+            .expect("read the object row")
+            .is_some(),
+        "a failed object delete must keep the attachment_objects row for doctor/GC retry"
+    );
+    assert!(
+        failing
+            .inner
+            .get(&object_key("local", &record.sha256))
+            .await
+            .is_ok(),
+        "the failed object must still be present for retry"
+    );
+}
+
+#[tokio::test]
+async fn blob_ops_attachment_cache_evicts_and_reloads_under_budget() {
+    let directory = tempfile::tempdir().expect("state directory");
+    let bucket_directory = directory.path().join("bucket");
+    std::fs::create_dir_all(&bucket_directory).expect("bucket directory");
+    let counting = Arc::new(CountingBlobStore::new(&bucket_directory));
+    let store: Arc<dyn BlobStore> = counting.clone();
+    let cache = Arc::new(crate::blob_ops::cache::BlobReadCache::new(6));
+    let (_state_dir, state) = h020_bucket_state_with_cache(Some(store), cache).await;
+    let first = h020_put_registered(&state, b"aaa").await;
+    let second = h020_put_registered(&state, b"bbbb").await;
+
+    assert_eq!(
+        state.attachments.get(&first.id).await.expect("read A").1,
+        b"aaa"
+    );
+    assert_eq!(
+        state.attachments.get(&second.id).await.expect("read B").1,
+        b"bbbb"
+    );
+    assert_eq!(counting.gets(), 2, "each miss reads the bucket once");
+
+    // The 6-byte budget cannot hold 3 + 4 bytes, so reading B evicted A and
+    // the next read of A must reload from the bucket.
+    assert_eq!(
+        state.attachments.get(&first.id).await.expect("reload A").1,
+        b"aaa"
+    );
+    assert_eq!(
+        counting.gets(),
+        3,
+        "an evicted cache entry must be reloaded from the bucket"
+    );
+    let (budget, used) = state
+        .attachments
+        .blob_backend()
+        .expect("backend")
+        .cache
+        .cache_bytes()
+        .await;
+    assert_eq!(
+        (budget, used),
+        (6, 3),
+        "the cache must respect its byte budget"
+    );
+}
+
+#[tokio::test]
+async fn blob_ops_attachment_cache_drops_corrupted_entry_and_refetches() {
+    let directory = tempfile::tempdir().expect("state directory");
+    let bucket_directory = directory.path().join("bucket");
+    std::fs::create_dir_all(&bucket_directory).expect("bucket directory");
+    let counting = Arc::new(CountingBlobStore::new(&bucket_directory));
+    let store: Arc<dyn BlobStore> = counting.clone();
+    let (_state_dir, state) = h020_bucket_state(Some(store)).await;
+    let record = h020_put_registered(&state, b"cached bytes").await;
+
+    let (_, first) = state.attachments.get(&record.id).await.expect("first read");
+    assert_eq!(first, b"cached bytes");
+    assert_eq!(counting.gets(), 1);
+
+    let cache = state
+        .attachments
+        .blob_backend()
+        .expect("backend")
+        .cache
+        .clone();
+    assert!(
+        cache
+            .overwrite_for_test(&record.sha256, b"corrupted entry".to_vec())
+            .await,
+        "the cache entry exists before corruption"
+    );
+    let (_, second) = state
+        .attachments
+        .get(&record.id)
+        .await
+        .expect("second read");
+    assert_eq!(second, b"cached bytes");
+    assert_eq!(
+        counting.gets(),
+        2,
+        "a corrupted cache entry must be dropped and re-fetched"
+    );
+}
+
+#[tokio::test]
+async fn blob_ops_attachment_cache_never_stores_hash_mismatch() {
+    let directory = tempfile::tempdir().expect("state directory");
+    let bucket_directory = directory.path().join("bucket");
+    std::fs::create_dir_all(&bucket_directory).expect("bucket directory");
+    let counting = Arc::new(CountingBlobStore::new(&bucket_directory));
+    let store: Arc<dyn BlobStore> = counting.clone();
+    let (_state_dir, state) = h020_bucket_state(Some(store)).await;
+    let record = h020_put_registered(&state, b"good bytes").await;
+    let key = object_key("local", &record.sha256);
+    let object_path = bucket_directory.join(&key);
+    std::fs::write(&object_path, b"bad bytes").expect("tamper the bucket object");
+
+    let error = state
+        .attachments
+        .get_checked(&record.id)
+        .await
+        .expect_err("a mismatched object must be refused");
+    assert_eq!(error.code, "attachment_hash_mismatch");
+    assert_eq!(counting.gets(), 1);
+    let cache = state
+        .attachments
+        .blob_backend()
+        .expect("backend")
+        .cache
+        .clone();
+    assert!(
+        cache.get(&record.sha256).await.is_none(),
+        "a hash mismatch must never be cached"
+    );
+    assert_eq!(
+        cache.cache_bytes().await.1,
+        0,
+        "a hash mismatch must leave the cache empty"
+    );
+
+    // Repairing the object lets a later read fetch and verify it.
+    std::fs::write(&object_path, b"good bytes").expect("repair the bucket object");
+    let (_, bytes) = state
+        .attachments
+        .get(&record.id)
+        .await
+        .expect("read after repair");
+    assert_eq!(bytes, b"good bytes");
+    assert_eq!(counting.gets(), 2);
 }

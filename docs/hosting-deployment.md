@@ -44,6 +44,9 @@ embeds a secret. It expects:
 - EGGUI_SECURE_COOKIES optionally; 1, true, yes, or on enables the cookie Secure
   attribute. This does not enable proxy trust.
 - EGGUI_EGGSEARCH_URL optionally, to select/disable Eggsearch.
+- EGGUI_ROUTER_TOKEN_FILE optionally, on a router and on every content node
+  that should enforce the shared router trust token. Point it at an owner-only
+  mode 0600 file holding one token; see [Router trust token](#router-trust-token).
 - Any provider-key environment variable named by a connection's api_key_env
   in providers.toml.
 
@@ -251,9 +254,10 @@ The router resolves the session through the shared control plane and proxies the
 request to the node that owns the account. The node stays the authentication
 authority: the router resolves the account by username, and the node re-checks
 the session, the Host and Origin, and the ownership before it touches anything.
-The request carries the placement generation in `x-eggui-placement-generation`
-and the node id in `x-eggui-node-id`; a node that does not own the account, or
-that sees a stale generation, answers `409 wrong_node` and does not create the
+The request carries the placement generation in `x-eggui-placement-generation`,
+the node id in `x-eggui-node-id`, and, when configured, the shared router trust
+token in `x-eggui-router-token`; a node that does not own the account, or that
+sees a stale generation, answers `409 wrong_node` and does not create the
 account. The router never serves account bytes itself and does not buffer a
 streamed response.
 
@@ -267,6 +271,44 @@ account is a compare-and-swap on that generation, so a retry that carries a
 stale generation is refused instead of placing the account twice. Registering a
 node increments that node's own generation, so a restarted node's old placements
 are stale by construction.
+
+### Router trust token
+
+The router and each content node can share a trust token so the node accepts a
+forwarded placement request only from a router that holds the same file. Both
+processes read `EGGUI_ROUTER_TOKEN_FILE`, which must name a regular owner-only
+file: every group or world permission is refused like the control DSN file, and
+the file must contain one visible-ASCII token. Errors name the path and the
+remedy, never the token. Create the file once and copy the same 0600 file to
+the router and every content node (or mount it as a shared secret):
+
+~~~sh
+sudo install -d -m 0700 /var/lib/eggui/config
+openssl rand -hex 32 | sudo -u eggui tee /var/lib/eggui/config/router-token >/dev/null
+sudo chmod 600 /var/lib/eggui/config/router-token
+# Set on the router and content node services:
+# EGGUI_ROUTER_TOKEN_FILE=/var/lib/eggui/config/router-token
+~~~
+
+When the router has a configured token it sends `x-eggui-router-token` on every
+forwarded request, replacing any client-supplied value; an unconfigured router
+strips a client-supplied header and sends none. A node with a configured token
+requires the matching header on every request that carries
+`x-eggui-placement-generation`, including forwarded login requests, and checks
+it before path policy, session lookup or opening any account database. A
+missing or wrong token is refused with `403 router_token_refused`; a token file
+that is missing, unreadable, malformed, non-private or not a regular file is
+refused with `503 router_token_unavailable` by both roles. The token never
+appears in a log line or a response.
+
+Backward compatibility: a node with no `EGGUI_ROUTER_TOKEN_FILE` keeps the
+existing admission rule (Host/Origin, session, placement ownership and forwarded
+generation), so routers and nodes can adopt the token one at a time. A
+configured node does require its router to send the token, and a router whose
+token file is configured but unusable refuses to forward until it is fixed. A
+direct request without `x-eggui-placement-generation` is admitted by its session
+as before; keep the node ports reachable only from the router so the header
+cannot be bypassed.
 
 ### The placement admin surface
 
@@ -437,8 +479,26 @@ read.
 The environment supplies the bucket configuration; it is not stored in the
 control-plane database or an account export. A bucket-backed backup records the
 bucket and object count, as described below. Keep credentials in the environment
-or a private credentials file. No credential reaches the control plane, a log
-line, an export or a browser response.
+or a private credentials file. `EGGUI_S3_CREDENTIALS_FILE` must be a regular
+owner-only file (mode 0600): a symlink or a file readable or writable by group or
+other is refused before any credential is read. No credential reaches the
+control plane, a log line, an export or a browser response.
+
+Verified bytes are held in a bounded process-local read cache (1 GiB by default)
+and re-verified on every hit; a corrupted entry is dropped and re-fetched, and a
+hash mismatch is never cached. Deleting an attachment that shares its SHA-256
+with another attachment keeps the bucket object and catalogue row while another
+content row still references that hash; deleting the last reference removes both
+the object and its row. If the object delete fails after the content row is
+gone, the catalogue row is kept for retry and the caller receives an error, not
+a false success.
+
+When the control-plane read that selects the account's backend fails, or when
+the stored backend name is not `local` or `s3`, attachment operations fail
+closed with `503 attachment_backend_unavailable` and write no file into the
+node's attachment directory. The same refusal applies to an `s3` account whose
+bucket configuration is missing or unreachable; a control-plane outage never
+splits an S3 account onto local disk.
 
 | Environment variable | Meaning |
 |---|---|
@@ -476,14 +536,24 @@ eggui attachments doctor [--account ID] [--data-dir PATH] [--config-dir PATH]
 ### Backups, restore and garbage collection
 
 A backup of an account on `s3` carries attachment metadata and object hashes,
-not attachment bytes, and records the bucket and object count. A local-backend
-account's backup still copies its attachment files, because there is nothing
-else to link to. On restore, the bucket is checked for every referenced hash;
-a missing or mismatched hash is reported.
+not attachment bytes, and records the bucket and object count. The manifest's
+`objects` list records the SHA-256 and byte length of every recorded object. A
+local-backend account's backup still copies its attachment files, because there
+is nothing else to link to. `eggui account import` verifies every recorded hash
+and length against the configured bucket before it writes any account file: a
+missing object fails with `attachment_object_missing`, a tampered object with
+`attachment_object_mismatch`, an unreachable bucket with
+`attachment_backend_unavailable`, and an old S3 bundle that carries objects but
+no hash list is refused with `attachment_hashes_missing` (re-export it with this
+binary). A `local` bundle keeps the existing per-file tar verification. The
+whole-install restore keeps its bucket check and, on failure, returns
+`restore_bucket_verification_failed` naming the account and hash and leaves the
+previous data directory recoverable.
 
 The garbage collector deletes an unreferenced object and its control-plane row
 together. It refuses to delete an object still referenced by a conversation, a
-Library asset or a page asset. Configure the bucket with versioning, server-side
+Library asset, a page asset or another live attachment row with the same
+SHA-256. Configure the bucket with versioning, server-side
 encryption and a lifecycle policy that expires incomplete multipart uploads and
 noncurrent versions.
 
@@ -512,6 +582,12 @@ unreachable a node falls back to its own in-memory limiter, which is weaker
 across nodes but never absent, and a crashed node's stream lease expires.
 Exceeded budgets return HTTP 429, `rate_limited`, and `Retry-After`. Editable bounds are 1–60000 requests/minute, bursts
 1–10000, and 1–128 streams.
+
+The account bucket is charged exactly once per authenticated request at the
+node's session gate, whether the request arrives directly or through the
+router; the router enforces only the source-address bucket, and a router error
+before forwarding charges no account token. The health and readiness probes
+the router serves itself name no account and consume neither bucket.
 
 GET /api/v1/healthz remains a minimal public liveness endpoint. Public
 GET /api/v1/readyz reports the control backend, its round-trip time, control
@@ -551,11 +627,14 @@ no offline service worker or push service is added.
 A multi-node cluster is delivered as a placement and routing model, not as
 automatic failover. Nothing watches for a lost node and moves its accounts by
 itself: recovery is the operator procedure above, and its cost is the backup
-interval, because the bytes come from the last backup. The router trust token
-that one plan work package named was not implemented. A request that reaches a
-node directly is not weaker than one that reaches the router, because the node
-applies the same Host, Origin and session admission the router applies, but the
-router's address should still be reachable only by the nodes.
+interval, because the bytes come from the last backup. The router trust token is
+implemented as a configured-token check: deployments without
+`EGGUI_ROUTER_TOKEN_FILE` keep the existing admission rule, and a node with the
+file requires the matching token on router-forwarded placement requests. A
+request that reaches a node directly is not weaker than one that reaches the
+router, because the node applies the same Host, Origin and session admission
+the router applies, but the router's address and the node's port should still
+be reachable only by the nodes.
 
 This milestone did not verify a systemd boot, a launchd boot, a real TLS proxy
 host, or a public-URL browser login/SSE run; those require external deployment
