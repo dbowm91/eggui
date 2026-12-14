@@ -337,6 +337,7 @@ struct Scratch {
 struct ApiClient {
     client: Client,
     base: String,
+    origin: String,
     cookie: Arc<Mutex<Option<String>>>,
 }
 
@@ -1040,6 +1041,13 @@ impl Scratch {
     }
 }
 
+fn final_client_origin(topology: Topology, base: &str) -> String {
+    match topology {
+        Topology::Router => BENCH_PUBLIC_URL.to_owned(),
+        Topology::Single => base.to_owned(),
+    }
+}
+
 fn write_marker(mut file: File) -> io::Result<()> {
     file.write_all(SCRATCH_MARKER)?;
     file.sync_all()
@@ -1053,6 +1061,7 @@ impl ApiClient {
             .build()?;
         Ok(Self {
             client,
+            origin: base.clone(),
             base,
             cookie: Arc::new(Mutex::new(None)),
         })
@@ -1063,7 +1072,7 @@ impl ApiClient {
             .client
             .request(method.clone(), format!("{}{path}", self.base));
         if method != Method::GET {
-            request = request.header(header::ORIGIN, &self.base);
+            request = request.header(header::ORIGIN, &self.origin);
         }
         if let Some(cookie) = self
             .cookie
@@ -1170,6 +1179,7 @@ impl ApiClient {
         Self {
             client: self.client.clone(),
             base,
+            origin: self.origin.clone(),
             cookie: self.cookie.clone(),
         }
     }
@@ -1278,6 +1288,7 @@ const MAX_SETUP_RETRY_AFTER_SECS: u64 = 5;
 const FIXTURE_CONCURRENCY: usize = 8;
 const MAX_PROBE_IN_FLIGHT: usize = 256;
 const BENCH_NODE_ID: &str = "eggui-bench-node";
+const BENCH_PUBLIC_URL: &str = "https://bench.eggui.test";
 const CORPUS_SEED: u64 = 0x4547_4755_4942_454e;
 
 impl BackendFiles {
@@ -2002,12 +2013,15 @@ async fn run_benchmark(options: Options) -> Result<(), BenchError> {
             }
         }
     }
-    let final_admin = admin.at_base(final_base.clone());
+    let final_origin = final_client_origin(options.topology, &final_base);
+    let mut final_admin = admin.at_base(final_base.clone());
+    final_admin.origin = final_origin.clone();
     let users = fixture
         .active_users
         .into_iter()
         .map(|mut user| {
             user.api.base = final_base.clone();
+            user.api.origin = final_origin.clone();
             user
         })
         .collect::<Vec<_>>();
@@ -2180,6 +2194,9 @@ async fn start_egg_server(
             .arg(BENCH_NODE_ID)
             .arg("--endpoint")
             .arg(endpoint);
+    }
+    if !matches!(role, ServerRole::Single) {
+        command.env("EGGUI_PUBLIC_URL", BENCH_PUBLIC_URL);
     }
     backends.apply_server_env(&mut command)?;
     let child = command.spawn()?;
@@ -3159,6 +3176,20 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn router_topology_uses_one_shared_public_origin_for_both_roles() {
+        assert_eq!(
+            final_client_origin(Topology::Router, "http://127.0.0.1:4100"),
+            BENCH_PUBLIC_URL
+        );
+        assert_eq!(
+            final_client_origin(Topology::Single, "http://127.0.0.1:4100"),
+            "http://127.0.0.1:4100"
+        );
+        let client = ApiClient::new("https://bench.eggui.test".into()).unwrap();
+        assert_eq!(client.origin, BENCH_PUBLIC_URL);
     }
 
     #[test]
