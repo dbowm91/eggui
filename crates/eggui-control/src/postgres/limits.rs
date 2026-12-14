@@ -55,6 +55,21 @@ impl PostgresControl {
         Ok(Some(row.get("tokens_milli")))
     }
 
+    /// Delete one bounded batch of stale, fully refilled rate buckets.
+    pub async fn cleanup_stale_rate_buckets(
+        &self,
+        older_than_ms: i64,
+    ) -> Result<u64, ControlError> {
+        let removed = sqlx::query(
+            "DELETE FROM rate_buckets WHERE key IN (SELECT key FROM rate_buckets WHERE updated_at_ms <= $1 AND refilled_at_ms <= $1 ORDER BY updated_at_ms,key LIMIT $2 FOR UPDATE SKIP LOCKED)",
+        )
+        .bind(older_than_ms)
+        .bind(i64::from(crate::RATE_BUCKET_CLEANUP_BATCH_SIZE))
+        .execute(self.pool())
+        .await?;
+        Ok(removed.rows_affected())
+    }
+
     /// Take one SSE stream slot for an account, or refuse when the
     /// installation-wide cap is reached.
     ///
@@ -314,5 +329,47 @@ mod tests {
                 .unwrap(),
             "a missed heartbeat frees the slot"
         );
+    }
+
+    #[tokio::test]
+    async fn stale_rate_bucket_cleanup_is_bounded_and_keeps_fresh_rows() {
+        let Some(guard) = crate::postgres::tests::isolated().await else {
+            crate::postgres::tests::skip("postgres rate-bucket cleanup test");
+            return;
+        };
+        let control = &guard.control;
+        for index in 0..=crate::RATE_BUCKET_CLEANUP_BATCH_SIZE {
+            sqlx::query(
+                "INSERT INTO rate_buckets(key,refilled_at_ms,tokens_milli,updated_at_ms) VALUES($1,100,1234,100)",
+            )
+            .bind(format!("stale-{index}"))
+            .execute(control.pool())
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO rate_buckets(key,refilled_at_ms,tokens_milli,updated_at_ms) VALUES('fresh',1001,4321,1001),('fresh-refill',1001,2345,100)",
+        )
+        .execute(control.pool())
+        .await
+        .unwrap();
+
+        assert_eq!(
+            control.cleanup_stale_rate_buckets(1_000).await.unwrap(),
+            u64::from(crate::RATE_BUCKET_CLEANUP_BATCH_SIZE)
+        );
+        assert_eq!(control.cleanup_stale_rate_buckets(1_000).await.unwrap(), 1);
+        assert_eq!(control.cleanup_stale_rate_buckets(1_000).await.unwrap(), 0);
+        let fresh = sqlx::query("SELECT tokens_milli FROM rate_buckets WHERE key='fresh'")
+            .fetch_one(control.pool())
+            .await
+            .unwrap();
+        assert_eq!(fresh.get::<i64, _>("tokens_milli"), 4_321);
+        let fresh_refill_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM rate_buckets WHERE key='fresh-refill'")
+                .fetch_one(control.pool())
+                .await
+                .unwrap();
+        assert_eq!(fresh_refill_count, 1);
     }
 }

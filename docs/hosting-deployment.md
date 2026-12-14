@@ -258,8 +258,14 @@ The request carries the placement generation in `x-eggui-placement-generation`,
 the node id in `x-eggui-node-id`, and, when configured, the shared router trust
 token in `x-eggui-router-token`; a node that does not own the account, or that
 sees a stale generation, answers `409 wrong_node` and does not create the
-account. The router never serves account bytes itself and does not buffer a
-streamed response.
+account. The router serves the embedded app shell, hashed assets and extensionless deep
+routes for `GET` and `HEAD` before account/session or placement resolution; these
+static responses use the same bytes, ETags, gzip handling and cache headers as a
+single/content server and do not open an account database or read the control
+plane. The router still never serves account bytes and does not buffer a streamed
+response. `GET /api/v1/healthz` and `GET /api/v1/readyz` are public probes; the
+login endpoint is forwarded for node authentication, and every other `/api/`
+request remains subject to session and permission checks at the owning node.
 
 The router applies the same Host and Origin admission the node applies, so a
 request that reached the wrong authority is refused at the front door rather
@@ -309,6 +315,35 @@ token file is configured but unusable refuses to forward until it is fixed. A
 direct request without `x-eggui-placement-generation` is admitted by its session
 as before; keep the node ports reachable only from the router so the header
 cannot be bypassed.
+
+### Forwarded identity and address charging
+
+The router trusts forwarding headers only when its TCP peer is the configured
+proxy. For this implementation `--trust-proxy` / `EGGUI_TRUST_PROXY=true` trusts
+`127.0.0.1` (any source port) only; it does not configure an arbitrary IP or
+CIDR. The content node has the same loopback-only setting. Thus the documented
+nginx → router → node identity chain requires each immediate hop to originate
+from loopback (for example, all three processes on one host). A router or node
+on another host does not trust a remote peer under this setting; do not treat
+this sample as a multi-host proxy trust configuration.
+
+At a trusted hop, EggUI takes the rightmost non-empty forwarded value. The
+rightmost `X-Forwarded-For` address becomes the effective client; a malformed
+rightmost address falls back to the TCP peer, never an earlier client-supplied
+prefix. The router replaces incoming `X-Forwarded-For`, `X-Forwarded-Proto` and
+`X-Forwarded-Host` with one canonical value each before forwarding. The nginx
+example overwrites `X-Forwarded-For` with `$remote_addr`; do not append or trust
+headers from clients or an unconfigured proxy/CDN.
+
+For a request that traverses the router, the router charges the source-address
+bucket before account/session resolution. A content node skips its address
+charge only when it verifies the configured shared router token on the
+placement-marked request; direct node requests still charge once. Configure the
+same `EGGUI_ROUTER_TOKEN_FILE` on the router and every node to guarantee one
+address charge per API request. Without the token on both sides, each hop keeps
+charging rather than trusting a caller-supplied skip marker. The account budget
+is charged once at the node. Router-served static responses do not use the
+control-plane address bucket; configure edge connection/flood limits separately.
 
 ### The placement admin surface
 
@@ -569,25 +604,36 @@ the bytes, and that `doctor` reports the mismatch.
 
 ## Limits, health, and readiness
 
-The login limiter allows five failed attempts per normalized username/source
-address pair in a rolling 15-minute window. In addition, the Server tab controls
-per-account API requests/minute and burst, global per-source-address
-requests/minute and burst, and concurrent SSE streams per account. Defaults are
-600/minute, burst 60, and 8 streams. Limits are persisted in the control
-database and applied immediately. The counters that enforce them are rows too:
-an API bucket is a token bucket keyed by account or source address, and a
-stream slot is a lease with a 15-second heartbeat and a 30-second expiry, so
-every node sharing one control plane shares one budget. While that plane is
-unreachable a node falls back to its own in-memory limiter, which is weaker
-across nodes but never absent, and a crashed node's stream lease expires.
-Exceeded budgets return HTTP 429, `rate_limited`, and `Retry-After`. Editable bounds are 1–60000 requests/minute, bursts
-1–10000, and 1–128 streams.
+The login limiter allows five failed attempts per normalized username and
+effective client-address pair in a rolling 15-minute window. It is in-memory and
+per process, so failures are not shared across routers and restart clears them.
+Its map is capped at 4,096 keys and six timestamps per key; expired entries and
+oldest unlocked entries are reclaimed, while active lockouts are not evicted.
+The Server tab controls per-account API requests/minute and burst, global
+per-source-address requests/minute and burst, and concurrent SSE streams per
+account. Defaults are 600/minute, burst 600, and 8 streams. Limits are persisted
+in the control database and applied immediately. An API bucket is a token bucket
+keyed by account or effective source address, and a stream slot is a lease with
+a 15-second heartbeat and a 30-second expiry, so every node sharing one control
+plane shares one budget. While that plane is unreachable a node falls back to
+its own in-memory limiter, which is weaker across nodes but never absent, and a
+crashed node's stream lease expires. Exceeded budgets return HTTP 429,
+`rate_limited`, and `Retry-After`. Editable bounds are 1–60000 requests/minute,
+bursts 1–10000, and 1–128 streams.
 
-The account bucket is charged exactly once per authenticated request at the
-node's session gate, whether the request arrives directly or through the
-router; the router enforces only the source-address bucket, and a router error
-before forwarding charges no account token. The health and readiness probes
-the router serves itself name no account and consume neither bucket.
+Rate-bucket rows are cleaned hourly by router and server roles in batches of at
+most 500. A row is deleted only when both `updated_at_ms` and `refilled_at_ms`
+are at least eight days old; this exceeds the slowest permitted full refill
+(10,000 tokens at one token/minute), so a later charge recreates a full bucket.
+No schema change is required.
+
+The router charges the effective-source address bucket once before resolving an
+account. With the shared router token configured on the router and every node,
+the node skips only that verified forwarded address charge; a direct node
+request still charges once. Without the token on both sides, router-forwarded
+requests may consume one address token at each hop. The account bucket is charged
+exactly once at the node, and a router error before forwarding charges no
+account token. Health and readiness probes are exempt from both buckets.
 
 GET /api/v1/healthz remains a minimal public liveness endpoint. Public
 GET /api/v1/readyz reports the control backend, its round-trip time, control

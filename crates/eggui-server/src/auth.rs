@@ -14,7 +14,7 @@
 
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     str::FromStr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -248,6 +248,8 @@ pub struct PeerAddr(pub Option<SocketAddr>);
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RequestSecurity {
     pub secure_cookies: bool,
+    /// The trusted effective client address used for limits and audit sources.
+    pub effective_client_addr: Option<IpAddr>,
 }
 
 impl<S> FromRequestParts<S> for PeerAddr
@@ -347,32 +349,80 @@ impl AuthState {
 /// configured one requires the matching header whenever a request carries
 /// `x-eggui-placement-generation`. Missing and wrong tokens share one refusal
 /// so the response does not say which part failed.
-fn router_token_refusal(state: &AuthState, headers: &HeaderMap) -> Option<Response> {
+#[derive(Debug, Clone, Copy)]
+enum RouterTokenRefusal {
+    Unavailable,
+    Refused,
+}
+
+impl RouterTokenRefusal {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Unavailable => error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "router_token_unavailable",
+                "The node's router trust token is not configured correctly.",
+            ),
+            Self::Refused => error_response(
+                StatusCode::FORBIDDEN,
+                "router_token_refused",
+                "The request did not carry a valid router trust token.",
+            ),
+        }
+    }
+}
+
+fn verified_router_forward(
+    state: &AuthState,
+    headers: &HeaderMap,
+) -> Result<bool, RouterTokenRefusal> {
     if !headers.contains_key(PLACEMENT_GENERATION_HEADER) {
-        return None;
+        return Ok(false);
     }
     match &state.router_token {
-        RouterTokenConfig::Unconfigured => None,
-        RouterTokenConfig::Invalid(_) => Some(error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "router_token_unavailable",
-            "The node's router trust token is not configured correctly.",
-        )),
+        // Without a configured token, retain the existing admission behavior
+        // and charge this node's address budget.
+        RouterTokenConfig::Unconfigured => Ok(false),
+        RouterTokenConfig::Invalid(_) => Err(RouterTokenRefusal::Unavailable),
         RouterTokenConfig::Configured(expected) => {
             let presented = headers
                 .get(ROUTER_TOKEN_HEADER)
                 .and_then(|value| value.to_str().ok())
                 .map(str::as_bytes);
             match presented {
-                Some(presented) if expected.matches(presented) => None,
-                _ => Some(error_response(
-                    StatusCode::FORBIDDEN,
-                    "router_token_refused",
-                    "The request did not carry a valid router trust token.",
-                )),
+                Some(presented) if expected.matches(presented) => Ok(true),
+                _ => Err(RouterTokenRefusal::Refused),
             }
         }
     }
+}
+
+pub(crate) async fn admit_address_request(
+    state: &AuthState,
+    headers: &HeaderMap,
+    effective_client_addr: IpAddr,
+) -> Result<(), AddressAdmissionRefusal> {
+    let verified_forward = verified_router_forward(state, headers)
+        .map_err(|refusal| AddressAdmissionRefusal::RouterToken(refusal.into_response()))?;
+    if !verified_forward {
+        state
+            .shared_limits
+            .check_address_request(effective_client_addr)
+            .await
+            .map_err(AddressAdmissionRefusal::RateLimit)?;
+    }
+    Ok(())
+}
+
+pub(crate) enum AddressAdmissionRefusal {
+    RouterToken(Response),
+    RateLimit(crate::rate_limit::RateLimitRefusal),
+}
+
+fn router_token_refusal(state: &AuthState, headers: &HeaderMap) -> Option<Response> {
+    verified_router_forward(state, headers)
+        .err()
+        .map(RouterTokenRefusal::into_response)
 }
 
 /// H012: the node refuses a request for an account it does not own.
@@ -403,6 +453,9 @@ fn ownership_refused(refusal: &crate::node_agent::OwnershipRefusal, node_id: &st
 /// The failed-login counter. It lives in memory on purpose: a restart
 /// clears it, and a restart ends the continuity of every live session
 /// anyway.
+pub const MAX_LOGIN_FAILURE_KEYS: usize = 4_096;
+const MAX_LOGIN_FAILURE_TIMESTAMPS: usize = LOGIN_FAILURE_LIMIT + 1;
+
 #[derive(Debug, Default)]
 pub struct LoginLimiter {
     failures: Mutex<HashMap<String, Vec<Instant>>>,
@@ -430,9 +483,8 @@ impl LoginLimiter {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = Instant::now();
         failures.retain(|_, stamps| {
-            stamps
-                .iter()
-                .any(|stamp| now.duration_since(*stamp) < LOGIN_FAILURE_WINDOW)
+            stamps.retain(|stamp| now.duration_since(*stamp) < LOGIN_FAILURE_WINDOW);
+            !stamps.is_empty()
         });
         failures.get(&key).map(|stamps| stamps.len()).unwrap_or(0)
     }
@@ -446,8 +498,11 @@ impl LoginLimiter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = Instant::now();
+        failures.retain(|_, stamps| {
+            stamps.retain(|stamp| now.duration_since(*stamp) < LOGIN_FAILURE_WINDOW);
+            !stamps.is_empty()
+        });
         let stamps = failures.get_mut(&key)?;
-        stamps.retain(|stamp| now.duration_since(*stamp) < LOGIN_FAILURE_WINDOW);
         if stamps.len() < LOGIN_FAILURE_LIMIT {
             return None;
         }
@@ -463,9 +518,29 @@ impl LoginLimiter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = Instant::now();
+        failures.retain(|_, stamps| {
+            stamps.retain(|stamp| now.duration_since(*stamp) < LOGIN_FAILURE_WINDOW);
+            !stamps.is_empty()
+        });
+        if !failures.contains_key(&key) && failures.len() >= MAX_LOGIN_FAILURE_KEYS {
+            // Expired keys were removed above. Reclaim an unlocked key; never
+            // evict an active lockout just to admit a new username.
+            let oldest_unlocked = failures
+                .iter()
+                .filter(|(_, stamps)| stamps.len() < LOGIN_FAILURE_LIMIT)
+                .min_by_key(|(_, stamps)| stamps.first().copied().unwrap_or(now))
+                .map(|(key, _)| key.clone());
+            match oldest_unlocked {
+                Some(oldest) => {
+                    failures.remove(&oldest);
+                }
+                None => return,
+            }
+        }
         let stamps = failures.entry(key).or_default();
-        stamps.retain(|stamp| now.duration_since(*stamp) < LOGIN_FAILURE_WINDOW);
-        stamps.push(now);
+        if stamps.len() < MAX_LOGIN_FAILURE_TIMESTAMPS {
+            stamps.push(now);
+        }
     }
 
     /// Forget the failures of one key after a successful login.
@@ -629,7 +704,7 @@ pub async fn login(
         .map(|Extension(security)| security.secure_cookies)
         .unwrap_or(state.secure_cookies);
     let username = payload.username.trim().to_owned();
-    let source = source_of(peer);
+    let source = source_for_request(peer, security.as_ref());
     // The lock is checked before the hash comparison, so a locked account
     // costs nothing and answers the same way for every caller.
     if let Some(wait) = state.limiter.retry_after(&username, &source) {
@@ -686,7 +761,7 @@ pub async fn logout(
                 .logout_session_audited(
                     &session.id,
                     Some(&session.account_id),
-                    Some(&source_of(peer)),
+                    Some(&source_for_request(peer, security.as_ref())),
                     eggui_control::now_ms(),
                 )
                 .await
@@ -742,7 +817,7 @@ pub async fn change_password(
     if let Err(reason) = validate_new_password(&payload.new_password) {
         return weak_password(&reason);
     }
-    let source = source_of(peer);
+    let source = source_for_request(peer, security.as_ref());
     let account = match state.control.account_by_id(&context.account_id).await {
         Ok(Some(account)) => account,
         Ok(None) => return unauthenticated("A valid session is required."),
@@ -896,6 +971,16 @@ pub fn ensure_bind_allowed(bind: SocketAddr, must_change_password: bool) -> Resu
 fn source_of(peer: Option<SocketAddr>) -> String {
     peer.map(|addr| addr.ip().to_string())
         .unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn source_for_request(
+    peer: Option<SocketAddr>,
+    security: Option<&Extension<RequestSecurity>>,
+) -> String {
+    security
+        .and_then(|Extension(security)| security.effective_client_addr)
+        .map(|address| address.to_string())
+        .unwrap_or_else(|| source_of(peer))
 }
 
 /// The user agent a session records.
@@ -1262,6 +1347,64 @@ mod tests {
         assert!(wait <= LOGIN_FAILURE_WINDOW);
         assert!(limiter.retry_after("ADMIN", "127.0.0.1").is_some());
         assert!(limiter.retry_after("admin", "127.0.0.2").is_none());
+    }
+
+    #[test]
+    fn request_security_makes_the_effective_client_the_login_source() {
+        let peer: SocketAddr = "127.0.0.1:44321".parse().unwrap();
+        let effective_client_addr = "198.51.100.7".parse().unwrap();
+        let security = Extension(RequestSecurity {
+            secure_cookies: true,
+            effective_client_addr: Some(effective_client_addr),
+        });
+        assert_eq!(
+            source_for_request(Some(peer), Some(&security)),
+            "198.51.100.7"
+        );
+        assert_eq!(source_for_request(Some(peer), None), "127.0.0.1");
+    }
+
+    #[test]
+    fn the_login_failure_map_and_each_key_stay_bounded() {
+        let limiter = LoginLimiter::new();
+        for index in 0..=MAX_LOGIN_FAILURE_KEYS {
+            limiter.record_failure(&format!("user-{index}"), "192.0.2.1");
+        }
+        let failures = limiter
+            .failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(failures.len(), MAX_LOGIN_FAILURE_KEYS);
+        assert!(
+            failures
+                .values()
+                .all(|stamps| { stamps.len() <= MAX_LOGIN_FAILURE_TIMESTAMPS })
+        );
+    }
+
+    #[test]
+    fn a_full_set_of_active_lockouts_is_not_evicted_for_new_usernames() {
+        let limiter = LoginLimiter::new();
+        let now = Instant::now();
+        {
+            let mut failures = limiter
+                .failures
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for index in 0..MAX_LOGIN_FAILURE_KEYS {
+                failures.insert(
+                    LoginLimiter::key(&format!("locked-{index}"), "192.0.2.1"),
+                    vec![now; LOGIN_FAILURE_LIMIT],
+                );
+            }
+        }
+        limiter.record_failure("new-user", "192.0.2.1");
+        assert_eq!(
+            limiter.failures.lock().unwrap().len(),
+            MAX_LOGIN_FAILURE_KEYS
+        );
+        assert!(limiter.retry_after("locked-0", "192.0.2.1").is_some());
+        assert_eq!(limiter.failure_count("new-user", "192.0.2.1"), 0);
     }
 
     #[test]

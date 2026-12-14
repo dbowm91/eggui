@@ -32,6 +32,12 @@ use tokio::task;
 /// The control schema version this binary understands.
 pub const CONTROL_SCHEMA_VERSION: i64 = 9;
 
+/// Rate buckets are safe to forget only after every valid setting would refill
+/// the maximum burst. Eight days exceeds 10,000 tokens at one token per minute.
+pub const RATE_BUCKET_CLEANUP_HORIZON_MS: i64 = 8 * 24 * 60 * 60 * 1_000;
+/// Maximum rows one periodic cleanup call may delete.
+pub const RATE_BUCKET_CLEANUP_BATCH_SIZE: u32 = 500;
+
 /// The maximum number of live sessions one account may hold.
 pub const MAX_SESSIONS_PER_ACCOUNT: usize = 10;
 
@@ -1008,6 +1014,28 @@ impl SqliteControl {
         .await
     }
 
+    /// Delete one bounded batch of rate buckets fully older than the caller's
+    /// safe full-refill cutoff. Both timestamps must be stale, so active rows
+    /// are retained. Repeating this idempotent operation drains the backlog.
+    pub async fn cleanup_stale_rate_buckets(
+        &self,
+        older_than_ms: i64,
+    ) -> Result<u64, ControlError> {
+        let batch_size = i64::from(RATE_BUCKET_CLEANUP_BATCH_SIZE);
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let removed = transaction.execute(
+                "DELETE FROM rate_buckets WHERE key IN (SELECT key FROM rate_buckets WHERE updated_at_ms <= ?1 AND refilled_at_ms <= ?1 ORDER BY updated_at_ms,key LIMIT ?2)",
+                rusqlite::params![older_than_ms, batch_size],
+            )?;
+            transaction.commit()?;
+            Ok(removed as u64)
+        })
+        .await
+    }
+
     /// Take one SSE stream slot for an account, or refuse when the
     /// installation-wide cap is reached.
     ///
@@ -1385,6 +1413,62 @@ mod tests {
                 .unwrap();
             assert_eq!(found, 1, "schema 6 should create {table}");
         }
+    }
+
+    // SQLite-only: cleanup deletes at most one batch and leaves fresh bucket state untouched.
+    #[tokio::test]
+    async fn stale_rate_bucket_cleanup_is_bounded_and_preserves_fresh_levels() {
+        let (store, _directory) = store().await;
+        let connection = Connection::open(store.path().expect("a sqlite fixture")).unwrap();
+        for index in 0..=RATE_BUCKET_CLEANUP_BATCH_SIZE {
+            connection
+                .execute(
+                    "INSERT INTO rate_buckets(key,refilled_at_ms,tokens_milli,updated_at_ms) VALUES(?1,100,1234,100)",
+                    [format!("stale-{index}")],
+                )
+                .unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO rate_buckets(key,refilled_at_ms,tokens_milli,updated_at_ms) VALUES('fresh',1001,4321,1001)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO rate_buckets(key,refilled_at_ms,tokens_milli,updated_at_ms) VALUES('fresh-refill',1001,2345,100)",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+
+        assert_eq!(
+            store.cleanup_stale_rate_buckets(1_000).await.unwrap(),
+            u64::from(RATE_BUCKET_CLEANUP_BATCH_SIZE)
+        );
+        assert_eq!(store.cleanup_stale_rate_buckets(1_000).await.unwrap(), 1);
+        assert_eq!(store.cleanup_stale_rate_buckets(1_000).await.unwrap(), 0);
+
+        let connection = Connection::open(store.path().expect("a sqlite fixture")).unwrap();
+        let fresh_tokens: i64 = connection
+            .query_row(
+                "SELECT tokens_milli FROM rate_buckets WHERE key='fresh'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(fresh_tokens, 4_321);
+        let fresh_refill_count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM rate_buckets WHERE key='fresh-refill'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            fresh_refill_count, 1,
+            "a fresh refill timestamp protects a row"
+        );
     }
 
     // SQLite-only: the newer-version fixture is made by directly changing PRAGMA user_version.

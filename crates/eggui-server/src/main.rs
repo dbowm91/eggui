@@ -1323,6 +1323,7 @@ async fn run_router(
         limiter,
     ));
     limits.spawn_lease_heartbeat();
+    spawn_rate_bucket_cleanup(control.as_ref().clone());
     let app = router::router(router::RouterState::new(
         control.clone(),
         sessions,
@@ -1356,6 +1357,22 @@ async fn run_router(
     handle.shutdown();
     handle.wait().await;
     Ok(())
+}
+
+/// Periodically remove one bounded batch of rate buckets older than the safe
+/// full-refill horizon. Every server role and the router runs this independently.
+fn spawn_rate_bucket_cleanup(control: ControlStore) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60 * 60));
+        loop {
+            interval.tick().await;
+            let cutoff = eggui_control::now_ms()
+                .saturating_sub(eggui_control::RATE_BUCKET_CLEANUP_HORIZON_MS);
+            if let Err(error) = control.cleanup_stale_rate_buckets(cutoff).await {
+                tracing::warn!(%error, "stale rate-bucket cleanup failed");
+            }
+        }
+    });
 }
 
 /// H020: a restore whose bucket verification failed reports the account and
@@ -2082,6 +2099,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     // H011: the shared SSE leases are renewed for the life of the process,
     // so a killed node is the only way one can be left behind.
     state.auth.shared_limits.spawn_lease_heartbeat();
+    spawn_rate_bucket_cleanup(control.as_ref().clone());
     state.auth.accounts = Some(registry.clone());
     state.node_identity = Some(node.identity().clone());
     // H012: a content node in a cluster refuses a request for an account it
@@ -25484,8 +25502,17 @@ async fn fallback(state: AppState, request: Request) -> Response {
         && !path.starts_with("/api/")
         && matches!(*request.method(), Method::GET | Method::HEAD)
     {
-        let mut response =
-            with_security_headers(&state, static_response(request.uri(), request.headers()));
+        let effective = hosting::effective_request(
+            request_peer(&request),
+            request.headers(),
+            &state.hosting_config,
+        );
+        let mut response = static_response_with_security_headers(
+            request.method(),
+            request.uri(),
+            request.headers(),
+            &effective.scheme,
+        );
         // The bounded tabular worker is served from the app origin, but its
         // script response gets its own no-network policy. The app shell CSP is
         // unchanged; this only tightens the worker asset (M003).
@@ -25501,6 +25528,43 @@ async fn fallback(state: AppState, request: Request) -> Response {
     }
     let error = ApiError::new("not_found", "The requested route was not found.");
     with_security_headers(&state, (StatusCode::NOT_FOUND, Json(error)).into_response())
+}
+
+/// Serve the embedded app shell and static assets for both server roles.
+///
+/// The router calls this before account resolution; the node fallback uses the
+/// same byte, cache, ETag, compression and traversal implementation.
+pub(crate) fn static_response_for_request(
+    method: &Method,
+    uri: &Uri,
+    request_headers: &HeaderMap,
+) -> Response {
+    if !matches!(*method, Method::GET | Method::HEAD) {
+        return with_not_found_response();
+    }
+    static_response(uri, request_headers)
+}
+
+/// Add the app's default security policy to the shared static response.
+///
+/// Both the router and node use this wrapper so the shell and its assets have
+/// the same CSP and scheme-dependent HSTS behavior at either role.
+pub(crate) fn static_response_with_security_headers(
+    method: &Method,
+    uri: &Uri,
+    request_headers: &HeaderMap,
+    scheme: &str,
+) -> Response {
+    with_security_headers_and_csp(
+        static_response_for_request(method, uri, request_headers),
+        scheme,
+        HeaderValue::from_static(plugins::BASE_APP_CSP),
+    )
+}
+
+fn with_not_found_response() -> Response {
+    let error = ApiError::new("not_found", "The requested route was not found.");
+    (StatusCode::NOT_FOUND, Json(error)).into_response()
 }
 
 fn is_worker_asset(path: &str) -> bool {
@@ -25546,18 +25610,20 @@ async fn admission(state: AppState, mut request: Request, next: Next) -> Respons
     let effective = hosting::effective_request(peer, request.headers(), &state.hosting_config);
     let security = auth::RequestSecurity {
         secure_cookies: hosting::session_cookie_secure(&effective.scheme),
+        effective_client_addr: Some(effective.client_addr),
     };
-    if let Err(refusal) = state
-        .auth
-        .shared_limits
-        .check_address_request(effective.client_addr)
-        .await
-    {
-        return with_security_headers_for_scheme(
-            &state,
-            rate_limit_response(refusal),
-            &effective.scheme,
-        );
+    match auth::admit_address_request(&state.auth, request.headers(), effective.client_addr).await {
+        Ok(()) => {}
+        Err(auth::AddressAdmissionRefusal::RouterToken(response)) => {
+            return with_security_headers_for_scheme(&state, response, &effective.scheme);
+        }
+        Err(auth::AddressAdmissionRefusal::RateLimit(refusal)) => {
+            return with_security_headers_for_scheme(
+                &state,
+                rate_limit_response(refusal),
+                &effective.scheme,
+            );
+        }
     }
 
     if !state.host_allowlist.is_host_allowed(&effective.host) {
@@ -25654,10 +25720,26 @@ fn with_security_headers(state: &AppState, response: Response) -> Response {
 
 fn with_security_headers_for_scheme(
     state: &AppState,
-    mut response: Response,
+    response: Response,
     scheme: &str,
 ) -> Response {
     let frameable_document = response.extensions().get::<FrameableDocument>().is_some();
+    // A hand-built header can only fail if the CSP is not ASCII; fall back to
+    // the unmodified shell policy rather than sending no policy at all.
+    let csp = if frameable_document {
+        HeaderValue::from_static("frame-ancestors 'self'")
+    } else {
+        HeaderValue::from_str(&state.csp)
+            .unwrap_or_else(|_| HeaderValue::from_static(plugins::BASE_APP_CSP))
+    };
+    with_security_headers_and_csp(response, scheme, csp)
+}
+
+fn with_security_headers_and_csp(
+    mut response: Response,
+    scheme: &str,
+    csp: HeaderValue,
+) -> Response {
     let headers = response.headers_mut();
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -25667,14 +25749,6 @@ fn with_security_headers_for_scheme(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    // A hand-built header can only fail if the CSP is not ASCII; fall back to
-    // the unmodified shell policy rather than sending no policy at all.
-    let csp = if frameable_document {
-        HeaderValue::from_static("frame-ancestors 'self'")
-    } else {
-        HeaderValue::from_str(&state.csp)
-            .unwrap_or_else(|_| HeaderValue::from_static(plugins::BASE_APP_CSP))
-    };
     headers.insert(header::CONTENT_SECURITY_POLICY, csp);
     if let Some(value) = hosting::hsts_header_value(scheme) {
         headers.insert(

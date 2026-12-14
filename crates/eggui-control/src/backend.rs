@@ -1026,6 +1026,17 @@ impl ControlStore {
         }
     }
 
+    /// Delete one bounded batch of stale, fully refilled rate buckets.
+    pub async fn cleanup_stale_rate_buckets(
+        &self,
+        older_than_ms: i64,
+    ) -> Result<u64, ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.cleanup_stale_rate_buckets(older_than_ms).await,
+            Inner::Postgres(postgres) => postgres.cleanup_stale_rate_buckets(older_than_ms).await,
+        }
+    }
+
     /// Take one SSE stream slot for an account.
     pub async fn acquire_stream_lease(
         &self,

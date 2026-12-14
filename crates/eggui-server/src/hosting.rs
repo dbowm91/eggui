@@ -298,34 +298,37 @@ pub fn effective_request(
     if !is_trusted_proxy(peer, config) {
         return result;
     }
-    if let Some(proto) = first_forwarded_value(headers, "x-forwarded-proto") {
+    if let Some(proto) = rightmost_forwarded_value(headers, "x-forwarded-proto") {
         let proto = proto.to_ascii_lowercase();
         if matches!(proto.as_str(), "http" | "https") {
             result.scheme = proto;
         }
     }
-    if let Some(host) = first_forwarded_value(headers, "x-forwarded-host")
+    if let Some(host) = rightmost_forwarded_value(headers, "x-forwarded-host")
         && normalize_authority(host).is_some()
     {
         result.host = host.to_owned();
     }
     if let Some(address) =
-        first_forwarded_value(headers, "x-forwarded-for").and_then(parse_forwarded_ip)
+        rightmost_forwarded_value(headers, "x-forwarded-for").and_then(parse_forwarded_ip)
     {
         result.client_addr = address;
     }
     result
 }
 
-fn first_forwarded_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+/// Select the rightmost non-empty proxy value. If it is malformed, the caller
+/// deliberately falls back to the raw peer rather than trusting an earlier
+/// (potentially client-supplied) value.
+fn rightmost_forwarded_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
-        .get(name)?
-        .to_str()
-        .ok()?
-        .split(',')
-        .next()
+        .get_all(name)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
         .map(str::trim)
         .filter(|value| !value.is_empty())
+        .next_back()
 }
 
 fn parse_forwarded_ip(value: &str) -> Option<IpAddr> {
@@ -643,16 +646,32 @@ mod tests {
         let trusted: SocketAddr = "127.0.0.1:54321".parse().unwrap();
         let mut headers = HeaderMap::new();
         headers.insert("host", "internal:4173".parse().unwrap());
-        headers.insert("x-forwarded-proto", "https".parse().unwrap());
-        headers.insert("x-forwarded-host", "eggui.example.test".parse().unwrap());
-        headers.insert("x-forwarded-for", "203.0.113.7".parse().unwrap());
+        headers.insert("x-forwarded-proto", "http, https".parse().unwrap());
+        headers.insert(
+            "x-forwarded-host",
+            "spoofed.example.test, eggui.example.test".parse().unwrap(),
+        );
+        headers.insert(
+            "x-forwarded-for",
+            "203.0.113.9, 198.51.100.7".parse().unwrap(),
+        );
         assert!(is_trusted_proxy(trusted, &settings));
         let effective = effective_request(trusted, &headers, &settings);
         assert_eq!(effective.scheme, "https");
         assert_eq!(effective.host, "eggui.example.test");
         assert_eq!(
             effective.client_addr,
-            "203.0.113.7".parse::<IpAddr>().unwrap()
+            "198.51.100.7".parse::<IpAddr>().unwrap()
+        );
+        let mut malformed = headers.clone();
+        malformed.insert(
+            "x-forwarded-for",
+            "203.0.113.9, not-an-address".parse().unwrap(),
+        );
+        assert_eq!(
+            effective_request(trusted, &malformed, &settings).client_addr,
+            trusted.ip(),
+            "a malformed rightmost value must not fall back to a spoofable prefix"
         );
         assert!(session_cookie_secure(&effective.scheme));
         assert_eq!(

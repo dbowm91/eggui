@@ -294,6 +294,26 @@ async fn proxy_request(
     peer: crate::auth::PeerAddr,
     mut request: Request,
 ) -> Response {
+    // The shell and assets are intentionally public, including when router
+    // token configuration is invalid; the token protects API forwarding, not
+    // static content. Keep their scheme-aware security headers in parity with
+    // the node's static fallback without a control-plane read.
+    let path = request.uri().path();
+    if path != "/api" && !path.starts_with("/api/") {
+        let effective = crate::hosting::effective_request(
+            peer.0
+                .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
+            request.headers(),
+            &inner.state.hosting_config,
+        );
+        return crate::static_response_with_security_headers(
+            request.method(),
+            request.uri(),
+            request.headers(),
+            &effective.scheme,
+        );
+    }
+
     // H012/H021: a configured-but-unusable token file fails closed before
     // any account, placement or node work. Health and readiness are served
     // directly and stay available to the operator.
@@ -303,6 +323,24 @@ async fn proxy_request(
     ) {
         return router_token_unavailable_response();
     }
+    let effective = crate::hosting::effective_request(
+        peer.0
+            .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
+        request.headers(),
+        &inner.state.hosting_config,
+    );
+    if peer.0.is_some()
+        && let Err(refusal) = inner
+            .state
+            .shared_limits
+            .check_address_request(effective.client_addr)
+            .await
+    {
+        return rate_limited_response(refusal.retry_after_seconds);
+    }
+
+    // Charge API scans before login/session lookup. The account budget stays
+    // charged exactly once by the owning node's require_session gate.
     let account_id = match resolve_account(&inner, &mut request).await {
         Ok(Some(account_id)) => account_id,
         Ok(None) => {
@@ -313,22 +351,6 @@ async fn proxy_request(
         }
         Err(response) => return response,
     };
-
-    if let Some(address) = peer.0.map(|address| address.ip())
-        && let Err(refusal) = inner
-            .state
-            .shared_limits
-            .check_address_request(address)
-            .await
-    {
-        return rate_limited_response(refusal.retry_after_seconds);
-    }
-    // H021: the router owns only the source-address budget. The account
-    // bucket is charged exactly once by the owning node's `require_session`
-    // gate, for both directly served and router-forwarded requests. Do not
-    // charge it here: doing so spends two tokens per proxied request. The
-    // only API routes the router serves itself are `/api/v1/healthz` and
-    // `/api/v1/readyz`, which are public probes and name no account.
 
     let placement = match inner.placement_for(&account_id).await {
         Ok(Some(placement)) => placement,
@@ -395,7 +417,7 @@ async fn proxy_request(
         );
     }
 
-    forward_request(&inner, request, &placement, &node).await
+    forward_request(&inner, request, &placement, &node, &effective).await
 }
 
 async fn resolve_account(
@@ -468,6 +490,7 @@ async fn forward_request(
     request: Request,
     placement: &AccountPlacement,
     node: &Node,
+    effective: &crate::hosting::EffectiveRequest,
 ) -> Response {
     let (parts, body) = request.into_parts();
     let path_and_query = parts
@@ -481,6 +504,10 @@ async fn forward_request(
     for (name, value) in &parts.headers {
         if name == header::HOST
             || is_hop_header(name, &request_hop_headers)
+            || matches!(
+                name.as_str(),
+                "x-forwarded-for" | "x-forwarded-proto" | "x-forwarded-host"
+            )
             // H021: never forward a client-supplied router token. A configured
             // router inserts its own below; an unconfigured router forwards none.
             || name.as_str() == crate::auth::ROUTER_TOKEN_HEADER
@@ -489,6 +516,22 @@ async fn forward_request(
         }
         headers.append(name.clone(), value.clone());
     }
+    let forwarded_client = match HeaderValue::from_str(&effective.client_addr.to_string()) {
+        Ok(value) => value,
+        Err(_) => return bad_gateway_response(),
+    };
+    let forwarded_scheme = match HeaderValue::from_str(&effective.scheme) {
+        Ok(value) => value,
+        Err(_) => return bad_gateway_response(),
+    };
+    let forwarded_host = match HeaderValue::from_str(&effective.host) {
+        Ok(value) => value,
+        Err(_) => return bad_gateway_response(),
+    };
+    headers.insert("x-forwarded-for", forwarded_client);
+    headers.insert("x-forwarded-proto", forwarded_scheme);
+    headers.insert("x-forwarded-host", forwarded_host);
+
     let generation = match HeaderValue::from_str(&placement.generation.to_string()) {
         Ok(value) => value,
         Err(_) => return bad_gateway_response(),
@@ -709,6 +752,9 @@ mod tests {
         generation: Option<String>,
         node_id: Option<String>,
         router_token: Option<String>,
+        forwarded_for: Option<String>,
+        forwarded_proto: Option<String>,
+        forwarded_host: Option<String>,
         body: Vec<u8>,
     }
 
@@ -895,6 +941,72 @@ mod tests {
             .with_state(state)
     }
 
+    #[derive(Clone)]
+    struct TestNodeAdmission {
+        auth: crate::auth::AuthState,
+        hosting_config: Arc<crate::hosting::PublicConfig>,
+    }
+
+    async fn test_node_address_admission(
+        State(state): State<TestNodeAdmission>,
+        request: Request<Body>,
+        next: axum::middleware::Next,
+    ) -> Response {
+        let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let effective =
+            crate::hosting::effective_request(peer, request.headers(), &state.hosting_config);
+        match crate::auth::admit_address_request(
+            &state.auth,
+            request.headers(),
+            effective.client_addr,
+        )
+        .await
+        {
+            Ok(()) => next.run(request).await,
+            Err(crate::auth::AddressAdmissionRefusal::RouterToken(response)) => response,
+            Err(crate::auth::AddressAdmissionRefusal::RateLimit(refusal)) => {
+                rate_limited_response(refusal.retry_after_seconds)
+            }
+        }
+    }
+
+    fn node_gate_app_with_address_admission(
+        control: Arc<ControlStore>,
+        node_id: &str,
+        limits: crate::rate_limit::Limits,
+        router_token: crate::auth::RouterTokenConfig,
+    ) -> Router {
+        let fallback = crate::rate_limit::RateLimiter::new();
+        fallback.set_limits(limits);
+        let mut auth = crate::auth::AuthState::new(control.clone());
+        auth.enforce = true;
+        auth.shared_limits =
+            crate::rate_limit::SharedLimits::new(control.as_ref().clone(), node_id, fallback);
+        auth.router_token = router_token;
+        auth.placement = Some(Arc::new(crate::node_agent::PlacementGuard::new(
+            control, node_id,
+        )));
+        let hosting_config = Arc::new(crate::hosting::PublicConfig {
+            bind: "127.0.0.1:4173".parse().unwrap(),
+            public_url: None,
+            trust_proxy: Some("127.0.0.1:0".parse().unwrap()),
+        });
+        Router::new()
+            .route("/api/v1/auth/me", get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn_with_state(
+                auth.clone(),
+                crate::auth::require_session,
+            ))
+            .layer(axum::middleware::from_fn_with_state(
+                TestNodeAdmission {
+                    auth: auth.clone(),
+                    hosting_config,
+                },
+                test_node_address_admission,
+            ))
+            .with_state(auth)
+    }
+
     fn bucket_tokens_milli(directory: &tempfile::TempDir, key: &str) -> Option<i64> {
         let connection = rusqlite::Connection::open(directory.path().join("control.sqlite3"))
             .expect("open control database directly");
@@ -970,6 +1082,21 @@ mod tests {
             .get(crate::auth::ROUTER_TOKEN_HEADER)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
+        let forwarded_for = request
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let forwarded_proto = request
+            .headers()
+            .get("x-forwarded-proto")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let forwarded_host = request
+            .headers()
+            .get("x-forwarded-host")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let body = to_bytes(request.into_body(), LOGIN_BODY_LIMIT)
             .await
             .expect("read fake-node request body")
@@ -980,6 +1107,9 @@ mod tests {
             generation,
             node_id,
             router_token,
+            forwarded_for,
+            forwarded_proto,
+            forwarded_host,
             body,
         });
         (StatusCode::OK, "fake node").into_response()
@@ -1010,6 +1140,116 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(response_json(response).await["error"]["code"], "no_account");
+    }
+
+    #[tokio::test]
+    async fn the_router_serves_the_shared_app_shell_assets_and_deep_routes_without_a_session() {
+        let context = context().await;
+        let asset_path = crate::Assets::iter()
+            .find(|path| path.ends_with(".js"))
+            .expect("the embedded bundle includes a JavaScript asset");
+        let paths = [
+            "/".to_owned(),
+            format!("/{asset_path}"),
+            "/conversations/deep/client-route".to_owned(),
+        ];
+
+        for path in paths {
+            let uri = path.parse::<axum::http::Uri>().expect("valid static path");
+            let expected = crate::static_response_with_security_headers(
+                &Method::GET,
+                &uri,
+                &HeaderMap::new(),
+                "http",
+            );
+            let actual = context
+                .app
+                .clone()
+                .oneshot(request(Method::GET, &path, None, Body::empty()))
+                .await
+                .unwrap();
+            assert_eq!(actual.status(), expected.status(), "path {path}");
+            for name in [
+                header::CONTENT_TYPE,
+                header::CACHE_CONTROL,
+                header::ETAG,
+                header::CONTENT_ENCODING,
+                header::VARY,
+                header::CONTENT_SECURITY_POLICY,
+                header::X_CONTENT_TYPE_OPTIONS,
+                header::REFERRER_POLICY,
+                header::STRICT_TRANSPORT_SECURITY,
+            ] {
+                assert_eq!(
+                    actual.headers().get(&name),
+                    expected.headers().get(&name),
+                    "header {name} for path {path}"
+                );
+            }
+            assert_eq!(
+                actual.headers()[header::CONTENT_SECURITY_POLICY],
+                crate::plugins::BASE_APP_CSP,
+                "the app shell uses its default CSP"
+            );
+            assert_eq!(actual.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+            assert_eq!(actual.headers()[header::REFERRER_POLICY], "no-referrer");
+            assert!(
+                actual
+                    .headers()
+                    .get(header::STRICT_TRANSPORT_SECURITY)
+                    .is_none(),
+                "a direct HTTP request must not receive HSTS"
+            );
+            let actual_body = to_bytes(actual.into_body(), usize::MAX).await.unwrap();
+            let expected_body = to_bytes(expected.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(actual_body, expected_body, "path {path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn trusted_forwarded_https_static_response_has_hsts_and_default_security_headers() {
+        let context = context_with(None, |state| {
+            let config = Arc::new(crate::hosting::PublicConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                public_url: Some("https://eggui.example.test".into()),
+                trust_proxy: Some("127.0.0.1:0".parse().unwrap()),
+            });
+            state.host_allowlist =
+                Arc::new(crate::hosting::HostOriginAllowlist::from_config(&config).unwrap());
+            state.hosting_config = config;
+        })
+        .await;
+        let mut request = request(Method::GET, "/", None, Body::empty());
+        request
+            .headers_mut()
+            .insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        request.headers_mut().insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("eggui.example.test"),
+        );
+        request.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://eggui.example.test"),
+        );
+        request.extensions_mut().insert(axum::extract::ConnectInfo(
+            "127.0.0.1:40000".parse::<SocketAddr>().unwrap(),
+        ));
+
+        let response = context.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_SECURITY_POLICY],
+            crate::plugins::BASE_APP_CSP
+        );
+        assert_eq!(
+            response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+            "nosniff"
+        );
+        assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(
+            response.headers()[header::STRICT_TRANSPORT_SECURITY],
+            "max-age=31536000; includeSubDomains"
+        );
     }
 
     #[tokio::test]
@@ -1539,6 +1779,164 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn rightmost_trusted_client_is_canonicalized_for_forwarding_and_address_limits() {
+        let limits = test_limits(10, 1);
+        let context = context_with(Some(limits), |state| {
+            let config = Arc::new(crate::hosting::PublicConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                public_url: Some("https://eggui.example.test".into()),
+                trust_proxy: Some("127.0.0.1:0".parse().unwrap()),
+            });
+            state.host_allowlist =
+                Arc::new(crate::hosting::HostOriginAllowlist::from_config(&config).unwrap());
+            state.hosting_config = config;
+        })
+        .await;
+        add_account(&context.control, "account-a", "alice").await;
+        add_session(&context.control, "account-a", "token-a").await;
+        let (fake, mut captured) = fake_capture_app();
+        let endpoint = start_fake_node(fake).await;
+        add_node(
+            &context.control,
+            "node-a",
+            endpoint,
+            eggui_control::now_ms(),
+            8,
+            0,
+            8,
+            0,
+        )
+        .await;
+        place(&context.control, "account-a", "node-a").await;
+
+        let mut first = peer_request(
+            Method::GET,
+            "/api/v1/auth/me",
+            Some("token-a"),
+            "127.0.0.1".parse().unwrap(),
+        );
+        first.headers_mut().insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.9, 198.51.100.7"),
+        );
+        first
+            .headers_mut()
+            .insert("x-forwarded-proto", HeaderValue::from_static("http, https"));
+        first.headers_mut().insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("spoofed.example.test, eggui.example.test"),
+        );
+        let response = context.app.clone().oneshot(first).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let received = captured.recv().await.expect("fake node received request");
+        assert_eq!(received.forwarded_for.as_deref(), Some("198.51.100.7"));
+        assert_eq!(received.forwarded_proto.as_deref(), Some("https"));
+        assert_eq!(
+            received.forwarded_host.as_deref(),
+            Some("eggui.example.test")
+        );
+        assert_tokens_near(
+            bucket_tokens_milli(&context.directory, "address:198.51.100.7"),
+            0,
+            "the address budget must use the effective rightmost client",
+        );
+        assert_eq!(
+            bucket_tokens_milli(&context.directory, "address:203.0.113.9"),
+            None,
+            "a spoofed leftmost client must not get a separate budget",
+        );
+
+        let mut second = peer_request(
+            Method::GET,
+            "/api/v1/auth/me",
+            Some("token-a"),
+            "127.0.0.1".parse().unwrap(),
+        );
+        second.headers_mut().insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("192.0.2.88, 198.51.100.7"),
+        );
+        second
+            .headers_mut()
+            .insert("x-forwarded-proto", HeaderValue::from_static("http, https"));
+        second.headers_mut().insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("spoofed.example.test, eggui.example.test"),
+        );
+        let refused = context.app.oneshot(second).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            captured.try_recv().is_err(),
+            "the second request is refused at the router"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_valid_router_token_skips_only_the_nodes_second_address_charge() {
+        let secret = "single-address-charge-token";
+        let limits = test_limits(10, 10);
+        let context = context_with(Some(limits), |state| {
+            state.router_token = configured_token(secret);
+        })
+        .await;
+        add_account(&context.control, "account-a", "alice").await;
+        add_session(&context.control, "account-a", "token-a").await;
+        let node = node_gate_app_with_address_admission(
+            context.control.clone(),
+            "node-a",
+            limits,
+            configured_token(secret),
+        );
+        let endpoint = start_fake_node(node.clone()).await;
+        add_node(
+            &context.control,
+            "node-a",
+            endpoint,
+            eggui_control::now_ms(),
+            8,
+            0,
+            8,
+            0,
+        )
+        .await;
+        place(&context.control, "account-a", "node-a").await;
+
+        let forwarded = context
+            .app
+            .clone()
+            .oneshot(peer_request(
+                Method::GET,
+                "/api/v1/auth/me",
+                Some("token-a"),
+                "127.0.0.1".parse().unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(forwarded.status(), StatusCode::OK);
+        assert_tokens_near(
+            bucket_tokens_milli(&context.directory, "address:127.0.0.1"),
+            9_000,
+            "the router charges once and the configured node skips the verified hop",
+        );
+
+        let direct = node
+            .oneshot(request(
+                Method::GET,
+                "/api/v1/auth/me",
+                Some("token-a"),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(direct.status(), StatusCode::OK);
+        assert_tokens_near(
+            bucket_tokens_milli(&context.directory, "address:127.0.0.1"),
+            8_000,
+            "a direct node request without the placement marker still charges once",
+        );
+    }
+
     fn configured_token(secret: &str) -> crate::auth::RouterTokenConfig {
         crate::auth::RouterTokenConfig::Configured(Arc::new(
             crate::auth::RouterToken::from_text(secret).expect("test token is valid"),
@@ -1670,6 +2068,19 @@ mod tests {
             state.router_token = crate::auth::RouterTokenConfig::Invalid(leaked_reason.into());
         })
         .await;
+        // The app shell is deliberately public; an invalid forwarding token
+        // blocks API routing but does not disable static assets.
+        let static_response = context
+            .app
+            .clone()
+            .oneshot(request(Method::GET, "/", None, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(static_response.status(), StatusCode::OK);
+        assert_eq!(
+            static_response.headers()[header::CONTENT_SECURITY_POLICY],
+            crate::plugins::BASE_APP_CSP
+        );
         add_account(&context.control, "account-a", "alice").await;
         add_session(&context.control, "account-a", "token-a").await;
         let (fake, mut captured) = fake_capture_app();
