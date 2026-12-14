@@ -377,8 +377,8 @@ control-plane address bucket; configure edge connection/flood limits separately.
 | Route | Permission | What it does |
 |---|---|---|
 | `GET /api/v1/admin/nodes` | ServerRead | Every node, its state, its capacity and its heartbeat age |
-| `GET /api/v1/admin/placements` | ServerRead | Every account's node, generation and state |
-| `GET /api/v1/admin/backups` | ServerRead | The last backup time of every account, and the interval it was judged against |
+| `GET /api/v1/admin/placements` | ServerRead | One bounded page of each account's node, generation and state |
+| `GET /api/v1/admin/backups` | ServerRead | One bounded page of backup times and each account's interval |
 | `GET /api/v1/admin/accounts/{id}/backup-interval` | ServerRead | The interval this account is backed up on |
 | `PUT /api/v1/admin/accounts/{id}/backup-interval` | ServerManage | Sets that interval, in milliseconds |
 | `POST /api/v1/admin/nodes/{id}/state` | ServerManage | Sets a node to `ready`, `draining` or `unreachable` |
@@ -558,6 +558,22 @@ claimant, so a kind whose worker died turns readiness red again. `GET /api/v1/ad
 `GET /api/v1/admin/work-items/depth` reports its depth;
 `POST /api/v1/admin/work-items/{id}/retry` puts a failed item back on the queue
 and `DELETE /api/v1/admin/work-items/{id}` cancels a queued one.
+
+## Bounded operations (H026)
+
+Admin account, placement and backup listings use keyset pagination. Pass optional `limit` and opaque `cursor` query parameters; responses provide `next_cursor` only when more rows remain. Accounts are ordered by creation time and id; placements by account id.
+
+`GET /api/v1/admin/accounts` and `GET /api/v1/admin/backups` default to 100 rows and accept 1–500. `GET /api/v1/admin/placements` defaults to 500 and accepts 1–1,000. An out-of-range limit returns `invalid_limit`; a malformed cursor returns `invalid_cursor`. The backup page contains account details only for that page; its summary counters remain installation-wide.
+
+The worker portion of `GET /api/v1/readyz` is now scoped to the serving node: queue depth, live-lease status and placement count do not materialize other nodes' rows. `stale_backup_accounts` remains an installation-wide count, refreshed through a per-node single-flight cache with a maximum 60-second age. The backup freshness listing uses the same bounded account page and cached global summary.
+
+Backup projection processes at most 256 placements per pass, keeps a rotating keyset cursor across passes, and batches settings, existing-item reads and enqueue. Schedule projection and schedule seeding also work a bounded account page at a time. This avoids an installation-wide scan per tick without adding a schema-10 backup-due table; backup due scheduling still reads bounded placement pages.
+
+`EGGUI_WORKER_CONCURRENCY` controls total in-flight worker items (default 4, valid 1–32). Invalid or out-of-range values log a warning and use 4. Claims rotate through enabled kinds, offering a slot to each due kind before filling a second slot; with one slot the starting kind rotates between claims. Each pass makes at most the available-slot count multiplied by enabled kinds in claim calls, and total work remains within the configured limit.
+
+`EGGUI_WORK_ITEM_RETENTION_DAYS` sets terminal queue retention (default 30, valid 1–365); invalid values warn and use 30. Once an hour, each worker node deletes at most four batches of 500 old `done` or `cancelled` work items. Queued, leased and failed items are not deleted; stable ids can be projected again after a terminal row is purged. This queue policy does not change the separate backup policy of keeping the newest three bundles per account.
+
+H026 keeps control schema 9 and the existing H019 lease/fencing behavior.
 
 ## Attachment object storage
 

@@ -136,6 +136,23 @@ impl PostgresControl {
         Ok(rows.iter().map(account_from_row).collect())
     }
 
+    /// A bounded account page ordered by the stable (created_at_ms, id) key.
+    pub async fn list_accounts_page(
+        &self,
+        limit: usize,
+        after: Option<(i64, String)>,
+    ) -> Result<Vec<Account>, ControlError> {
+        let limit = i64::try_from(limit.saturating_add(1)).unwrap_or(1001);
+        let rows = if let Some((created_at_ms, id)) = after {
+            sqlx::query("SELECT a.id, a.username, a.display_name, a.password_hash, r.name AS role_name, a.state, a.must_change_password, a.created_at_ms, a.updated_at_ms, a.last_login_at_ms, a.data_root, a.disabled_at_ms, a.role_id FROM accounts a JOIN roles r ON r.id = a.role_id WHERE (a.created_at_ms > $1 OR (a.created_at_ms = $1 AND a.id > $2)) ORDER BY a.created_at_ms, a.id LIMIT $3")
+                .bind(created_at_ms).bind(id).bind(limit).fetch_all(self.pool()).await?
+        } else {
+            sqlx::query("SELECT a.id, a.username, a.display_name, a.password_hash, r.name AS role_name, a.state, a.must_change_password, a.created_at_ms, a.updated_at_ms, a.last_login_at_ms, a.data_root, a.disabled_at_ms, a.role_id FROM accounts a JOIN roles r ON r.id = a.role_id ORDER BY a.created_at_ms, a.id LIMIT $1")
+                .bind(limit).fetch_all(self.pool()).await?
+        };
+        Ok(rows.iter().map(account_from_row).collect())
+    }
+
     /// H009: the accounts among one claimed batch that may still serve content.
     ///
     /// The scheduler has already chosen its batch, so it must not read the whole
@@ -338,6 +355,25 @@ impl PostgresControl {
             let key: String = row.get("key");
             let value: String = row.get("value");
             settings.insert(key, value);
+        }
+        Ok(settings)
+    }
+
+    /// Read exact server setting keys; callers cap each query at 500 keys.
+    pub async fn server_settings_by_keys(
+        &self,
+        keys: &[String],
+    ) -> Result<BTreeMap<String, String>, ControlError> {
+        if keys.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let rows = sqlx::query("SELECT key,value FROM server_settings WHERE key=ANY($1)")
+            .bind(keys.to_vec())
+            .fetch_all(self.pool())
+            .await?;
+        let mut settings = BTreeMap::new();
+        for row in rows {
+            settings.insert(row.get::<String, _>("key"), row.get::<String, _>("value"));
         }
         Ok(settings)
     }

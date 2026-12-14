@@ -20,8 +20,9 @@ use tower::ServiceExt;
 use super::{
     ACCOUNT_LEASE_MS, ACCOUNT_LEASE_RENEW_INTERVAL, DRAIN_TIMEOUT, FleetTimings, KIND_TASKS,
     KindRegistry, POLL_INTERVAL, WORK_LEASE_MS, WORKER_KINDS, WorkDisposition, WorkerFleet,
-    WorkersMode, in_process_loops_enabled, readiness, reconcile_due_schedules,
-    validate_startup_mode, workers_enabled,
+    WorkersMode, in_process_loops_enabled, parse_work_item_retention_days,
+    parse_worker_concurrency, readiness, reconcile_due_schedules, validate_startup_mode,
+    workers_enabled,
 };
 use crate::node_agent::{NoCapacity, NodeAgent, NodeIdentity};
 
@@ -478,8 +479,10 @@ async fn worker_fleet_readiness_is_not_stalled_by_a_drained_backlog() {
     control.enqueue_work_item(&leased).await.unwrap();
     let backlog = work_item("backlog-item", "account-2", "node-a", backlog_overdue);
     control.enqueue_work_item(&backlog).await.unwrap();
+    let other_node = work_item("other-node-item", "account-3", "node-b", backlog_overdue);
+    control.enqueue_work_item(&other_node).await.unwrap();
 
-    let (snapshot, stalled) = readiness(&control, None, now).await.unwrap();
+    let (snapshot, stalled) = readiness(&control, "node-a", None, now).await.unwrap();
     assert!(!stalled, "a backlog a worker is draining is not a stall");
     assert_eq!(snapshot.leased_count, 1);
     let tasks = snapshot
@@ -500,7 +503,7 @@ async fn worker_fleet_readiness_is_not_stalled_by_a_drained_backlog() {
     let mut expired = leased.clone();
     expired.lease_until_ms = Some(now - 1);
     control.enqueue_work_item(&expired).await.unwrap();
-    let (snapshot, stalled) = readiness(&control, None, now).await.unwrap();
+    let (snapshot, stalled) = readiness(&control, "node-a", None, now).await.unwrap();
     assert!(
         stalled,
         "an expired lease is not a worker claiming the work"
@@ -868,7 +871,7 @@ async fn worker_fleet_readiness_reports_lone_expired_lease_as_stalled() {
     leased.attempts = 1;
     control.enqueue_work_item(&leased).await.unwrap();
 
-    let (snapshot, stalled) = readiness(&control, None, now).await.unwrap();
+    let (snapshot, stalled) = readiness(&control, "node-a", None, now).await.unwrap();
     assert!(
         stalled,
         "a lone expired leased item older than the stall window must make readiness stalled"
@@ -895,7 +898,7 @@ async fn worker_fleet_readiness_does_not_stall_a_lone_unexpired_lease() {
     leased.attempts = 1;
     control.enqueue_work_item(&leased).await.unwrap();
 
-    let (snapshot, stalled) = readiness(&control, None, now).await.unwrap();
+    let (snapshot, stalled) = readiness(&control, "node-a", None, now).await.unwrap();
     assert!(!stalled, "an unexpired lease is being drained");
     let tasks = snapshot
         .queue_depth
@@ -908,6 +911,118 @@ async fn worker_fleet_readiness_does_not_stall_a_lone_unexpired_lease() {
 
 /// H019 gate: a stale handler's failed disposition must not overwrite the
 /// newer claim with the old unconditional enqueue upsert.
+#[test]
+fn worker_configuration_parsers_enforce_bounds_and_fallbacks() {
+    assert_eq!(parse_worker_concurrency(None), Ok(4));
+    assert_eq!(parse_worker_concurrency(Some("1")), Ok(1));
+    assert_eq!(parse_worker_concurrency(Some("32")), Ok(32));
+    assert!(parse_worker_concurrency(Some("0")).is_err());
+    assert!(parse_worker_concurrency(Some("33")).is_err());
+    assert!(parse_worker_concurrency(Some("nope")).is_err());
+
+    assert_eq!(parse_work_item_retention_days(None), Ok(30));
+    assert_eq!(parse_work_item_retention_days(Some("1")), Ok(1));
+    assert_eq!(parse_work_item_retention_days(Some("365")), Ok(365));
+    assert!(parse_work_item_retention_days(Some("0")).is_err());
+    assert!(parse_work_item_retention_days(Some("366")).is_err());
+    assert!(parse_work_item_retention_days(Some("bad")).is_err());
+}
+
+#[tokio::test]
+async fn worker_fleet_claims_fairly_across_enabled_kinds_and_rotates_one_slot() {
+    let (control, _directory) = test_control().await;
+    let mut registry = KindRegistry::new();
+    for kind in [KIND_TASKS, crate::scheduled_backup::KIND_BACKUP] {
+        registry
+            .register(kind, |_item| async { Ok(WorkDisposition::Complete) })
+            .unwrap();
+    }
+    let fleet = WorkerFleet::new(
+        control.clone(),
+        "node-a",
+        vec![
+            KIND_TASKS.to_owned(),
+            crate::scheduled_backup::KIND_BACKUP.to_owned(),
+        ],
+        2,
+        registry,
+    )
+    .unwrap();
+    assert_eq!(
+        fleet.enabled_kinds,
+        vec![
+            KIND_TASKS.to_owned(),
+            crate::scheduled_backup::KIND_BACKUP.to_owned()
+        ]
+    );
+    let now = eggui_control::now_ms();
+    for (id, kind, account) in [
+        ("fair-task", KIND_TASKS, "fair-task-account"),
+        (
+            "fair-backup",
+            crate::scheduled_backup::KIND_BACKUP,
+            "fair-backup-account",
+        ),
+    ] {
+        let mut item = work_item(id, account, "node-a", now);
+        item.kind = kind.to_owned();
+        control.enqueue_work_item(&item).await.unwrap();
+    }
+    let mut next_kind = 0;
+    let batch = fleet
+        .claim_fair_work_items(2, &mut next_kind, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        batch
+            .iter()
+            .map(|item| item.kind.as_str())
+            .collect::<Vec<_>>(),
+        vec![KIND_TASKS, crate::scheduled_backup::KIND_BACKUP]
+    );
+
+    let (control, _directory) = test_control().await;
+    let mut registry = KindRegistry::new();
+    for kind in [KIND_TASKS, crate::scheduled_backup::KIND_BACKUP] {
+        registry
+            .register(kind, |_item| async { Ok(WorkDisposition::Complete) })
+            .unwrap();
+    }
+    let fleet = WorkerFleet::new(
+        control.clone(),
+        "node-a",
+        vec![
+            KIND_TASKS.to_owned(),
+            crate::scheduled_backup::KIND_BACKUP.to_owned(),
+        ],
+        1,
+        registry,
+    )
+    .unwrap();
+    for (id, kind, account) in [
+        ("rotate-task", KIND_TASKS, "rotate-task-account"),
+        (
+            "rotate-backup",
+            crate::scheduled_backup::KIND_BACKUP,
+            "rotate-backup-account",
+        ),
+    ] {
+        let mut item = work_item(id, account, "node-a", now);
+        item.kind = kind.to_owned();
+        control.enqueue_work_item(&item).await.unwrap();
+    }
+    let first = fleet
+        .claim_fair_work_items(1, &mut next_kind, now)
+        .await
+        .unwrap();
+    let second = fleet
+        .claim_fair_work_items(1, &mut next_kind, now)
+        .await
+        .unwrap();
+    assert_eq!(first[0].kind, KIND_TASKS);
+    assert_eq!(second[0].kind, crate::scheduled_backup::KIND_BACKUP);
+}
+
 #[tokio::test]
 async fn worker_fleet_stale_fail_disposition_does_not_overwrite_newer_claim() {
     let (control, _directory) = test_control().await;

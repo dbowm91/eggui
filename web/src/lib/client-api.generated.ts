@@ -1011,6 +1011,10 @@ export interface AdminAccount {
 export interface AdminAccountList {
   accounts: AdminAccount[];
   /**
+   * H026: continue the account keyset when another page exists.
+   */
+  next_cursor: string | null;
+  /**
    * H002: how many account runtimes are open right now.
    */
   open_runtime_count: number;

@@ -202,6 +202,62 @@ impl PostgresControl {
         Ok(rows.iter().map(placement_from_row).collect())
     }
 
+    /// One bounded keyset page of placements ordered by account id.
+    pub async fn list_placements_page(
+        &self,
+        limit: usize,
+        after: Option<String>,
+    ) -> Result<Vec<AccountPlacement>, ControlError> {
+        let limit = i64::try_from(limit.saturating_add(1)).unwrap_or(1001);
+        let rows = if let Some(after) = after {
+            sqlx::query(&format!("SELECT {PLACEMENT_COLUMNS} FROM account_placement WHERE account_id>$1 ORDER BY account_id LIMIT $2"))
+                .bind(after).bind(limit).fetch_all(self.pool()).await?
+        } else {
+            sqlx::query(&format!(
+                "SELECT {PLACEMENT_COLUMNS} FROM account_placement ORDER BY account_id LIMIT $1"
+            ))
+            .bind(limit)
+            .fetch_all(self.pool())
+            .await?
+        };
+        Ok(rows.iter().map(placement_from_row).collect())
+    }
+
+    /// Count placements grouped by node.
+    pub async fn placement_count_by_node(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, i64>, ControlError> {
+        let rows = sqlx::query("SELECT node_id,COUNT(*) AS placement_count FROM account_placement GROUP BY node_id ORDER BY node_id")
+            .fetch_all(self.pool()).await?;
+        let mut counts = std::collections::BTreeMap::new();
+        for row in rows {
+            counts.insert(row.try_get("node_id")?, row.try_get("placement_count")?);
+        }
+        Ok(counts)
+    }
+
+    /// Count placements assigned to one node.
+    pub async fn placement_count_for_node(&self, node_id: &str) -> Result<i64, ControlError> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM account_placement WHERE node_id=$1")
+            .bind(node_id)
+            .fetch_one(self.pool())
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Read placements for a bounded batch of account ids.
+    pub async fn placements_for_accounts(
+        &self,
+        account_ids: &[String],
+    ) -> Result<Vec<AccountPlacement>, ControlError> {
+        if account_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(&format!("SELECT {PLACEMENT_COLUMNS} FROM account_placement WHERE account_id=ANY($1) ORDER BY account_id"))
+            .bind(account_ids.to_vec()).fetch_all(self.pool()).await?;
+        Ok(rows.iter().map(placement_from_row).collect())
+    }
+
     /// Place an account on a node, or move it to one.
     ///
     /// The write is compare-and-swap on the generation: the caller passes the

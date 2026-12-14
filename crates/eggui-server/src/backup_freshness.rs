@@ -19,16 +19,20 @@
 //! The key never leaves the control plane and carries no content: it says
 //! when a bundle was written, not what was in it.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 
 use axum::{
     Json,
-    extract::Extension,
+    extract::{Extension, Query},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
 use eggui_control::{ControlError, ControlStore};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::backup_interval::{self, IntervalSource};
 use crate::{AppState, admin, auth, now_ms};
@@ -94,8 +98,12 @@ pub struct AccountBackupView {
 pub struct BackupFreshnessReport {
     /// The interval an account with no interval of its own is judged against.
     pub stale_after_ms: i64,
-    /// Every account, with its backup state.
+    /// The accounts in this bounded page, with their backup state.
     pub accounts: Vec<AccountBackupView>,
+    /// Installation-wide account count.
+    pub account_count: usize,
+    /// Continue the freshness account keyset when another page exists.
+    pub next_cursor: Option<String>,
     /// How many accounts have never been backed up.
     pub accounts_without_backup: usize,
     /// How many accounts have a backup that is older than their own interval.
@@ -110,6 +118,7 @@ pub struct BackupFreshnessReport {
 /// is safe to run while the cluster is busy. Both families of settings are
 /// read in one query each, so the cost does not grow with a round trip per
 /// account.
+#[cfg(test)]
 pub async fn freshness_report(
     control: &ControlStore,
     now: i64,
@@ -156,27 +165,196 @@ pub async fn freshness_report(
     }
     Ok(BackupFreshnessReport {
         stale_after_ms: DEFAULT_STALE_AFTER_MS,
+        account_count: views.len(),
         accounts: views,
+        next_cursor: None,
         accounts_without_backup: without_backup,
         accounts_with_stale_backup: stale,
         accounts_stale: stale_total,
     })
 }
 
-/// Report the backup freshness of every account.
+const FRESHNESS_SUMMARY_TTL: Duration = Duration::from_secs(60);
+const FRESHNESS_PAGE_DEFAULT: usize = 100;
+const FRESHNESS_PAGE_MAX: usize = 500;
+
+#[derive(Debug, Default, Clone, Copy)]
+struct FreshnessSummary {
+    account_count: usize,
+    accounts_without_backup: usize,
+    accounts_with_stale_backup: usize,
+    accounts_stale: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CachedFreshnessSummary {
+    value: FreshnessSummary,
+    refreshed_at: Instant,
+}
+
+static FRESHNESS_SUMMARY_CACHE: OnceLock<
+    tokio::sync::Mutex<HashMap<String, CachedFreshnessSummary>>,
+> = OnceLock::new();
+
+async fn refresh_freshness_summary(
+    control: &ControlStore,
+    now: i64,
+) -> Result<FreshnessSummary, ControlError> {
+    let intervals = backup_interval::read_interval_settings(control).await?;
+    let times = read_backup_times(control).await?;
+    let mut summary = FreshnessSummary::default();
+    let mut cursor = None;
+    loop {
+        let page = control.list_accounts_page(500, cursor.as_deref()).await?;
+        for account in page.items {
+            summary.account_count += 1;
+            let interval = backup_interval::interval_from_settings(&intervals, &account.id);
+            let last = times
+                .get(&freshness_key(&account.id))
+                .and_then(|value| value.trim().parse::<i64>().ok());
+            match last.map(|last| (now - last).max(0)) {
+                None => {
+                    summary.accounts_without_backup += 1;
+                    summary.accounts_stale += 1;
+                }
+                Some(age) if age > interval.interval_ms => {
+                    summary.accounts_with_stale_backup += 1;
+                    summary.accounts_stale += 1;
+                }
+                Some(_) => {}
+            }
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(summary)
+}
+
+async fn cached_freshness_summary(
+    control: &ControlStore,
+    cache_key: &str,
+    now: i64,
+) -> Result<FreshnessSummary, ControlError> {
+    let cache = FRESHNESS_SUMMARY_CACHE.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
+    // Holding this mutex through refresh coalesces concurrent probes into one
+    // installation scan; cache keys keep the result local to the serving node.
+    let mut cache = cache.lock().await;
+    if let Some(entry) = cache.get(cache_key)
+        && entry.refreshed_at.elapsed() < FRESHNESS_SUMMARY_TTL
+    {
+        return Ok(entry.value);
+    }
+    let value = refresh_freshness_summary(control, now).await?;
+    cache.insert(
+        cache_key.to_owned(),
+        CachedFreshnessSummary {
+            value,
+            refreshed_at: Instant::now(),
+        },
+    );
+    Ok(value)
+}
+
+/// Cached installation-wide stale count for node-scoped readiness.
+pub async fn cached_stale_backup_accounts(
+    control: &ControlStore,
+    cache_key: &str,
+    now: i64,
+) -> Result<usize, ControlError> {
+    Ok(cached_freshness_summary(control, cache_key, now)
+        .await?
+        .accounts_stale)
+}
+
+/// Build a bounded freshness page with an installation-wide summary.
+pub async fn freshness_report_page(
+    control: &ControlStore,
+    cache_key: &str,
+    now: i64,
+    limit: usize,
+    cursor: Option<&str>,
+) -> Result<BackupFreshnessReport, ControlError> {
+    let page = control.list_accounts_page(limit, cursor).await?;
+    let summary = cached_freshness_summary(control, cache_key, now).await?;
+    let mut keys = Vec::with_capacity(page.items.len() * 2);
+    for account in &page.items {
+        keys.push(backup_interval::interval_key(&account.id));
+        keys.push(freshness_key(&account.id));
+    }
+    let settings = control.server_settings_by_keys(&keys).await?;
+    let mut accounts = Vec::with_capacity(page.items.len());
+    for account in page.items {
+        let interval = backup_interval::interval_from_settings(&settings, &account.id);
+        let last = settings
+            .get(&freshness_key(&account.id))
+            .and_then(|value| value.trim().parse::<i64>().ok());
+        let age = last.map(|last| (now - last).max(0));
+        accounts.push(AccountBackupView {
+            account_id: account.id,
+            username: account.username,
+            last_backup_at_ms: last,
+            backup_age_ms: age,
+            interval_ms: interval.interval_ms,
+            interval_source: interval.source,
+            stale: age.is_none_or(|age| age > interval.interval_ms),
+        });
+    }
+    Ok(BackupFreshnessReport {
+        stale_after_ms: DEFAULT_STALE_AFTER_MS,
+        accounts,
+        account_count: summary.account_count,
+        next_cursor: page.next_cursor,
+        accounts_without_backup: summary.accounts_without_backup,
+        accounts_with_stale_backup: summary.accounts_with_stale_backup,
+        accounts_stale: summary.accounts_stale,
+    })
+}
+
+/// Query parameters for one bounded backup-freshness page.
+#[derive(Debug, Deserialize)]
+pub struct BackupFreshnessQuery {
+    pub limit: Option<usize>,
+    pub cursor: Option<String>,
+}
+
+/// Report a bounded page of backup freshness plus exact installation-wide counts.
 pub async fn backup_freshness(
     state: AppState,
     Extension(context): Extension<auth::AccountContext>,
+    Query(query): Query<BackupFreshnessQuery>,
 ) -> Response {
     if let Some(refusal) = admin::refuse_permission(&context, "server.read") {
         return refusal;
     }
-    let control = &state.auth.control;
-    let report = match freshness_report(control, now_ms()).await {
-        Ok(report) => report,
-        Err(error) => return admin::control_failure(&error),
-    };
-    (StatusCode::OK, Json(report)).into_response()
+    let limit = query.limit.unwrap_or(FRESHNESS_PAGE_DEFAULT);
+    if !(1..=FRESHNESS_PAGE_MAX).contains(&limit) {
+        return admin::bad_request(
+            "invalid_limit",
+            &format!("The backup page limit must be between 1 and {FRESHNESS_PAGE_MAX}."),
+        );
+    }
+    let cache_key = state
+        .node_identity
+        .as_ref()
+        .map(|identity| identity.node_id.as_str())
+        .unwrap_or("local");
+    match freshness_report_page(
+        &state.auth.control,
+        cache_key,
+        now_ms(),
+        limit,
+        query.cursor.as_deref(),
+    )
+    .await
+    {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(error) if error.0 == "invalid_cursor" => {
+            admin::bad_request("invalid_cursor", "The backup page cursor is invalid.")
+        }
+        Err(error) => admin::control_failure(&error),
+    }
 }
 
 #[cfg(test)]
@@ -319,5 +497,103 @@ mod tests {
             "the default interval is not over its own limit"
         );
         assert_eq!(report.accounts_stale, 1);
+    }
+
+    #[tokio::test]
+    async fn freshness_pages_walk_every_account_and_keep_global_totals() {
+        let (control, _directory) = control_store().await;
+        for id in ["acct-a", "acct-b", "acct-c"] {
+            account(&control, id).await;
+        }
+        let now = 1_700_000_000_000;
+        record_backup(&control, "acct-a", now).await.unwrap();
+        record_backup(&control, "acct-c", now - DEFAULT_STALE_AFTER_MS - 1)
+            .await
+            .unwrap();
+        let cache_key = format!("freshness-test-{}", uuid::Uuid::new_v4());
+
+        let first = freshness_report_page(&control, &cache_key, now, 2, None)
+            .await
+            .unwrap();
+        assert_eq!(first.accounts.len(), 2);
+        assert_eq!(first.account_count, 3);
+        assert_eq!(first.accounts_without_backup, 1);
+        assert_eq!(first.accounts_with_stale_backup, 1);
+        assert_eq!(first.accounts_stale, 2);
+        let cursor = first.next_cursor.clone().expect("first page continues");
+        let second = freshness_report_page(&control, &cache_key, now, 2, Some(&cursor))
+            .await
+            .unwrap();
+        assert_eq!(second.accounts.len(), 1);
+        assert!(second.next_cursor.is_none());
+        let mut ids: Vec<_> = first
+            .accounts
+            .into_iter()
+            .chain(second.accounts)
+            .map(|view| view.account_id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["acct-a", "acct-b", "acct-c"]);
+        assert_eq!(
+            freshness_report_page(&control, &cache_key, now, 2, Some("bad-cursor"))
+                .await
+                .unwrap_err()
+                .0,
+            "invalid_cursor"
+        );
+    }
+
+    #[tokio::test]
+    async fn freshness_summary_cache_coalesces_and_expires_by_ttl() {
+        let (control, _directory) = control_store().await;
+        account(&control, "acct-cache").await;
+        let now = 1_700_000_000_000;
+        let cache_key = format!("freshness-cache-test-{}", uuid::Uuid::new_v4());
+        let (first, concurrent) = tokio::join!(
+            cached_stale_backup_accounts(&control, &cache_key, now),
+            cached_stale_backup_accounts(&control, &cache_key, now),
+        );
+        assert_eq!(first.unwrap(), 1);
+        assert_eq!(concurrent.unwrap(), 1);
+        assert_eq!(
+            freshness_report(&control, now)
+                .await
+                .unwrap()
+                .accounts_stale,
+            1
+        );
+
+        record_backup(&control, "acct-cache", now).await.unwrap();
+        assert_eq!(
+            cached_stale_backup_accounts(&control, &cache_key, now)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            freshness_report(&control, now)
+                .await
+                .unwrap()
+                .accounts_stale,
+            0
+        );
+
+        let expired_at =
+            std::time::Instant::now() - FRESHNESS_SUMMARY_TTL - std::time::Duration::from_secs(1);
+        FRESHNESS_SUMMARY_CACHE
+            .get()
+            .expect("freshness cache initialized")
+            .lock()
+            .await
+            .get_mut(&cache_key)
+            .expect("cached summary exists")
+            .refreshed_at = expired_at;
+        assert_eq!(
+            cached_stale_backup_accounts(&control, &cache_key, now)
+                .await
+                .unwrap(),
+            0,
+            "an expired summary is refreshed"
+        );
     }
 }

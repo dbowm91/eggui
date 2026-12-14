@@ -27,6 +27,26 @@ impl PostgresControl {
         Ok(())
     }
 
+    /// Ensure a bounded batch of accounts has due rows for every worker kind.
+    pub async fn seed_account_schedules_bulk(
+        &self,
+        account_ids: &[String],
+        now_ms: i64,
+    ) -> Result<(), ControlError> {
+        if account_ids.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool().begin().await?;
+        for account_id in account_ids {
+            for kind in SCHEDULE_KINDS {
+                sqlx::query("INSERT INTO account_schedule(account_id,kind,next_at_ms,lease_owner,lease_until_ms,updated_at_ms) VALUES($1,$2,$3,NULL,NULL,$3) ON CONFLICT(account_id,kind) DO NOTHING")
+                    .bind(account_id).bind(kind).bind(now_ms).execute(&mut *tx).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// H009: accounts with no schedule row for one kind.
     ///
     /// It drives the first-start seeding pass, so an installation whose accounts

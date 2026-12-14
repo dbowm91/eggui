@@ -23,6 +23,8 @@
   let roleDrafts = $state<Record<string, string>>({});
   let passwordDrafts = $state<Record<string, string>>({});
   let loading = $state(true);
+  let loadingMore = $state(false);
+  let nextCursor = $state<string | null>(null);
   let loadError = $state('');
   let actionError = $state('');
   let notice = $state('');
@@ -40,11 +42,12 @@
 
   async function loadUsers(): Promise<void> {
     loading = true;
+    nextCursor = null;
     loadError = '';
     auxiliaryErrors = [];
     try {
       const [accountResult, roleResult, sessionResult] = await Promise.allSettled([
-        listAdminAccounts(),
+        listAdminAccounts({ limit: 100 }),
         listAdminRoles(),
         listAdminSessions()
       ]);
@@ -54,6 +57,7 @@
       }
 
       accounts = accountResult.value.accounts;
+      nextCursor = accountResult.value.next_cursor ?? null;
       const nextRoles: Record<string, string> = {};
       const nextPasswords: Record<string, string> = {};
       for (const account of accounts) {
@@ -85,6 +89,29 @@
       loadError = adminErrorText(cause, 'Users could not be loaded.');
     } finally {
       loading = false;
+    }
+  }
+
+  async function loadMore(): Promise<void> {
+    if (!nextCursor || loadingMore) return;
+    loadingMore = true;
+    loadError = '';
+    try {
+      const page = await listAdminAccounts({ limit: 100, cursor: nextCursor });
+      accounts = [...accounts, ...page.accounts];
+      nextCursor = page.next_cursor ?? null;
+      const nextRoles = { ...roleDrafts };
+      const nextPasswords = { ...passwordDrafts };
+      for (const account of page.accounts) {
+        nextRoles[account.id] = account.role;
+        nextPasswords[account.id] = passwordDrafts[account.id] ?? '';
+      }
+      roleDrafts = nextRoles;
+      passwordDrafts = nextPasswords;
+    } catch (cause) {
+      loadError = adminErrorText(cause, 'More accounts could not be loaded.');
+    } finally {
+      loadingMore = false;
     }
   }
 
@@ -309,6 +336,11 @@
           </tbody>
         </table>
       </div>
+      {#if nextCursor}
+        <button class="btn btn--secondary" type="button" disabled={loadingMore} onclick={loadMore}>
+          {loadingMore ? 'Loading…' : 'Load more accounts'}
+        </button>
+      {/if}
     </section>
   {/if}
 </section>

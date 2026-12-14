@@ -97,6 +97,15 @@ impl From<rusqlite::Error> for ControlError {
     }
 }
 
+/// One bounded keyset page from the control plane.
+#[derive(Debug, Clone)]
+pub struct ControlPage<T> {
+    /// Rows in this page.
+    pub items: Vec<T>,
+    /// Cursor to continue with, when another row exists.
+    pub next_cursor: Option<String>,
+}
+
 /// One account.
 #[derive(Debug, Clone)]
 pub struct Account {
@@ -486,6 +495,28 @@ impl SqliteControl {
         .await
     }
 
+    /// Ensure a bounded batch of accounts has due rows for every worker kind.
+    pub async fn seed_account_schedules_bulk(
+        &self,
+        account_ids: &[String],
+        now_ms: i64,
+    ) -> Result<(), ControlError> {
+        if account_ids.is_empty() {
+            return Ok(());
+        }
+        let ids = account_ids.to_vec();
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            for account_id in ids {
+                insert_schedule_rows(&transaction, &account_id, now_ms)?;
+            }
+            transaction.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
     /// H009: accounts with no schedule row for one kind.
     ///
     /// It drives the first-start seeding pass, so an installation whose accounts
@@ -611,6 +642,28 @@ impl SqliteControl {
             Ok(accounts)
         })
         .await
+    }
+
+    /// A bounded account page ordered by the stable (created_at_ms, id) key.
+    pub async fn list_accounts_page(
+        &self,
+        limit: usize,
+        after: Option<(i64, String)>,
+    ) -> Result<Vec<Account>, ControlError> {
+        let limit = i64::try_from(limit.saturating_add(1)).unwrap_or(1001);
+        self.call(move |connection| {
+            let mut accounts = Vec::new();
+            if let Some((created_at_ms, id)) = after {
+                let mut statement = connection.prepare("SELECT a.id, a.username, a.display_name, a.password_hash, r.name, a.state, a.must_change_password, a.created_at_ms, a.updated_at_ms, a.last_login_at_ms, a.data_root, a.disabled_at_ms, a.role_id FROM accounts a JOIN roles r ON r.id = a.role_id WHERE (a.created_at_ms > ?1 OR (a.created_at_ms = ?1 AND a.id > ?2)) ORDER BY a.created_at_ms, a.id LIMIT ?3")?;
+                let rows = statement.query_map(rusqlite::params![created_at_ms, id, limit], account_from_row)?;
+                accounts.extend(rows.collect::<Result<Vec<_>, _>>()?);
+            } else {
+                let mut statement = connection.prepare("SELECT a.id, a.username, a.display_name, a.password_hash, r.name, a.state, a.must_change_password, a.created_at_ms, a.updated_at_ms, a.last_login_at_ms, a.data_root, a.disabled_at_ms, a.role_id FROM accounts a JOIN roles r ON r.id = a.role_id ORDER BY a.created_at_ms, a.id LIMIT ?1")?;
+                let rows = statement.query_map([limit], account_from_row)?;
+                accounts.extend(rows.collect::<Result<Vec<_>, _>>()?);
+            }
+            Ok(accounts)
+        }).await
     }
 
     /// The accounts that are eligible to serve content.
@@ -1080,6 +1133,32 @@ impl SqliteControl {
                 settings.insert(key, value);
             }
             Ok(settings)
+        })
+        .await
+    }
+
+    /// Read exact server setting keys. The backend-neutral caller caps each query at 500 keys.
+    pub async fn server_settings_by_keys(
+        &self,
+        keys: &[String],
+    ) -> Result<BTreeMap<String, String>, ControlError> {
+        if keys.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let keys = keys.to_vec();
+        self.call(move |connection| {
+            let placeholders = (1..=keys.len())
+                .map(|index| format!("?{index}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql =
+                format!("SELECT key,value FROM server_settings WHERE key IN ({placeholders})");
+            let mut statement = connection.prepare(&sql)?;
+            let rows = statement.query_map(rusqlite::params_from_iter(keys.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<Result<BTreeMap<_, _>, _>>()
+                .map_err(ControlError::from)
         })
         .await
     }

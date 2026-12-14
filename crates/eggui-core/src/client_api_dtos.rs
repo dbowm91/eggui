@@ -4790,6 +4790,8 @@ pub struct AdminAccountList {
     pub open_runtime_limit: usize,
     /// H002: how many account runtimes are open right now.
     pub open_runtime_count: usize,
+    /// H026: continue the account keyset when another page exists.
+    pub next_cursor: Option<String>,
 }
 
 /// H002: one account in a response.

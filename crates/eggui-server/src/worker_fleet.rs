@@ -9,12 +9,11 @@ use std::{
     future::Future,
     pin::Pin,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use eggui_control::{
-    Account, ControlError, ControlStore, QueueDepth, SCHEDULE_KINDS, WorkItem, WorkItemFilter,
-    WorkItemState,
+    ControlError, ControlStore, QueueDepth, SCHEDULE_KINDS, WorkItem, WorkItemFilter, WorkItemState,
 };
 use serde::Serialize;
 use tokio::{
@@ -50,6 +49,54 @@ pub const WORKER_KINDS: [&str; 6] = [
     KIND_CODING,
     KIND_BACKUP,
 ];
+
+pub const DEFAULT_WORKER_CONCURRENCY: usize = 4;
+pub const DEFAULT_WORK_ITEM_RETENTION_DAYS: u64 = 30;
+
+/// Parse the bounded worker concurrency setting.
+pub fn parse_worker_concurrency(value: Option<&str>) -> Result<usize, ()> {
+    let Some(value) = value else {
+        return Ok(DEFAULT_WORKER_CONCURRENCY);
+    };
+    let parsed = value.trim().parse::<usize>().map_err(|_| ())?;
+    (1..=32).contains(&parsed).then_some(parsed).ok_or(())
+}
+
+/// Resolve worker concurrency from the environment, warning and falling back on invalid input.
+pub fn worker_concurrency_from_env() -> usize {
+    match std::env::var("EGGUI_WORKER_CONCURRENCY") {
+        Ok(value) => match parse_worker_concurrency(Some(&value)) {
+            Ok(value) => value,
+            Err(()) => {
+                tracing::warn!(value = %value, "Invalid EGGUI_WORKER_CONCURRENCY; using the default of 4");
+                DEFAULT_WORKER_CONCURRENCY
+            }
+        },
+        Err(_) => DEFAULT_WORKER_CONCURRENCY,
+    }
+}
+
+/// Parse the bounded terminal-work retention setting.
+pub fn parse_work_item_retention_days(value: Option<&str>) -> Result<u64, ()> {
+    let Some(value) = value else {
+        return Ok(DEFAULT_WORK_ITEM_RETENTION_DAYS);
+    };
+    let parsed = value.trim().parse::<u64>().map_err(|_| ())?;
+    (1..=365).contains(&parsed).then_some(parsed).ok_or(())
+}
+
+fn work_item_retention_days_from_env() -> u64 {
+    match std::env::var("EGGUI_WORK_ITEM_RETENTION_DAYS") {
+        Ok(value) => match parse_work_item_retention_days(Some(&value)) {
+            Ok(value) => value,
+            Err(()) => {
+                tracing::warn!(value = %value, "Invalid EGGUI_WORK_ITEM_RETENTION_DAYS; using the default of 30");
+                DEFAULT_WORK_ITEM_RETENTION_DAYS
+            }
+        },
+        Err(_) => DEFAULT_WORK_ITEM_RETENTION_DAYS,
+    }
+}
 
 /// Worker lease length; crashed work becomes claimable after this interval.
 pub const WORK_LEASE_MS: i64 = 60_000;
@@ -376,31 +423,21 @@ pub struct WorkerReadiness {
 /// a drain would hide the stall readiness exists to report.
 pub async fn readiness(
     control: &ControlStore,
+    node_id: &str,
     heartbeat: Option<WorkerHeartbeat>,
     now_ms: i64,
 ) -> Result<(WorkerReadiness, bool), ControlError> {
-    let depths = control.queue_depth(now_ms).await?;
+    let depths = control.queue_depth_for_node(node_id, now_ms).await?;
     let oldest_due_at_ms = depths
         .iter()
         .filter_map(|depth| depth.oldest_due_at_ms)
         .min();
     let oldest_due_age_ms = oldest_due_at_ms.map(|instant| now_ms.saturating_sub(instant).max(0));
-    let leased_items = control
-        .list_work_items(&WorkItemFilter {
-            node_id: None,
-            kind: None,
-            account_id: None,
-            state: Some(WorkItemState::Leased),
-            limit: None,
-        })
+    let draining = control
+        .leased_kinds_with_live_lease(node_id, now_ms)
         .await?;
-    let draining: std::collections::BTreeSet<&str> = leased_items
-        .iter()
-        .filter(|item| item.lease_until_ms.is_some_and(|until| until > now_ms))
-        .map(|item| item.kind.as_str())
-        .collect();
     let stalled = depths.iter().any(|depth| {
-        !draining.contains(depth.kind.as_str())
+        !draining.iter().any(|kind| kind == &depth.kind)
             && depth
                 .oldest_due_at_ms
                 .is_some_and(|due| now_ms.saturating_sub(due).max(0) > STALLED_QUEUE_MS)
@@ -463,9 +500,27 @@ pub async fn project_due_schedules(
             limit,
         )
         .await?;
-    let mut projected = 0;
+    let account_ids: Vec<String> = rows.iter().map(|row| row.account_id.clone()).collect();
+    let placements: HashMap<String, _> = control
+        .placements_for_accounts(&account_ids)
+        .await?
+        .into_iter()
+        .map(|placement| (placement.account_id.clone(), placement))
+        .collect();
+    let ids: Vec<String> = rows
+        .iter()
+        .map(|row| schedule_work_item_id(&row.account_id, &row.kind))
+        .collect();
+    let existing: HashMap<String, WorkItem> = control
+        .work_items_by_ids(&ids)
+        .await?
+        .into_iter()
+        .map(|item| (item.id.clone(), item))
+        .collect();
+
+    let mut queued = Vec::new();
     for row in rows {
-        let Some(placement) = control.placement_for(&row.account_id).await? else {
+        let Some(placement) = placements.get(&row.account_id) else {
             let _ = control
                 .release_schedule(&row.account_id, &row.kind, lease_owner, now_ms)
                 .await;
@@ -477,48 +532,68 @@ pub async fn project_due_schedules(
                 .await;
             continue;
         }
-
         let id = schedule_work_item_id(&row.account_id, &row.kind);
-        let existing = control
-            .list_work_items(&WorkItemFilter {
-                node_id: Some(placement.node_id.clone()),
-                kind: Some(row.kind.clone()),
-                account_id: Some(row.account_id.clone()),
-                state: None,
-                limit: None,
-            })
-            .await?;
-        if existing.iter().any(|item| {
-            item.id == id && !matches!(item.state, WorkItemState::Done | WorkItemState::Cancelled)
+        if existing.get(&id).is_some_and(|item| {
+            !matches!(item.state, WorkItemState::Done | WorkItemState::Cancelled)
         }) {
             continue;
         }
-
-        control
-            .enqueue_work_item(&WorkItem {
-                id,
-                kind: row.kind,
-                account_id: row.account_id,
-                node_id: placement.node_id,
-                due_at_ms: row.next_at_ms,
-                state: WorkItemState::Queued,
-                attempts: 0,
-                lease_owner: None,
-                lease_until_ms: None,
-                payload_json: None,
-                last_error: None,
-                updated_at_ms: now_ms,
-            })
-            .await?;
-        projected += 1;
-        // Keep the schedule lease until it expires. This bounds repeat
-        // projection while the work-item upsert itself remains idempotent.
+        queued.push(WorkItem {
+            id,
+            kind: row.kind,
+            account_id: row.account_id,
+            node_id: placement.node_id.clone(),
+            due_at_ms: row.next_at_ms,
+            state: WorkItemState::Queued,
+            attempts: 0,
+            lease_owner: None,
+            lease_until_ms: None,
+            payload_json: None,
+            last_error: None,
+            updated_at_ms: now_ms,
+        });
+        // The schedule lease remains until expiry; the stable work id makes
+        // a repeated projection idempotent without a per-row queue read.
+    }
+    let projected = queued.len();
+    if !queued.is_empty() {
+        control.enqueue_work_items(&queued).await?;
     }
     Ok(projected)
 }
 
-/// Startup reconciliation: seed all serviceable accounts, then project every
-/// due row in bounded batches. No account content store is opened here.
+/// Seed and project one bounded account page. The cursor is process memory; a
+/// restart safely begins at the first page because seeding is idempotent.
+pub async fn reconcile_due_schedules_page(
+    control: &ControlStore,
+    lease_owner: &str,
+    kinds: &[String],
+    now_ms: i64,
+    limit: usize,
+    cursor: &mut Option<String>,
+) -> Result<usize, ControlError> {
+    if limit == 0 {
+        return Ok(0);
+    }
+    let page = control.list_accounts_page(limit, cursor.as_deref()).await?;
+    *cursor = page.next_cursor;
+    let ids: Vec<String> = page
+        .items
+        .iter()
+        .map(|account| account.id.clone())
+        .collect();
+    let serviceable = control.accounts_to_service_among(&ids).await?;
+    let serviceable_ids: Vec<String> = serviceable.into_iter().map(|account| account.id).collect();
+    if !serviceable_ids.is_empty() {
+        control
+            .seed_account_schedules_bulk(&serviceable_ids, now_ms)
+            .await?;
+    }
+    project_due_schedules(control, lease_owner, kinds, now_ms, limit).await
+}
+
+/// Reconcile one bounded page (retained for callers without persistent state).
+#[cfg(test)]
 pub async fn reconcile_due_schedules(
     control: &ControlStore,
     lease_owner: &str,
@@ -526,11 +601,7 @@ pub async fn reconcile_due_schedules(
     now_ms: i64,
     limit: usize,
 ) -> Result<usize, ControlError> {
-    let accounts: Vec<Account> = control.accounts_to_service().await?;
-    for account in accounts {
-        control.seed_account_schedules(&account.id, now_ms).await?;
-    }
-    project_due_schedules(control, lease_owner, kinds, now_ms, limit).await
+    reconcile_due_schedules_page(control, lease_owner, kinds, now_ms, limit, &mut None).await
 }
 
 /// Project an immediate account operation (for example, an explicit run-now)
@@ -704,26 +775,83 @@ impl WorkerFleet {
         }
     }
 
+    /// Claim one item per enabled kind in rotating order before giving any
+    /// kind a second slot. The bounded per-kind queries cost at most
+    /// `available * enabled_kinds` control calls per poll.
+    async fn claim_fair_work_items(
+        &self,
+        available: usize,
+        next_kind: &mut usize,
+        now_ms: i64,
+    ) -> Result<Vec<WorkItem>, ControlError> {
+        let mut claimed = Vec::new();
+        let kind_count = self.enabled_kinds.len();
+        while claimed.len() < available {
+            let start = *next_kind % kind_count;
+            let mut found = None;
+            for offset in 0..kind_count {
+                let index = (start + offset) % kind_count;
+                let kind = vec![self.enabled_kinds[index].clone()];
+                let items = self
+                    .control
+                    .claim_work_items(
+                        &self.node_id,
+                        &self.owner_id,
+                        &kind,
+                        1,
+                        now_ms,
+                        self.timings.work_lease_ms,
+                    )
+                    .await?;
+                if let Some(item) = items.into_iter().next() {
+                    found = Some(item);
+                    break;
+                }
+            }
+            let Some(item) = found else { break };
+            claimed.push(item);
+            // Rotate the starting kind even when only one kind currently has
+            // due work, so a newly-due kind is not perpetually checked last.
+            *next_kind = (start + 1) % kind_count;
+        }
+        Ok(claimed)
+    }
+
     async fn run_loop(self: Arc<Self>) {
         let mut tasks: JoinSet<()> = JoinSet::new();
         let mut active_accounts: HashSet<String> = HashSet::new();
         let mut task_accounts: HashMap<tokio::task::Id, String> = HashMap::new();
+        let mut next_kind = 0usize;
+        let retention_days = work_item_retention_days_from_env();
+        let mut next_retention_sweep = Instant::now() + Duration::from_secs(3600);
         loop {
             if self.shutdown.is_cancelled() {
                 break;
+            }
+            if Instant::now() >= next_retention_sweep {
+                next_retention_sweep = Instant::now() + Duration::from_secs(3600);
+                let cutoff = eggui_control::now_ms()
+                    .saturating_sub((retention_days as i64).saturating_mul(86_400_000));
+                for _ in 0..4 {
+                    match self
+                        .control
+                        .delete_terminal_work_items(&self.node_id, cutoff, 500)
+                        .await
+                    {
+                        Ok(removed) if removed > 0 => {}
+                        Ok(_) => break,
+                        Err(error) => {
+                            tracing::warn!(node_id = %self.node_id, error = %error, "Terminal work-item retention sweep failed");
+                            break;
+                        }
+                    }
+                }
             }
             let available = self.concurrency_limit.saturating_sub(tasks.len());
             if available > 0 {
                 let claim = tokio::select! {
                     _ = self.shutdown.cancelled() => break,
-                    result = self.control.claim_work_items(
-                        &self.node_id,
-                        &self.owner_id,
-                        &self.enabled_kinds,
-                        available as i64,
-                        eggui_control::now_ms(),
-                        self.timings.work_lease_ms,
-                    ) => result,
+                    result = self.claim_fair_work_items(available, &mut next_kind, eggui_control::now_ms()) => result,
                 };
                 match claim {
                     Ok(items) => {

@@ -1056,6 +1056,177 @@ fn check_a_role_with_an_unknown_permission_name_is_refused(
     })
 }
 
+fn check_h026_keyset_pages_and_batched_queue_helpers_preserve_live_leases(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let now = now_ms();
+        for (username, created_at_ms) in [("alpha", now - 2), ("beta", now - 1), ("gamma", now)] {
+            let mut row = account(username, "hash");
+            row.created_at_ms = created_at_ms;
+            store.insert_account(&row).await.unwrap();
+        }
+        let first = store.list_accounts_page(2, None).await.unwrap();
+        assert_eq!(
+            first
+                .items
+                .iter()
+                .map(|row| row.username.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha", "beta"]
+        );
+        let cursor = first
+            .next_cursor
+            .expect("the first account page has a continuation");
+        let second = store.list_accounts_page(2, Some(&cursor)).await.unwrap();
+        assert_eq!(
+            second
+                .items
+                .iter()
+                .map(|row| row.username.as_str())
+                .collect::<Vec<_>>(),
+            vec!["gamma"]
+        );
+        assert!(second.next_cursor.is_none());
+
+        store.register_node(&node("node-a", 1)).await.unwrap();
+        store.register_node(&node("node-b", 1)).await.unwrap();
+        store
+            .place_account("id-alpha", "node-a", None, now)
+            .await
+            .unwrap();
+        store
+            .place_account("id-beta", "node-b", None, now)
+            .await
+            .unwrap();
+        store
+            .place_account("id-gamma", "node-a", None, now)
+            .await
+            .unwrap();
+        let placements = store.list_placements_page(1, None).await.unwrap();
+        assert_eq!(placements.items.len(), 1);
+        assert_eq!(placements.items[0].account_id, "id-alpha");
+        assert!(placements.next_cursor.is_some());
+        let by_node = store.placement_count_by_node().await.unwrap();
+        assert_eq!(by_node.get("node-a"), Some(&2));
+        assert_eq!(store.placement_count_for_node("node-b").await.unwrap(), 1);
+
+        let item = WorkItem {
+            id: "batch-live".into(),
+            kind: "tasks".into(),
+            account_id: "id-alpha".into(),
+            node_id: "node-a".into(),
+            due_at_ms: now - 1,
+            state: WorkItemState::Queued,
+            attempts: 0,
+            lease_owner: None,
+            lease_until_ms: None,
+            payload_json: None,
+            last_error: None,
+            updated_at_ms: now,
+        };
+        store
+            .enqueue_work_items(std::slice::from_ref(&item))
+            .await
+            .unwrap();
+        let claimed = store
+            .claim_work_items("node-a", "owner-a", &["tasks".into()], 1, now, 1_000)
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        let mut replacement = item.clone();
+        replacement.due_at_ms = now + 99_000;
+        store.enqueue_work_items(&[replacement]).await.unwrap();
+        let live = store
+            .work_items_by_ids(&["batch-live".into()])
+            .await
+            .unwrap();
+        assert_eq!(live[0].state, WorkItemState::Leased);
+        assert_eq!(live[0].attempts, 1);
+        assert_eq!(live[0].lease_owner.as_deref(), Some("owner-a"));
+        assert_eq!(
+            store
+                .queue_depth_for_node("node-a", now)
+                .await
+                .unwrap()
+                .iter()
+                .find(|row| row.kind == "tasks")
+                .unwrap()
+                .leased,
+            1
+        );
+        assert!(
+            store
+                .queue_depth_for_node("node-b", now)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .leased_kinds_with_live_lease("node-a", now)
+                .await
+                .unwrap(),
+            vec!["tasks"]
+        );
+        assert!(
+            store
+                .leased_kinds_with_live_lease("node-a", now + 1_001)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        for (id, state) in [
+            ("old-done", WorkItemState::Done),
+            ("old-cancelled", WorkItemState::Cancelled),
+            ("old-failed", WorkItemState::Failed),
+        ] {
+            store
+                .enqueue_work_item(&WorkItem {
+                    id: id.into(),
+                    kind: "tasks".into(),
+                    account_id: "id-alpha".into(),
+                    node_id: "node-a".into(),
+                    due_at_ms: now - 10_000,
+                    state,
+                    attempts: 0,
+                    lease_owner: None,
+                    lease_until_ms: None,
+                    payload_json: None,
+                    last_error: None,
+                    updated_at_ms: now - 10_000,
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .delete_terminal_work_items("node-a", now - 1_000, 1)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .delete_terminal_work_items("node-a", now - 1_000, 10)
+                .await
+                .unwrap(),
+            1
+        );
+        let leftovers = store
+            .work_items_by_ids(&[
+                "old-done".into(),
+                "old-cancelled".into(),
+                "old-failed".into(),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(leftovers.len(), 1);
+        assert_eq!(leftovers[0].id, "old-failed");
+    })
+}
+
 const CHECKS: &[(&str, Check)] = &[
     (
         "a_tick_claims_only_due_rows_and_an_expired_lease_is_reclaimable",
@@ -1220,6 +1391,10 @@ const CHECKS: &[(&str, Check)] = &[
     (
         "an_attachment_object_round_trips_and_is_removed",
         check_an_attachment_object_round_trips_and_is_removed,
+    ),
+    (
+        "h026_keyset_pages_and_batched_queue_helpers_preserve_live_leases",
+        check_h026_keyset_pages_and_batched_queue_helpers_preserve_live_leases,
     ),
 ];
 

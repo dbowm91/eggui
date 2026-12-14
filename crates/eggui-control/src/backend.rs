@@ -16,8 +16,9 @@ use std::path::{Path, PathBuf};
 
 use crate::{
     Account, AccountLease, AccountMove, AccountPlacement, AttachmentObject, AuditEntry,
-    ContentSchemaCounts, ControlBackend, ControlError, DueSchedule, LaggingContentAccount, Node,
-    QueueDepth, Role, Session, SqliteControl, WorkItem, WorkItemFilter,
+    ContentSchemaCounts, ControlBackend, ControlError, ControlPage, DueSchedule,
+    LaggingContentAccount, Node, QueueDepth, Role, Session, SqliteControl, WorkItem,
+    WorkItemFilter,
     config::ControlConfig,
     postgres::PostgresControl,
     provider_access::{AccountQuota, GlobalProvider, ProviderAccessRefusal, ProviderGrant},
@@ -33,6 +34,62 @@ pub struct ControlStore {
 enum Inner {
     Sqlite(SqliteControl),
     Postgres(PostgresControl),
+}
+
+fn encode_cursor_hex(value: &str) -> String {
+    value
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn decode_cursor_hex(value: &str) -> Result<String, ControlError> {
+    if value.len() % 2 != 0 || value.len() > 8192 {
+        return Err(ControlError("invalid_cursor".into()));
+    }
+    let bytes = value
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let high = (pair[0] as char).to_digit(16);
+            let low = (pair[1] as char).to_digit(16);
+            match (high, low) {
+                (Some(high), Some(low)) => Ok(((high << 4) | low) as u8),
+                _ => Err(ControlError("invalid_cursor".into())),
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    String::from_utf8(bytes).map_err(|_| ControlError("invalid_cursor".into()))
+}
+
+fn decode_account_cursor(cursor: &str) -> Result<(i64, String), ControlError> {
+    let value = cursor
+        .strip_prefix("a1:")
+        .ok_or_else(|| ControlError("invalid_cursor".into()))?;
+    let (timestamp, id) = value
+        .split_once(':')
+        .ok_or_else(|| ControlError("invalid_cursor".into()))?;
+    let timestamp = timestamp
+        .parse()
+        .map_err(|_| ControlError("invalid_cursor".into()))?;
+    Ok((timestamp, decode_cursor_hex(id)?))
+}
+
+fn encode_account_cursor(created_at_ms: i64, id: &str) -> String {
+    format!("a1:{created_at_ms}:{}", encode_cursor_hex(id))
+}
+
+fn decode_placement_cursor(cursor: &str) -> Result<String, ControlError> {
+    decode_cursor_hex(
+        cursor
+            .strip_prefix("p1:")
+            .ok_or_else(|| ControlError("invalid_cursor".into()))?,
+    )
+}
+
+fn encode_placement_cursor(account_id: &str) -> String {
+    format!("p1:{}", encode_cursor_hex(account_id))
 }
 
 /// Closed categories emitted by the control-store operation observer.
@@ -221,6 +278,23 @@ impl ControlStore {
             Inner::Postgres(postgres) => postgres.seed_account_schedules(account_id, now_ms).await,
         }
     }
+
+    /// Seed schedule rows for account ids in bounded transactions.
+    pub async fn seed_account_schedules_bulk(
+        &self,
+        account_ids: &[String],
+        now_ms: i64,
+    ) -> Result<(), ControlError> {
+        for chunk in account_ids.chunks(500) {
+            match &self.inner {
+                Inner::Sqlite(sqlite) => sqlite.seed_account_schedules_bulk(chunk, now_ms).await?,
+                Inner::Postgres(postgres) => {
+                    postgres.seed_account_schedules_bulk(chunk, now_ms).await?
+                }
+            }
+        }
+        Ok(())
+    }
     pub async fn accounts_without_schedule(&self, kind: &str) -> Result<Vec<String>, ControlError> {
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.accounts_without_schedule(kind).await,
@@ -315,6 +389,33 @@ impl ControlStore {
             Inner::Sqlite(sqlite) => sqlite.list_accounts().await,
             Inner::Postgres(postgres) => postgres.list_accounts().await,
         }
+    }
+
+    /// Read one bounded account page ordered by `(created_at_ms, id)`.
+    pub async fn list_accounts_page(
+        &self,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<ControlPage<Account>, ControlError> {
+        let limit = limit.clamp(1, 1000);
+        let after = cursor.map(decode_account_cursor).transpose()?;
+        record_control_operation(ControlOperation::AccountRead);
+        let mut items = match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.list_accounts_page(limit, after).await?,
+            Inner::Postgres(postgres) => postgres.list_accounts_page(limit, after).await?,
+        };
+        let has_more = items.len() > limit;
+        if has_more {
+            items.truncate(limit);
+        }
+        let next_cursor = if has_more {
+            items
+                .last()
+                .map(|account| encode_account_cursor(account.created_at_ms, &account.id))
+        } else {
+            None
+        };
+        Ok(ControlPage { items, next_cursor })
     }
     pub async fn accounts_to_service(&self) -> Result<Vec<Account>, ControlError> {
         record_control_operation(ControlOperation::AccountRead);
@@ -569,6 +670,22 @@ impl ControlStore {
             Inner::Sqlite(sqlite) => sqlite.server_settings_with_prefix(prefix).await,
             Inner::Postgres(postgres) => postgres.server_settings_with_prefix(prefix).await,
         }
+    }
+
+    /// Read exact setting keys in bounded chunks of at most 500 parameters.
+    pub async fn server_settings_by_keys(
+        &self,
+        keys: &[String],
+    ) -> Result<BTreeMap<String, String>, ControlError> {
+        let mut settings = BTreeMap::new();
+        for chunk in keys.chunks(500) {
+            let rows = match &self.inner {
+                Inner::Sqlite(sqlite) => sqlite.server_settings_by_keys(chunk).await?,
+                Inner::Postgres(postgres) => postgres.server_settings_by_keys(chunk).await?,
+            };
+            settings.extend(rows);
+        }
+        Ok(settings)
     }
     pub async fn list_roles(&self) -> Result<Vec<Role>, ControlError> {
         match &self.inner {
@@ -1197,6 +1314,71 @@ impl ControlStore {
         }
     }
 
+    /// Read one keyset page of placements ordered by account id.
+    pub async fn list_placements_page(
+        &self,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<ControlPage<AccountPlacement>, ControlError> {
+        let limit = limit.clamp(1, 1000);
+        let after = cursor.map(decode_placement_cursor).transpose()?;
+        record_control_operation(ControlOperation::PlacementRead);
+        let mut items = match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.list_placements_page(limit, after).await?,
+            Inner::Postgres(postgres) => postgres.list_placements_page(limit, after).await?,
+        };
+        let has_more = items.len() > limit;
+        if has_more {
+            items.truncate(limit);
+        }
+        let next_cursor = if has_more {
+            items
+                .last()
+                .map(|placement| encode_placement_cursor(&placement.account_id))
+        } else {
+            None
+        };
+        Ok(ControlPage { items, next_cursor })
+    }
+
+    /// Count placements grouped by node without materializing placement rows.
+    pub async fn placement_count_by_node(&self) -> Result<BTreeMap<String, i64>, ControlError> {
+        record_control_operation(ControlOperation::PlacementRead);
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.placement_count_by_node().await,
+            Inner::Postgres(postgres) => postgres.placement_count_by_node().await,
+        }
+    }
+
+    /// Count placements assigned to one node.
+    pub async fn placement_count_for_node(&self, node_id: &str) -> Result<i64, ControlError> {
+        record_control_operation(ControlOperation::PlacementRead);
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.placement_count_for_node(node_id).await,
+            Inner::Postgres(postgres) => postgres.placement_count_for_node(node_id).await,
+        }
+    }
+
+    /// Batch-read the placements for account ids.
+    pub async fn placements_for_accounts(
+        &self,
+        account_ids: &[String],
+    ) -> Result<Vec<AccountPlacement>, ControlError> {
+        if account_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut result = Vec::new();
+        for chunk in account_ids.chunks(500) {
+            record_control_operation(ControlOperation::PlacementRead);
+            let rows = match &self.inner {
+                Inner::Sqlite(sqlite) => sqlite.placements_for_accounts(chunk).await?,
+                Inner::Postgres(postgres) => postgres.placements_for_accounts(chunk).await?,
+            };
+            result.extend(rows);
+        }
+        Ok(result)
+    }
+
     /// Place an account on a node, or move it to one.
     ///
     /// The write is compare-and-swap on the generation: a write that carries a
@@ -1302,6 +1484,32 @@ impl ControlStore {
             Inner::Sqlite(sqlite) => sqlite.enqueue_work_item(item).await,
             Inner::Postgres(postgres) => postgres.enqueue_work_item(item).await,
         }
+    }
+
+    /// Atomically enqueue a projection batch without replacing queued or leased rows.
+    pub async fn enqueue_work_items(&self, items: &[WorkItem]) -> Result<(), ControlError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        record_control_operation(ControlOperation::WorkQueue);
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.enqueue_work_items(items).await,
+            Inner::Postgres(postgres) => postgres.enqueue_work_items(items).await,
+        }
+    }
+
+    /// Read work items by stable ids in parameter-bounded chunks.
+    pub async fn work_items_by_ids(&self, ids: &[String]) -> Result<Vec<WorkItem>, ControlError> {
+        let mut items = Vec::new();
+        for chunk in ids.chunks(500) {
+            record_control_operation(ControlOperation::WorkQueue);
+            let rows = match &self.inner {
+                Inner::Sqlite(sqlite) => sqlite.work_items_by_ids(chunk).await?,
+                Inner::Postgres(postgres) => postgres.work_items_by_ids(chunk).await?,
+            };
+            items.extend(rows);
+        }
+        Ok(items)
     }
 
     /// Atomically claim due items assigned to this node.
@@ -1478,6 +1686,56 @@ impl ControlStore {
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.queue_depth(now_ms).await,
             Inner::Postgres(postgres) => postgres.queue_depth(now_ms).await,
+        }
+    }
+
+    /// Node-scoped queue depth for readiness.
+    pub async fn queue_depth_for_node(
+        &self,
+        node_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<QueueDepth>, ControlError> {
+        record_control_operation(ControlOperation::WorkQueue);
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.queue_depth_for_node(node_id, now_ms).await,
+            Inner::Postgres(postgres) => postgres.queue_depth_for_node(node_id, now_ms).await,
+        }
+    }
+
+    /// Kinds with an unexpired lease on one node.
+    pub async fn leased_kinds_with_live_lease(
+        &self,
+        node_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<String>, ControlError> {
+        record_control_operation(ControlOperation::WorkQueue);
+        match &self.inner {
+            Inner::Sqlite(sqlite) => sqlite.leased_kinds_with_live_lease(node_id, now_ms).await,
+            Inner::Postgres(postgres) => {
+                postgres.leased_kinds_with_live_lease(node_id, now_ms).await
+            }
+        }
+    }
+
+    /// Delete a bounded batch of old done/cancelled items for a node.
+    pub async fn delete_terminal_work_items(
+        &self,
+        node_id: &str,
+        cutoff_ms: i64,
+        limit: usize,
+    ) -> Result<usize, ControlError> {
+        record_control_operation(ControlOperation::WorkQueue);
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .delete_terminal_work_items(node_id, cutoff_ms, limit)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .delete_terminal_work_items(node_id, cutoff_ms, limit)
+                    .await
+            }
         }
     }
 

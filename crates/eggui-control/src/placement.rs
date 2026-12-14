@@ -318,6 +318,78 @@ impl SqliteControl {
         .await
     }
 
+    /// One bounded keyset page of placements ordered by account id.
+    pub async fn list_placements_page(
+        &self,
+        limit: usize,
+        after: Option<String>,
+    ) -> Result<Vec<AccountPlacement>, ControlError> {
+        let limit = i64::try_from(limit.saturating_add(1)).unwrap_or(1001);
+        self.call(move |connection| {
+            let mut collected = Vec::new();
+            if let Some(after) = after {
+                let mut statement = connection.prepare("SELECT account_id,node_id,generation,state,updated_at_ms FROM account_placement WHERE account_id>?1 ORDER BY account_id LIMIT ?2")?;
+                let rows = statement.query_map(rusqlite::params![after, limit], placement_from_row)?;
+                collected.extend(rows.collect::<Result<Vec<_>, _>>()?);
+            } else {
+                let mut statement = connection.prepare("SELECT account_id,node_id,generation,state,updated_at_ms FROM account_placement ORDER BY account_id LIMIT ?1")?;
+                let rows = statement.query_map([limit], placement_from_row)?;
+                collected.extend(rows.collect::<Result<Vec<_>, _>>()?);
+            }
+            Ok(collected)
+        }).await
+    }
+
+    /// Count placements grouped by node.
+    pub async fn placement_count_by_node(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, i64>, ControlError> {
+        self.call(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT node_id,COUNT(*) FROM account_placement GROUP BY node_id ORDER BY node_id",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            rows.collect::<Result<std::collections::BTreeMap<_, _>, _>>()
+                .map_err(ControlError::from)
+        })
+        .await
+    }
+
+    /// Count placements assigned to one node.
+    pub async fn placement_count_for_node(&self, node_id: &str) -> Result<i64, ControlError> {
+        let node_id = node_id.to_owned();
+        self.call(move |connection| {
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM account_placement WHERE node_id=?1",
+                    [node_id],
+                    |row| row.get(0),
+                )
+                .map_err(ControlError::from)
+        })
+        .await
+    }
+
+    /// Read placements for a bounded batch of account ids.
+    pub async fn placements_for_accounts(
+        &self,
+        account_ids: &[String],
+    ) -> Result<Vec<AccountPlacement>, ControlError> {
+        if account_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = account_ids.to_vec();
+        self.call(move |connection| {
+            let placeholders = (1..=ids.len()).map(|index| format!("?{index}")).collect::<Vec<_>>().join(",");
+            let sql = format!("SELECT account_id,node_id,generation,state,updated_at_ms FROM account_placement WHERE account_id IN ({placeholders}) ORDER BY account_id");
+            let mut statement = connection.prepare(&sql)?;
+            let rows = statement.query_map(rusqlite::params_from_iter(ids.iter()), placement_from_row)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(ControlError::from)
+        }).await
+    }
+
     /// Place an account on a node, or move it to one.
     ///
     /// The write is compare-and-swap on the generation: the caller passes the

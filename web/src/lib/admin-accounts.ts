@@ -14,9 +14,18 @@ export type CreateAdminAccountInput = CreateAccountRequest;
 export type PatchAdminAccountInput = UpdateAccountRequest;
 export type AdminAccountsResponse = AdminAccountList;
 
-/** Return control-plane account fields only; this endpoint contains no account content. */
-export async function listAdminAccounts(): Promise<AdminAccountsResponse> {
-  return adminRequest<AdminAccountsResponse>('/api/v1/admin/accounts');
+/** Build the account-page URL while keeping the opaque cursor encoded as one query value. */
+export function adminAccountListPath(options: { limit?: number; cursor?: string | null } = {}): string {
+  const query = new URLSearchParams();
+  if (options.limit !== undefined) query.set('limit', String(options.limit));
+  if (options.cursor) query.set('cursor', options.cursor);
+  const suffix = query.toString();
+  return '/api/v1/admin/accounts' + (suffix ? '?' + suffix : '');
+}
+
+/** Return one bounded control-plane account page; this endpoint contains no account content. */
+export async function listAdminAccounts(options: { limit?: number; cursor?: string | null } = {}): Promise<AdminAccountsResponse> {
+  return adminRequest<AdminAccountsResponse>(adminAccountListPath(options));
 }
 
 export async function createAdminAccount(input: CreateAdminAccountInput): Promise<AdminAccountResponse> {

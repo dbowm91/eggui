@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use eggui_control::{ControlError, ControlStore, WorkItem, WorkItemFilter, WorkItemState};
+use eggui_control::{ControlError, ControlStore, WorkItem, WorkItemState};
 
 use crate::worker_fleet::WorkDisposition;
 use crate::{AppState, account_move, backup_freshness, backup_interval};
@@ -62,6 +62,7 @@ pub fn bundle_file_name(now_ms: i64) -> String {
 ///
 /// The projection reads the control plane only. It never opens an account
 /// directory, so a projection may run while the cluster is busy.
+#[cfg(test)]
 pub async fn project_due_backups(
     control: &ControlStore,
     kinds: &[String],
@@ -69,83 +70,103 @@ pub async fn project_due_backups(
     now_ms: i64,
     limit: usize,
 ) -> Result<usize, ControlError> {
-    if !kinds.iter().any(|kind| kind == KIND_BACKUP) {
+    let mut cursor = None;
+    project_due_backups_with_cursor(control, kinds, node_id, now_ms, limit, &mut cursor).await
+}
+
+/// Project one bounded placement page and retain its cursor across worker ticks.
+pub async fn project_due_backups_with_cursor(
+    control: &ControlStore,
+    kinds: &[String],
+    node_id: &str,
+    now_ms: i64,
+    limit: usize,
+    cursor: &mut Option<String>,
+) -> Result<usize, ControlError> {
+    if limit == 0 || !kinds.iter().any(|kind| kind == KIND_BACKUP) {
         return Ok(0);
     }
-    let accounts = control.list_accounts().await?;
-    let intervals = backup_interval::read_interval_settings(control).await?;
-    let times = backup_freshness::read_backup_times(control).await?;
-    let mut projected = 0usize;
-    for account in accounts {
-        if projected >= limit {
-            break;
-        }
-        let Some(placement) = control.placement_for(&account.id).await? else {
-            continue;
-        };
-        if placement.node_id != node_id {
-            continue;
-        }
-        if matches!(placement.state.as_str(), "moving" | "unreachable") {
-            continue;
-        }
-        let interval = backup_interval::interval_from_settings(&intervals, &account.id);
-        let last = times
-            .get(&backup_freshness::freshness_key(&account.id))
+    let page = control
+        .list_placements_page(limit, cursor.as_deref())
+        .await?;
+    *cursor = page.next_cursor;
+    let placements: Vec<_> = page
+        .items
+        .into_iter()
+        .filter(|placement| placement.node_id == node_id)
+        .filter(|placement| !matches!(placement.state.as_str(), "moving" | "unreachable"))
+        .collect();
+    if placements.is_empty() {
+        return Ok(0);
+    }
+
+    let interval_keys: Vec<String> = placements
+        .iter()
+        .map(|placement| backup_interval::interval_key(&placement.account_id))
+        .collect();
+    let freshness_keys: Vec<String> = placements
+        .iter()
+        .map(|placement| backup_freshness::freshness_key(&placement.account_id))
+        .collect();
+    let setting_keys: Vec<String> = interval_keys
+        .iter()
+        .chain(freshness_keys.iter())
+        .cloned()
+        .collect();
+    let settings = control.server_settings_by_keys(&setting_keys).await?;
+    let ids: Vec<String> = placements
+        .iter()
+        .map(|placement| backup_work_item_id(&placement.account_id))
+        .collect();
+    let existing: std::collections::HashMap<String, WorkItem> = control
+        .work_items_by_ids(&ids)
+        .await?
+        .into_iter()
+        .map(|item| (item.id.clone(), item))
+        .collect();
+
+    let mut queued = Vec::new();
+    for placement in placements {
+        let account_id = placement.account_id;
+        let interval = backup_interval::interval_from_settings(&settings, &account_id);
+        let last = settings
+            .get(&backup_freshness::freshness_key(&account_id))
             .and_then(|value| value.trim().parse::<i64>().ok());
-        let computed_due_at_ms = match last {
-            Some(last) => last.saturating_add(interval.interval_ms),
-            None => now_ms,
-        };
+        let computed_due_at_ms = last
+            .map(|last| last.saturating_add(interval.interval_ms))
+            .unwrap_or(now_ms);
         if computed_due_at_ms > now_ms {
             continue;
         }
-        let id = backup_work_item_id(&account.id);
-        let existing = control
-            .list_work_items(&WorkItemFilter {
-                node_id: None,
-                kind: Some(KIND_BACKUP.to_owned()),
-                account_id: Some(account.id.clone()),
-                state: None,
-                limit: None,
-            })
-            .await?;
-        let existing = existing.iter().find(|item| item.id == id);
+        let id = backup_work_item_id(&account_id);
         let mut due_at_ms = computed_due_at_ms;
-        if let Some(item) = existing {
+        if let Some(item) = existing.get(&id) {
             match item.state {
-                // A running backup is left alone.
-                WorkItemState::Leased => continue,
-                // The account's backup is already armed on this node. A live
-                // item keeps the due time its handler set from the
-                // account's own interval.
-                WorkItemState::Queued if item.node_id == node_id => continue,
-                // A failed item waits a full interval before the next
-                // attempt, so a broken account is neither hammered nor
-                // hidden.
+                WorkItemState::Leased | WorkItemState::Queued => continue,
                 WorkItemState::Failed => {
                     due_at_ms = now_ms.saturating_add(interval.interval_ms);
                 }
-                _ => {}
+                WorkItemState::Done | WorkItemState::Cancelled => {}
             }
         }
-        control
-            .enqueue_work_item(&WorkItem {
-                id,
-                kind: KIND_BACKUP.to_owned(),
-                account_id: account.id.clone(),
-                node_id: node_id.to_owned(),
-                due_at_ms,
-                state: WorkItemState::Queued,
-                attempts: 0,
-                lease_owner: None,
-                lease_until_ms: None,
-                payload_json: None,
-                last_error: None,
-                updated_at_ms: now_ms,
-            })
-            .await?;
-        projected += 1;
+        queued.push(WorkItem {
+            id,
+            kind: KIND_BACKUP.to_owned(),
+            account_id,
+            node_id: node_id.to_owned(),
+            due_at_ms,
+            state: WorkItemState::Queued,
+            attempts: 0,
+            lease_owner: None,
+            lease_until_ms: None,
+            payload_json: None,
+            last_error: None,
+            updated_at_ms: now_ms,
+        });
+    }
+    let projected = queued.len();
+    if !queued.is_empty() {
+        control.enqueue_work_items(&queued).await?;
     }
     Ok(projected)
 }

@@ -1,6 +1,6 @@
 # Hosting H026 — Bounded operations: readiness, admin listings, backup projection, and worker fairness at scale
 
-Status: **ready** (2026-12-14). Planning pass from the 2026-12-14 scalability audit of H011–H021. No control or content schema change is planned.
+Status: **conditionally closed** (2026-12-14; the 2,000/10,000-account call-count/timing fixtures and H022 before/after measurements remain outstanding; Vitest worker-start errors blocked the web unit suite and the focused admin browser smoke was not run; see [closure record](../../closure/hosting/026-status.md)). No control or content schema change was made.
 
 Repository baseline: `1255777` (branch `feat/reconcile-agent-web-memory-20261122`) plus the uncommitted H018–H021 working tree (2026-12-14). The owner's closure screenshot edits under `plans/closure/**` are not part of this line.
 

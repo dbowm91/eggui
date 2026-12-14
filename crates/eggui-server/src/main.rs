@@ -1525,8 +1525,6 @@ async fn run_account_command(
     Ok(())
 }
 
-/// H013: how many work items one worker runs at the same time.
-const WORKER_CONCURRENCY_LIMIT: usize = 4;
 /// H013: how many due rows one projection pass claims.
 const WORKER_PROJECTION_LIMIT: usize = 256;
 
@@ -1608,11 +1606,12 @@ async fn run_worker(
     // worker started with the backup kind never runs without one.
     let backup_dir = resolve_backup_dir(data_dir)?;
     registry_of_kinds.register_backup_handler(state.clone(), backup_dir)?;
+    let concurrency_limit = worker_fleet::worker_concurrency_from_env();
     let fleet = Arc::new(worker_fleet::WorkerFleet::new(
         control.clone(),
         node_id.to_owned(),
         kinds.to_vec(),
-        WORKER_CONCURRENCY_LIMIT,
+        concurrency_limit,
         registry_of_kinds,
     )?);
     fleet.start().await?;
@@ -1656,12 +1655,14 @@ async fn run_worker(
     // H013: the queue is seeded from the due index, so a worker that starts
     // on an installation whose work is already due claims it instead of
     // waiting for the next projection.
-    let projected = worker_fleet::reconcile_due_schedules(
+    let mut schedule_cursor = None;
+    let projected = worker_fleet::reconcile_due_schedules_page(
         &control,
         fleet.owner_id(),
         kinds,
         now_ms(),
         WORKER_PROJECTION_LIMIT,
+        &mut schedule_cursor,
     )
     .await?;
     tracing::info!(
@@ -1682,13 +1683,15 @@ async fn run_worker(
         let node_id = node_id.to_owned();
         let kinds = kinds.to_vec();
         tokio::spawn(async move {
+            let mut cursor = None;
             loop {
-                match scheduled_backup::project_due_backups(
+                match scheduled_backup::project_due_backups_with_cursor(
                     &control,
                     &kinds,
                     &node_id,
                     eggui_control::now_ms(),
                     WORKER_PROJECTION_LIMIT,
+                    &mut cursor,
                 )
                 .await
                 {
@@ -1707,12 +1710,39 @@ async fn run_worker(
             }
         })
     };
+    let schedule_projection_task = {
+        let control = control.clone();
+        let owner_id = fleet.owner_id().to_owned();
+        let kinds = kinds.to_vec();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                match worker_fleet::reconcile_due_schedules_page(
+                    &control,
+                    &owner_id,
+                    &kinds,
+                    eggui_control::now_ms(),
+                    WORKER_PROJECTION_LIMIT,
+                    &mut schedule_cursor,
+                )
+                .await
+                {
+                    Ok(projected) if projected > 0 => {
+                        tracing::info!(projected, "The schedule projection queued due work")
+                    }
+                    Ok(_) => {}
+                    Err(error) => tracing::warn!(error = %error, "The schedule projection failed"),
+                }
+            }
+        })
+    };
     shutdown_signal().await;
     // H013: the drain stops the claim loop and gives the current item its
     // ten seconds before the leases are released.
     fleet.drain().await;
     heartbeat_writer.abort();
     projection_task.abort();
+    schedule_projection_task.abort();
     tracing::info!(node_id, "the worker fleet stopped");
     Ok(())
 }
@@ -8440,9 +8470,8 @@ async fn readyz(state: AppState) -> Response {
                 let placement_count = state
                     .auth
                     .control
-                    .placements_by_node(&identity.node_id)
+                    .placement_count_for_node(&identity.node_id)
                     .await
-                    .map(|placements| placements.len() as i64)
                     .unwrap_or(0);
                 Some(hosting::NodeReadiness {
                     node_id: node.node_id,
@@ -8464,19 +8493,38 @@ async fn readyz(state: AppState) -> Response {
     // work is being drained, so an overdue backlog behind it is progress
     // and not a stall: H016's scheduled backup arms every due account at
     // once, so its first sweep is exactly such a backlog.
+    let readiness_node_id = state
+        .node_identity
+        .as_ref()
+        .map(|identity| identity.node_id.as_str())
+        .unwrap_or("local");
     let (workers, stalled) =
-        match worker_fleet::readiness(&state.auth.control, None, now_ms()).await {
+        match worker_fleet::readiness(&state.auth.control, readiness_node_id, None, now_ms()).await
+        {
             Ok((readiness, stalled)) => (Some(worker_readiness(readiness, &state).await), stalled),
             Err(_) => (None, false),
         };
     // H016: the count of accounts that do not meet their own backup
     // interval, including the accounts that have never been backed up. A
     // control plane that cannot answer has already failed readiness above.
-    let stale_backup_accounts =
-        match backup_freshness::freshness_report(&state.auth.control, now_ms()).await {
-            Ok(report) => report.accounts_stale,
-            Err(_) => 0,
-        };
+    let freshness_cache_key = state
+        .node_identity
+        .as_ref()
+        .map(|identity| identity.node_id.as_str())
+        .unwrap_or("local");
+    let stale_backup_accounts = match backup_freshness::cached_stale_backup_accounts(
+        &state.auth.control,
+        freshness_cache_key,
+        now_ms(),
+    )
+    .await
+    {
+        Ok(count) => count,
+        Err(error) => {
+            tracing::warn!(error = %error, "The cached backup freshness summary could not be refreshed");
+            0
+        }
+    };
     let payload = hosting::readiness_payload(
         schema_version,
         account_count,
@@ -26955,7 +27003,7 @@ mod tests {
                 id: "stalled-item".into(),
                 kind: "tasks".into(),
                 account_id: "account-1".into(),
-                node_id: "node-1".into(),
+                node_id: "local".into(),
                 due_at_ms: now - 10 * 60 * 1000,
                 state: eggui_control::WorkItemState::Queued,
                 attempts: 0,

@@ -115,6 +115,78 @@ impl PostgresControl {
         Ok(claimed)
     }
 
+    /// Atomically insert projected items without changing queued/leased rows or fencing attempts.
+    pub async fn enqueue_work_items(&self, items: &[WorkItem]) -> Result<(), ControlError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool().begin().await?;
+        for item in items {
+            sqlx::query("INSERT INTO work_items(id,kind,account_id,node_id,due_at_ms,state,attempts,lease_owner,lease_until_ms,payload_json,last_error,updated_at_ms) VALUES($1,$2,$3,$4,$5,'queued',$6,NULL,NULL,$7,NULL,$8) ON CONFLICT(id) DO UPDATE SET kind=EXCLUDED.kind,account_id=EXCLUDED.account_id,node_id=EXCLUDED.node_id,due_at_ms=EXCLUDED.due_at_ms,state='queued',lease_owner=NULL,lease_until_ms=NULL,payload_json=EXCLUDED.payload_json,last_error=NULL,updated_at_ms=EXCLUDED.updated_at_ms WHERE work_items.state IN ('failed','done','cancelled')")
+                .bind(&item.id).bind(&item.kind).bind(&item.account_id).bind(&item.node_id).bind(item.due_at_ms).bind(item.attempts).bind(item.payload_json.as_deref()).bind(item.updated_at_ms).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Read a bounded batch by stable work-item ids.
+    pub async fn work_items_by_ids(&self, ids: &[String]) -> Result<Vec<WorkItem>, ControlError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(&format!(
+            "SELECT {WORK_ITEM_COLUMNS} FROM work_items WHERE id=ANY($1) ORDER BY id"
+        ))
+        .bind(ids.to_vec())
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(work_item_from_row).collect()
+    }
+
+    /// Node-scoped readiness depth; expired leased rows remain due under H019.
+    pub async fn queue_depth_for_node(
+        &self,
+        node_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<QueueDepth>, ControlError> {
+        let rows = sqlx::query("SELECT kind,SUM(CASE WHEN state='queued' THEN 1 ELSE 0 END) AS queued,SUM(CASE WHEN state='leased' THEN 1 ELSE 0 END) AS leased,SUM(CASE WHEN state='failed' THEN 1 ELSE 0 END) AS failed,MIN(CASE WHEN state='queued' OR (state='leased' AND lease_until_ms IS NOT NULL AND lease_until_ms<=$2) THEN due_at_ms END) AS oldest_due_at_ms FROM work_items WHERE node_id=$1 AND state IN ('queued','leased','failed') GROUP BY kind ORDER BY kind")
+            .bind(node_id).bind(now_ms).fetch_all(self.pool()).await?;
+        rows.iter()
+            .map(|row| {
+                Ok(QueueDepth {
+                    kind: row.try_get("kind")?,
+                    queued: row.try_get("queued")?,
+                    leased: row.try_get("leased")?,
+                    failed: row.try_get("failed")?,
+                    oldest_due_at_ms: row.try_get("oldest_due_at_ms")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Kinds with a live lease on one node, without materializing queue rows.
+    pub async fn leased_kinds_with_live_lease(
+        &self,
+        node_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<String>, ControlError> {
+        sqlx::query_scalar("SELECT DISTINCT kind FROM work_items WHERE node_id=$1 AND state='leased' AND lease_until_ms>$2 ORDER BY kind")
+            .bind(node_id).bind(now_ms).fetch_all(self.pool()).await.map_err(Into::into)
+    }
+
+    /// Delete at most limit old terminal items for one node.
+    pub async fn delete_terminal_work_items(
+        &self,
+        node_id: &str,
+        cutoff_ms: i64,
+        limit: usize,
+    ) -> Result<usize, ControlError> {
+        let limit = i64::try_from(limit.clamp(1, 1000)).unwrap_or(1000);
+        let result = sqlx::query("DELETE FROM work_items WHERE id IN (SELECT id FROM work_items WHERE node_id=$1 AND state IN ('done','cancelled') AND due_at_ms<$2 ORDER BY due_at_ms,id LIMIT $3) AND node_id=$1 AND state IN ('done','cancelled') AND due_at_ms<$2")
+            .bind(node_id).bind(cutoff_ms).bind(limit).execute(self.pool()).await?;
+        Ok(usize::try_from(result.rows_affected()).unwrap_or(usize::MAX))
+    }
+
     /// Renew a live claim only while the caller still owns this attempt.
     pub async fn renew_work_item_lease(
         &self,

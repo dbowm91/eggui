@@ -163,6 +163,35 @@ impl SqliteControl {
         .await
     }
 
+    /// Atomically insert projected items without changing queued/leased rows or fencing attempts.
+    pub async fn enqueue_work_items(&self, items: &[WorkItem]) -> Result<(), ControlError> {
+        let items = items.to_vec();
+        self.call(move |connection| {
+            let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            for item in items {
+                transaction.execute("INSERT INTO work_items(id,kind,account_id,node_id,due_at_ms,state,attempts,lease_owner,lease_until_ms,payload_json,last_error,updated_at_ms) VALUES(?1,?2,?3,?4,?5,'queued',?6,NULL,NULL,?7,NULL,?8) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,account_id=excluded.account_id,node_id=excluded.node_id,due_at_ms=excluded.due_at_ms,state='queued',lease_owner=NULL,lease_until_ms=NULL,payload_json=excluded.payload_json,last_error=NULL,updated_at_ms=excluded.updated_at_ms WHERE work_items.state IN ('failed','done','cancelled')",
+                    rusqlite::params![item.id,item.kind,item.account_id,item.node_id,item.due_at_ms,item.attempts,item.payload_json,item.updated_at_ms])?;
+            }
+            transaction.commit()?;
+            Ok(())
+        }).await
+    }
+
+    /// Read a bounded batch by stable work-item ids.
+    pub async fn work_items_by_ids(&self, ids: &[String]) -> Result<Vec<WorkItem>, ControlError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = ids.to_vec();
+        self.call(move |connection| {
+            let placeholders = (1..=ids.len()).map(|index| format!("?{index}")).collect::<Vec<_>>().join(",");
+            let sql = format!("SELECT {WORK_ITEM_COLUMNS} FROM work_items WHERE id IN ({placeholders}) ORDER BY id");
+            let mut statement = connection.prepare(&sql)?;
+            let rows = statement.query_map(rusqlite::params_from_iter(ids.iter()), work_item_from_row)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(ControlError::from)
+        }).await
+    }
+
     /// Atomically claim due items assigned to this node.
     pub async fn claim_work_items(
         &self,
@@ -187,7 +216,7 @@ impl SqliteControl {
                 Value::Integer(now_ms),
             ];
             let mut sql = String::from(
-                "UPDATE work_items SET state='leased',lease_owner=?1,lease_until_ms=?2,attempts=attempts+1,updated_at_ms=?3 WHERE id IN (SELECT id FROM work_items WHERE node_id=?4 AND ((state='queued' AND due_at_ms<=?5) OR (state='leased' AND lease_until_ms IS NOT NULL AND lease_until_ms<=?5)",
+                "UPDATE work_items SET state='leased',lease_owner=?1,lease_until_ms=?2,attempts=attempts+1,updated_at_ms=?3 WHERE id IN (SELECT id FROM work_items WHERE node_id=?4 AND ((state='queued' AND due_at_ms<=?5) OR (state='leased' AND lease_until_ms IS NOT NULL AND lease_until_ms<=?5))",
             );
             if !kinds.is_empty() {
                 sql.push_str(" AND kind IN (");
@@ -203,7 +232,7 @@ impl SqliteControl {
             }
             let limit_placeholder = parameters.len() + 1;
             sql.push_str(&format!(
-                ") ORDER BY due_at_ms ASC,id ASC LIMIT ?{limit_placeholder}) RETURNING {WORK_ITEM_COLUMNS}"
+                " ORDER BY due_at_ms ASC,id ASC LIMIT ?{limit_placeholder}) RETURNING {WORK_ITEM_COLUMNS}"
             ));
             parameters.push(Value::Integer(limit.max(0)));
             let mut claimed = {
@@ -399,6 +428,49 @@ impl SqliteControl {
                 .map_err(ControlError::from)
         })
         .await
+    }
+
+    /// Node-scoped readiness depth; expired leased rows remain due under H019.
+    pub async fn queue_depth_for_node(
+        &self,
+        node_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<QueueDepth>, ControlError> {
+        let node_id = node_id.to_owned();
+        self.call(move |connection| {
+            let mut statement = connection.prepare("SELECT kind,SUM(CASE WHEN state='queued' THEN 1 ELSE 0 END),SUM(CASE WHEN state='leased' THEN 1 ELSE 0 END),SUM(CASE WHEN state='failed' THEN 1 ELSE 0 END),MIN(CASE WHEN state='queued' OR (state='leased' AND lease_until_ms IS NOT NULL AND lease_until_ms<=?2) THEN due_at_ms END) FROM work_items WHERE node_id=?1 AND state IN ('queued','leased','failed') GROUP BY kind ORDER BY kind")?;
+            let rows = statement.query_map(rusqlite::params![node_id, now_ms], |row| Ok(QueueDepth { kind: row.get(0)?, queued: row.get(1)?, leased: row.get(2)?, failed: row.get(3)?, oldest_due_at_ms: row.get(4)? }))?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(ControlError::from)
+        }).await
+    }
+
+    /// Kinds with a live lease on one node, without materializing queue rows.
+    pub async fn leased_kinds_with_live_lease(
+        &self,
+        node_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<String>, ControlError> {
+        let node_id = node_id.to_owned();
+        self.call(move |connection| {
+            let mut statement = connection.prepare("SELECT DISTINCT kind FROM work_items WHERE node_id=?1 AND state='leased' AND lease_until_ms>?2 ORDER BY kind")?;
+            let rows = statement.query_map(rusqlite::params![node_id, now_ms], |row| row.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(ControlError::from)
+        }).await
+    }
+
+    /// Delete at most limit old terminal items for one node.
+    pub async fn delete_terminal_work_items(
+        &self,
+        node_id: &str,
+        cutoff_ms: i64,
+        limit: usize,
+    ) -> Result<usize, ControlError> {
+        let node_id = node_id.to_owned();
+        let limit = limit.clamp(1, 1000) as i64;
+        self.call(move |connection| {
+            let removed = connection.execute("DELETE FROM work_items WHERE id IN (SELECT id FROM work_items WHERE node_id=?1 AND state IN ('done','cancelled') AND due_at_ms<?2 ORDER BY due_at_ms,id LIMIT ?3) AND node_id=?1 AND state IN ('done','cancelled') AND due_at_ms<?2", rusqlite::params![node_id, cutoff_ms, limit])?;
+            Ok(removed)
+        }).await
     }
 
     /// Take or renew an account lease unless another owner holds a live one.

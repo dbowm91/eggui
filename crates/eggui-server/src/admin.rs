@@ -16,39 +16,68 @@ use crate::{AppState, api_error, auth, rate_limit};
 
 const ACCOUNT_STATES: &[&str] = &["active", "disabled"];
 
+#[derive(Debug, Deserialize)]
+pub struct AdminAccountListQuery {
+    pub limit: Option<usize>,
+    pub cursor: Option<String>,
+}
+
+const ACCOUNT_PAGE_DEFAULT: usize = 100;
+const ACCOUNT_PAGE_MAX: usize = 500;
+
 pub async fn list_accounts(
     state: AppState,
     Extension(context): Extension<auth::AccountContext>,
+    Query(query): Query<AdminAccountListQuery>,
 ) -> Response {
     if let Some(r) = refuse_permission(&context, "accounts.read") {
         return r;
     }
-    match state.auth.control.list_accounts().await {
-        Ok(accounts) => {
-            let (limit, count, open) = match state.auth.accounts.as_ref() {
-                Some(registry) => (
-                    registry.limit(),
-                    registry.open_count(),
-                    registry.open_accounts(),
-                ),
-                None => (0, 0, Vec::new()),
-            };
-            let accounts = accounts
-                .iter()
-                .map(|a| account_dto(a, open.contains(&a.id)))
-                .collect();
-            (
-                StatusCode::OK,
-                Json(client_dto::AdminAccountList {
-                    accounts,
-                    open_runtime_limit: limit,
-                    open_runtime_count: count,
-                }),
-            )
-                .into_response()
-        }
-        Err(e) => control_failure(&e),
+    let limit = query.limit.unwrap_or(ACCOUNT_PAGE_DEFAULT);
+    if !(1..=ACCOUNT_PAGE_MAX).contains(&limit) {
+        return bad_request(
+            "invalid_limit",
+            &format!("The account page limit must be between 1 and {ACCOUNT_PAGE_MAX}."),
+        );
     }
+    let page = match state
+        .auth
+        .control
+        .list_accounts_page(limit, query.cursor.as_deref())
+        .await
+    {
+        Ok(page) => page,
+        Err(error) if error.0 == "invalid_cursor" => {
+            return bad_request("invalid_cursor", "The account page cursor is invalid.");
+        }
+        Err(error) => return control_failure(&error),
+    };
+    let (runtime_limit, runtime_count, open) = match state.auth.accounts.as_ref() {
+        Some(registry) => (
+            registry.limit(),
+            registry.open_count(),
+            registry
+                .open_accounts()
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>(),
+        ),
+        None => (0, 0, std::collections::HashSet::new()),
+    };
+    let accounts = page
+        .items
+        .iter()
+        .map(|account| account_dto(account, open.contains(&account.id)))
+        .collect();
+    (
+        StatusCode::OK,
+        Json(client_dto::AdminAccountList {
+            accounts,
+            open_runtime_limit: runtime_limit,
+            open_runtime_count: runtime_count,
+            next_cursor: page.next_cursor,
+        }),
+    )
+        .into_response()
 }
 
 pub async fn create_account(

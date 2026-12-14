@@ -17,7 +17,7 @@
 
 use axum::{
     Json,
-    extract::{Extension, Path as AxumPath},
+    extract::{Extension, Path as AxumPath, Query},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -98,8 +98,10 @@ pub struct AdminNodeList {
 /// The placement list.
 #[derive(Debug, Clone, Serialize)]
 pub struct AdminPlacementList {
-    /// Every placement.
+    /// The placements in this bounded keyset page.
     pub placements: Vec<AdminPlacementView>,
+    /// Continue after this page when another placement exists.
+    pub next_cursor: Option<String>,
 }
 
 /// The request that sets a node's state.
@@ -132,10 +134,17 @@ pub struct DrainReport {
     pub next_step: String,
 }
 
-/// List every node.
-///
-/// Reading the topology is an administrator's job, so it needs the same
-/// permission as the rest of the server view.
+/// Query parameters for the bounded admin placement listing.
+#[derive(Debug, Deserialize)]
+pub struct AdminPlacementListQuery {
+    pub limit: Option<usize>,
+    pub cursor: Option<String>,
+}
+
+const PLACEMENT_PAGE_DEFAULT: usize = 500;
+const PLACEMENT_PAGE_MAX: usize = 1000;
+
+/// List nodes using SQL placement aggregates, without materializing placements.
 pub async fn list_nodes(
     state: AppState,
     Extension(context): Extension<auth::AccountContext>,
@@ -144,18 +153,18 @@ pub async fn list_nodes(
         return refusal;
     }
     let control = &state.auth.control;
-    let (nodes, placements) = match (control.list_nodes().await, control.list_placements().await) {
-        (Ok(nodes), Ok(placements)) => (nodes, placements),
+    let (nodes, counts) = match (
+        control.list_nodes().await,
+        control.placement_count_by_node().await,
+    ) {
+        (Ok(nodes), Ok(counts)) => (nodes, counts),
         (Err(error), _) | (_, Err(error)) => return admin::control_failure(&error),
     };
     let now = now_ms();
     let nodes = nodes
         .into_iter()
         .map(|node| {
-            let count = placements
-                .iter()
-                .filter(|placement| placement.node_id == node.node_id)
-                .count() as i64;
+            let count = counts.get(&node.node_id).copied().unwrap_or(0);
             let reachable = node_reachable(node.heartbeat_at_ms, now);
             AdminNodeView {
                 node_id: node.node_id,
@@ -178,21 +187,40 @@ pub async fn list_nodes(
     (StatusCode::OK, Json(AdminNodeList { nodes })).into_response()
 }
 
-/// List every placement and why an account may be unserviceable.
+/// List a bounded placement page and why each account may be unserviceable.
 pub async fn list_placements(
     state: AppState,
     Extension(context): Extension<auth::AccountContext>,
+    Query(query): Query<AdminPlacementListQuery>,
 ) -> Response {
     if let Some(refusal) = admin::refuse_permission(&context, "server.read") {
         return refusal;
     }
+    let limit = query.limit.unwrap_or(PLACEMENT_PAGE_DEFAULT);
+    if !(1..=PLACEMENT_PAGE_MAX).contains(&limit) {
+        return admin::bad_request(
+            "invalid_limit",
+            &format!("The placement page limit must be between 1 and {PLACEMENT_PAGE_MAX}."),
+        );
+    }
     let control = &state.auth.control;
-    let (placements, nodes) = match (control.list_placements().await, control.list_nodes().await) {
-        (Ok(placements), Ok(nodes)) => (placements, nodes),
-        (Err(error), _) | (_, Err(error)) => return admin::control_failure(&error),
+    let page = match control
+        .list_placements_page(limit, query.cursor.as_deref())
+        .await
+    {
+        Ok(page) => page,
+        Err(error) if error.0 == "invalid_cursor" => {
+            return admin::bad_request("invalid_cursor", "The placement page cursor is invalid.");
+        }
+        Err(error) => return admin::control_failure(&error),
+    };
+    let nodes = match control.list_nodes().await {
+        Ok(nodes) => nodes,
+        Err(error) => return admin::control_failure(&error),
     };
     let now = now_ms();
-    let placements = placements
+    let placements = page
+        .items
         .into_iter()
         .map(|placement| {
             let node = nodes.iter().find(|node| node.node_id == placement.node_id);
@@ -210,7 +238,14 @@ pub async fn list_placements(
             }
         })
         .collect();
-    (StatusCode::OK, Json(AdminPlacementList { placements })).into_response()
+    (
+        StatusCode::OK,
+        Json(AdminPlacementList {
+            placements,
+            next_cursor: page.next_cursor,
+        }),
+    )
+        .into_response()
 }
 
 /// Put a node into a state.

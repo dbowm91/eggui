@@ -108,6 +108,13 @@
           },
           "type": "array"
         },
+        "next_cursor": {
+          "description": "H026: continue the account keyset when another page exists.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "open_runtime_count": {
           "description": "H002: how many account runtimes are open right now.",
           "format": "uint",
@@ -124,7 +131,8 @@
       "required": [
         "accounts",
         "open_runtime_limit",
-        "open_runtime_count"
+        "open_runtime_count",
+        "next_cursor"
       ],
       "type": "object"
     },
