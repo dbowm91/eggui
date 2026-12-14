@@ -182,13 +182,14 @@ live backup is a later line, and an `s3` account's bundle already carries no byt
    `a_failed_interval_read_retries_at_the_default_interval` drops
    `server_settings` in the fixture's control database and asserts `Ok(Fail)` with
    `retry_at_ms == now + DEFAULT_BACKUP_INTERVAL_MS` and no bundle;
-   `a_failed_freshness_write_retries_at_the_accounts_interval` uses the failpoint below
-   and asserts the same with the account's own interval. The failpoint is one
-   `#[cfg(test)]` switch on `SqliteControl::set_server_setting`
-   (`crates/eggui-control/src/lib.rs:916`, reached through the backend's dispatch) with no
-   production surface: it is the only way to fail the write while the read succeeds, because
-   both read the same table, and a unit test over a disposition helper would not fail on the original
-   code, which had no disposition to test.
+   `a_failed_freshness_write_retries_at_the_accounts_interval` holds the write lock on a
+   second connection and asserts the same with the account's own interval. The control
+   database is in WAL mode, so a write transaction on a second connection blocks the
+   freshness write while the interval read still succeeds: that is the ordering the finding
+   names, and it needs no test-only seam. A `#[cfg(test)]` switch inside
+   `eggui-control` would not have worked, because a dependency is not built with the
+   server's test configuration, and a unit test over a disposition helper would not fail
+   on the original code, which had no disposition to test.
 2. **The default.** Owner: `crates/eggui-server/src/backup_interval.rs`. The
    out-of-range branch returns the default. Test:
    `a_stored_interval_outside_the_accepted_range_is_the_default` replaces the clamp test

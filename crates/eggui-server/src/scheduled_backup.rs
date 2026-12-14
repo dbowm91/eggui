@@ -158,7 +158,13 @@ pub async fn project_due_backups(
 /// verified, so a failed backup advances neither the bundle nor the time.
 ///
 /// The next attempt is one interval away whether the backup succeeded or
-/// failed, so a broken account is neither hammered nor hidden.
+/// failed, so a broken account is neither hammered nor hidden. That holds for
+/// a control-plane failure too: an interval that cannot be read, and a
+/// freshness time that cannot be written, are reported as that one-interval
+/// failure rather than as a handler error, because the queue answers a handler
+/// error with its own 1 s–8 s backoff and would re-export a bundle that was
+/// already written. Without a readable interval the accepted default stands
+/// in for it.
 pub async fn run_account_backup(
     base_state: &AppState,
     backup_dir: PathBuf,
@@ -171,18 +177,37 @@ pub async fn run_account_backup(
             "the account registry is unavailable in the worker process".to_owned()
         })?;
     let data_dir = registry.data_dir().to_path_buf();
-    let interval = backup_interval::read_interval(control, &account_id)
-        .await
-        .map_err(|error| format!("the backup interval could not be read: {error}"))?
-        .interval_ms;
     let now = eggui_control::now_ms();
+    let interval = match backup_interval::read_interval(control, &account_id).await {
+        Ok(interval) => interval.interval_ms,
+        Err(error) => {
+            tracing::warn!(
+                account_id = %account_id,
+                error = %error,
+                "The backup interval could not be read"
+            );
+            return Ok(WorkDisposition::Fail {
+                error: format!("the backup interval could not be read: {error}"),
+                retry_at_ms: now.saturating_add(backup_interval::DEFAULT_BACKUP_INTERVAL_MS),
+            });
+        }
+    };
     let target_dir = backup_dir.join(&account_id);
     let bundle = target_dir.join(bundle_file_name(now));
     match account_move::write_account_bundle(control, &data_dir, &account_id, &bundle).await {
         Ok(report) => {
-            backup_freshness::record_backup(control, &account_id, now)
-                .await
-                .map_err(|error| format!("the backup time could not be recorded: {error}"))?;
+            if let Err(error) = backup_freshness::record_backup(control, &account_id, now).await {
+                tracing::warn!(
+                    account_id = %account_id,
+                    error = %error,
+                    bundle = %bundle.display(),
+                    "The scheduled backup wrote a bundle but could not record its time"
+                );
+                return Ok(WorkDisposition::Fail {
+                    error: format!("the backup time could not be recorded: {error}"),
+                    retry_at_ms: now.saturating_add(interval),
+                });
+            }
             prune_old_bundles(&target_dir);
             tracing::info!(
                 account_id = %account_id,

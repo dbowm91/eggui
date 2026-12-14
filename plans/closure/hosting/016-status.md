@@ -305,8 +305,11 @@ the gates in this record exercises the two error paths, and the clamp test asser
 the clamp as designed, so none of them would fail today. The corrective plan is
 [H017](../../implementation/hosting/017-h016-corrective-backup-retry-and-export-truth.md), drafted on 2026-12-14 and `ready`: a failed backup retries on
 its own interval, a stored interval outside the accepted range is the default, and
-the guide says what the export copies. It also needs a test-only failpoint, because
-the interval read and the freshness write read the same table.
+the guide says what the export copies. Its freshness-write gate holds a write
+transaction on a second connection, so the interval read still succeeds while the
+freshness write fails: the control database is in WAL mode, and that is the ordering
+the gate needs. It replaced the failpoint the plan first named, because a
+`#[cfg(test)]` switch in `eggui-control` is not compiled into the server's tests.
 
 Everything else in this plan is done. The measured RPO and RTO above are the
 baseline a later scale line can compare against; a shared-volume or second-host

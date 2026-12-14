@@ -253,6 +253,126 @@ async fn a_failed_backup_writes_no_bundle_and_moves_no_time() {
     );
 }
 
+/// Open the fixture's control database through a second connection.
+///
+/// The store keeps its own connection, so a test that needs the database
+/// to behave differently for one call cannot go through the store's
+/// methods. The control database is in WAL mode, so a reader on a second
+/// connection still reads while a write transaction on it is open.
+fn second_connection(fixture: &Fixture) -> rusqlite::Connection {
+    rusqlite::Connection::open(fixture.control_dir.path().join("control.sqlite3"))
+        .expect("open the control database through a second connection")
+}
+
+#[tokio::test]
+async fn a_failed_interval_read_retries_at_the_default_interval() {
+    let fixture = fixture().await;
+    fixture
+        .control
+        .insert_account(&account("acct-a"))
+        .await
+        .expect("insert the account");
+    fixture.open_account("acct-a").await;
+    // A control plane that lost its settings table cannot report an
+    // interval, which is the failure this test is about. The statement is
+    // run on a second connection, because the store keeps its own.
+    second_connection(&fixture)
+        .execute("DROP TABLE server_settings", [])
+        .expect("drop the settings table");
+
+    let now = eggui_control::now_ms();
+    let disposition = run_account_backup(
+        &fixture.state,
+        fixture.backup_dir.path().to_path_buf(),
+        backup_item("acct-a", "node-a", now),
+    )
+    .await
+    .expect("a control-plane failure is a disposition, not a handler error");
+
+    let WorkDisposition::Fail { error, retry_at_ms } = disposition else {
+        panic!("a control-plane failure waits an interval rather than taking the queue's backoff");
+    };
+    assert!(
+        error.contains("interval"),
+        "the failure names the interval: {error}"
+    );
+    let wait = retry_at_ms - now;
+    let default = backup_interval::DEFAULT_BACKUP_INTERVAL_MS;
+    assert!(
+        (default - 2_000..=default + 2_000).contains(&wait),
+        "the next attempt is the accepted default away, not {wait} ms"
+    );
+    assert!(
+        fixture.bundles("acct-a").is_empty(),
+        "no bundle is written when the interval cannot be read"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_freshness_write_retries_at_the_accounts_interval() {
+    let fixture = fixture().await;
+    fixture
+        .control
+        .insert_account(&account("acct-a"))
+        .await
+        .expect("insert the account");
+    fixture.open_account("acct-a").await;
+    let hour = 60 * 60 * 1000;
+    backup_interval::set_interval(&fixture.control, "acct-a", hour)
+        .await
+        .expect("set the account's interval");
+    // The freshness write is blocked by a write transaction on a second
+    // connection. The interval read still succeeds, because the database
+    // is in WAL mode, so the export runs and writes its bundle before the
+    // write it cannot make: that ordering is what makes the failure
+    // expensive, and it is what this test pins.
+    let blocker = second_connection(&fixture);
+    blocker
+        .busy_timeout(std::time::Duration::from_secs(10))
+        .expect("set the blocker's busy timeout");
+    blocker
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("take the control database's write lock");
+
+    let now = eggui_control::now_ms();
+    let disposition = run_account_backup(
+        &fixture.state,
+        fixture.backup_dir.path().to_path_buf(),
+        backup_item("acct-a", "node-a", now),
+    )
+    .await
+    .expect("a control-plane failure is a disposition, not a handler error");
+    blocker
+        .execute_batch("ROLLBACK")
+        .expect("release the control database's write lock");
+    drop(blocker);
+
+    let WorkDisposition::Fail { error, retry_at_ms } = disposition else {
+        panic!("a freshness failure waits an interval rather than taking the queue's backoff");
+    };
+    assert!(
+        error.contains("recorded"),
+        "the failure names the time that was not recorded: {error}"
+    );
+    let wait = retry_at_ms - now;
+    assert!(
+        (hour - 2_000..=hour + 2_000).contains(&wait),
+        "the next attempt is the account's own interval away, not {wait} ms"
+    );
+    assert_eq!(
+        fixture.bundles("acct-a").len(),
+        1,
+        "the bundle was written before the freshness write failed"
+    );
+    let times = backup_freshness::read_backup_times(&fixture.control)
+        .await
+        .expect("read the backup times");
+    assert!(
+        !times.contains_key(&backup_freshness::freshness_key("acct-a")),
+        "a failed freshness write records no time"
+    );
+}
+
 #[tokio::test]
 async fn the_second_writer_for_one_account_is_refused() {
     let fixture = fixture().await;
