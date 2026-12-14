@@ -146,6 +146,7 @@ struct Options {
     stream_count: usize,
     chunk_count: usize,
     chunk_interval_ms: u64,
+    scrape_interval_ms: Option<u64>,
     failure_mode: bool,
     probe_requests: usize,
     probe_rps: usize,
@@ -257,6 +258,42 @@ struct Report {
     probe: Option<ProbeReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     corpus_open: Option<CorpusOpenReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scrape: Option<ScrapeReport>,
+}
+
+#[derive(Debug, Serialize)]
+struct ScrapeReport {
+    interval_ms: u64,
+    requests: usize,
+    failures: usize,
+    latency_ms: Percentiles,
+}
+
+#[derive(Default)]
+struct ScrapeSamples {
+    requests: usize,
+    failures: usize,
+    latency_ms: Vec<f64>,
+}
+
+struct AdminScrapeTask {
+    interval_ms: u64,
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: JoinHandle<ScrapeSamples>,
+}
+
+impl AdminScrapeTask {
+    async fn stop(self) -> ScrapeReport {
+        let _ = self.stop.send(());
+        let samples = self.task.await.unwrap_or_default();
+        ScrapeReport {
+            interval_ms: self.interval_ms,
+            requests: samples.requests,
+            failures: samples.failures,
+            latency_ms: Percentiles::from_samples(&samples.latency_ms),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -391,6 +428,7 @@ async fn run() -> Result<(), BenchError> {
                 "stored_accounts": options.stored_accounts,
                 "active_accounts": options.active_accounts,
                 "stream_count": stream_count,
+                "scrape_interval_ms": options.scrape_interval_ms,
                 "corpus_bytes": options.corpus_bytes,
                 "topology": options.topology,
                 "control_backend": options.control_backend,
@@ -430,6 +468,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> io::Result<Action> {
         stream_count: 2,
         chunk_count: 5,
         chunk_interval_ms: 5,
+        scrape_interval_ms: None,
         failure_mode: false,
         probe_requests: 90,
         probe_rps: 10,
@@ -471,6 +510,11 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> io::Result<Action> {
             "--chunk-interval-ms" => {
                 index += 1;
                 options.chunk_interval_ms = parse_number(&args, index, "--chunk-interval-ms")?;
+            }
+            "--scrape-interval-ms" => {
+                index += 1;
+                options.scrape_interval_ms =
+                    Some(parse_number(&args, index, "--scrape-interval-ms")?);
             }
             "--probe-requests" => {
                 index += 1;
@@ -579,6 +623,18 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> io::Result<Action> {
             "--chunk-interval-ms must be between 0 and 500",
         ));
     }
+    if let Some(interval_ms) = options.scrape_interval_ms {
+        if !(1..=60_000).contains(&interval_ms) {
+            return Err(invalid_input(
+                "--scrape-interval-ms must be between 1 and 60000",
+            ));
+        }
+        if !scenario.has_runs() {
+            return Err(invalid_input(
+                "--scrape-interval-ms is only supported for stream, replay, and crud scenarios",
+            ));
+        }
+    }
     if !(1..=10_000).contains(&options.probe_requests) {
         return Err(invalid_input(
             "--probe-requests must be between 1 and 10000",
@@ -639,10 +695,10 @@ fn invalid_input(message: &str) -> io::Error {
 fn print_help() {
     println!(
         "Usage:
-  eggui-bench <idle|stream|replay|crud|open|probe> [--accounts N | --stored-accounts N --active-accounts N] [--streams N] [--chunks N] [--chunk-interval-ms N] [--probe-requests N] [--probe-rps N] [--corpus-bytes N] [--topology single|router] [--control-backend sqlite|postgres] [--attachment-backend local|s3] [--backend-config PRIVATE_FILE] [--failure-mode] [--dry-run]
+  eggui-bench <idle|stream|replay|crud|open|probe> [--accounts N | --stored-accounts N --active-accounts N] [--streams N] [--chunks N] [--chunk-interval-ms N] [--scrape-interval-ms N] [--probe-requests N] [--probe-rps N] [--corpus-bytes N] [--topology single|router] [--control-backend sqlite|postgres] [--attachment-backend local|s3] [--backend-config PRIVATE_FILE] [--failure-mode] [--dry-run]
   eggui-bench report-schema
 
---accounts preserves the legacy behavior: it creates N stored accounts and activates all N for run scenarios. --stored-accounts supports 0..10000 fixtures; --active-accounts defaults to a bounded stream-sized pool (or zero for idle/probe). Stream/replay/open default to a deterministic 1 GiB attachment corpus. The private --backend-config file accepts EGGUI_CONTROL_DSN, EGGUI_CONTROL_PASSWORD, EGGUI_S3_BUCKET, EGGUI_S3_REGION, EGGUI_S3_ENDPOINT, EGGUI_S3_ACCESS_KEY, EGGUI_S3_SECRET_KEY, and EGGUI_S3_CREDENTIALS_FILE; keep it mode 600. Postgres must be a dedicated empty bench database. Secrets are passed only through private scratch files or child environment, never command arguments or reports. Router topology uses the product binary's content and router roles and requires shared Postgres.
+--accounts preserves the legacy behavior: it creates N stored accounts and activates all N for run scenarios. --stored-accounts supports 0..10000 fixtures; --active-accounts defaults to a bounded stream-sized pool (or zero for idle/probe). --scrape-interval-ms enables authenticated admin metrics GETs during stream/replay/crud runs (1..60000 ms; disabled by default). Stream/replay/open default to a deterministic 1 GiB attachment corpus. The private --backend-config file accepts EGGUI_CONTROL_DSN, EGGUI_CONTROL_PASSWORD, EGGUI_S3_BUCKET, EGGUI_S3_REGION, EGGUI_S3_ENDPOINT, EGGUI_S3_ACCESS_KEY, EGGUI_S3_SECRET_KEY, and EGGUI_S3_CREDENTIALS_FILE; keep it mode 600. Postgres must be a dedicated empty bench database. Secrets are passed only through private scratch files or child environment, never command arguments or reports. Router topology uses the product binary's content and router roles and requires shared Postgres.
 
 The live harness starts the sibling eggui server binary with fresh data and config directories under target/bench-*. Build it first with cargo build -p eggui-server --bin eggui. Reports are written inside the created scratch directory."
     );
@@ -732,6 +788,16 @@ fn report_schema() -> Value {
                 "properties": {
                     "requested_bytes": { "type": "integer", "minimum": 0 },
                     "returned_bytes": { "type": "integer", "minimum": 0 },
+                    "requests": { "type": "integer", "minimum": 0 },
+                    "failures": { "type": "integer", "minimum": 0 },
+                    "latency_ms": percentiles
+                }
+            },
+            "scrape": {
+                "type": "object",
+                "required": ["interval_ms", "requests", "failures", "latency_ms"],
+                "properties": {
+                    "interval_ms": { "type": "integer", "minimum": 1, "maximum": 60000 },
                     "requests": { "type": "integer", "minimum": 0 },
                     "failures": { "type": "integer", "minimum": 0 },
                     "latency_ms": percentiles
@@ -1038,6 +1104,52 @@ impl ApiClient {
         let response = expect_status(response, StatusCode::OK).await?;
         Ok(response.bytes().await?.to_vec())
     }
+}
+
+fn start_admin_scrape(admin: ApiClient, interval_ms: u64) -> AdminScrapeTask {
+    let (stop, mut stop_signal) = tokio::sync::oneshot::channel();
+    let interval = Duration::from_millis(interval_ms);
+    let task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut samples = ScrapeSamples::default();
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop_signal => break,
+                _ = ticker.tick() => {
+                    let started = Instant::now();
+                    let succeeded = scrape_metrics_once(&admin).await;
+                    samples.requests += 1;
+                    if !succeeded {
+                        samples.failures += 1;
+                    }
+                    samples.latency_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+        }
+        samples
+    });
+    AdminScrapeTask {
+        interval_ms,
+        stop,
+        task,
+    }
+}
+
+async fn scrape_metrics_once(admin: &ApiClient) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let response = admin
+                .send_json(Method::GET, "/api/v1/admin/metrics", None)
+                .await?;
+            let succeeded = response.status() == StatusCode::OK;
+            response.bytes().await?;
+            Ok::<bool, BenchError>(succeeded)
+        })
+        .await,
+        Ok(Ok(true))
+    )
 }
 
 async fn expect_status(
@@ -1754,12 +1866,20 @@ async fn run_benchmark(options: Options) -> Result<(), BenchError> {
     } else {
         None
     };
-    let timings = if options.scenario.has_runs() {
-        run_scenario(options.scenario, options.stream_count, users, connections).await?
+    let scraper = options
+        .scrape_interval_ms
+        .map(|interval_ms| start_admin_scrape(final_admin.clone(), interval_ms));
+    let timings_result = if options.scenario.has_runs() {
+        run_scenario(options.scenario, options.stream_count, users, connections).await
     } else {
-        Vec::new()
+        Ok(Vec::new())
     };
     let wall_duration_ms = scenario_started.elapsed().as_secs_f64() * 1000.0;
+    let scrape = match scraper {
+        Some(scraper) => Some(scraper.stop().await),
+        None => None,
+    };
+    let timings = timings_result?;
     let metrics_after = final_admin
         .text("/api/v1/admin/metrics", StatusCode::OK)
         .await?;
@@ -1789,6 +1909,7 @@ async fn run_benchmark(options: Options) -> Result<(), BenchError> {
         run_metadata: make_run_metadata(&options, &scratch, setup_ms, corpus.as_ref()),
         probe,
         corpus_open,
+        scrape,
     };
     scratch.verify_ownership()?;
     let report_path = scratch.root.join("report.json");
@@ -2570,6 +2691,7 @@ mod tests {
             },
             probe: None,
             corpus_open: None,
+            scrape: None,
         };
         let value = serde_json::to_value(report).unwrap();
         for key in [
@@ -2593,6 +2715,24 @@ mod tests {
         assert_eq!(value["run_metadata"]["stored_accounts"], 3);
         assert!(value.get("probe").is_none());
         assert!(value.get("corpus_open").is_none());
+        assert!(value.get("scrape").is_none());
+    }
+
+    #[test]
+    fn scrape_report_serializes_interval_counts_and_percentiles() {
+        let value = serde_json::to_value(ScrapeReport {
+            interval_ms: 25,
+            requests: 4,
+            failures: 1,
+            latency_ms: Percentiles::from_samples(&[1.0, 2.0, 3.0, 4.0]),
+        })
+        .unwrap();
+        assert_eq!(value["interval_ms"], 25);
+        assert_eq!(value["requests"], 4);
+        assert_eq!(value["failures"], 1);
+        assert_eq!(value["latency_ms"]["p50"], 2.0);
+        assert_eq!(value["latency_ms"]["p95"], 4.0);
+        assert_eq!(value["latency_ms"]["p99"], 4.0);
     }
 
     #[test]
@@ -2613,7 +2753,7 @@ mod tests {
         ] {
             assert!(required.iter().any(|value| value == key));
         }
-        for key in ["run_metadata", "probe", "corpus_open"] {
+        for key in ["run_metadata", "probe", "corpus_open", "scrape"] {
             assert!(
                 schema["properties"].get(key).is_some(),
                 "missing schema property {key}"
@@ -2628,6 +2768,54 @@ mod tests {
             "array"
         );
         assert!(schema["properties"]["corpus_open"]["required"].is_array());
+        let scrape = &schema["properties"]["scrape"];
+        assert_eq!(scrape["properties"]["interval_ms"]["minimum"], 1);
+        assert_eq!(scrape["properties"]["interval_ms"]["maximum"], 60000);
+        assert_eq!(
+            scrape["properties"]["latency_ms"]["required"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn scrape_interval_is_bounded_and_requires_a_run_scenario() {
+        let Action::Run(options) = parse_args(
+            ["crud", "--scrape-interval-ms", "60000"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .unwrap() else {
+            panic!("expected crud scenario action");
+        };
+        assert_eq!(options.scrape_interval_ms, Some(60_000));
+
+        for args in [
+            vec!["stream", "--scrape-interval-ms", "0"],
+            vec!["stream", "--scrape-interval-ms", "60001"],
+            vec!["idle", "--scrape-interval-ms", "10"],
+            vec!["open", "--scrape-interval-ms", "10"],
+            vec!["probe", "--scrape-interval-ms", "10"],
+        ] {
+            assert!(
+                parse_args(args.into_iter().map(str::to_owned)).is_err(),
+                "expected invalid scrape arguments"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_scraper_counts_request_errors_without_aborting() {
+        let admin = ApiClient::new("http://127.0.0.1:0".to_owned()).unwrap();
+        let scraper = start_admin_scrape(admin, 1);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let report = scraper.stop().await;
+        assert!(report.requests > 0);
+        assert_eq!(report.failures, report.requests);
+        assert_eq!(report.interval_ms, 1);
+        assert!(report.latency_ms.p50.is_some());
     }
 
     #[test]
@@ -2641,6 +2829,7 @@ mod tests {
             panic!("expected scenario action");
         };
         assert!(options.dry_run);
+        assert_eq!(options.scrape_interval_ms, None);
         assert_eq!(options.stored_accounts, 4);
         assert_eq!(options.active_accounts, 4);
         assert_eq!(options.stream_count, 7);
