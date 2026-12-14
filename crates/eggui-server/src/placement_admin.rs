@@ -397,18 +397,6 @@ fn explain_placement(
             detail: "The owning node has not reported in inside the heartbeat window.".to_owned(),
         });
     }
-    if node.open_runtimes >= node.capacity_runtimes {
-        return Some(Unplaceable {
-            code: "node_full".to_owned(),
-            detail: "The owning node is holding as many account runtimes as it may.".to_owned(),
-        });
-    }
-    if node.active_streams >= node.capacity_streams {
-        return Some(Unplaceable {
-            code: "node_full".to_owned(),
-            detail: "The owning node is holding as many streams as it may.".to_owned(),
-        });
-    }
     None
 }
 
@@ -496,19 +484,13 @@ mod tests {
     }
 
     #[test]
-    fn a_full_node_is_reported_as_full() {
+    fn transient_node_usage_does_not_make_a_placement_unplaceable() {
         let now = 1_000_000;
-        let mut full = node("ready", now);
-        full.open_runtimes = full.capacity_runtimes;
-        assert_eq!(
-            reason(&placement("ready"), Some(&full), now),
-            Some("node_full".to_owned())
-        );
-        let mut full_streams = node("ready", now);
-        full_streams.active_streams = full_streams.capacity_streams;
-        assert_eq!(
-            reason(&placement("ready"), Some(&full_streams), now),
-            Some("node_full".to_owned())
-        );
+        let mut busy = node("ready", now);
+        busy.open_runtimes = busy.capacity_runtimes;
+        busy.active_streams = busy.capacity_streams;
+        assert_eq!(reason(&placement("ready"), Some(&busy), now), None);
+        assert_eq!(busy.open_runtimes, busy.capacity_runtimes);
+        assert_eq!(busy.active_streams, busy.capacity_streams);
     }
 }

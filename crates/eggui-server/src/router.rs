@@ -51,8 +51,6 @@ pub enum RoutingRefusal {
     Moving,
     /// The node that owns the account is unreachable.
     Unreachable,
-    /// The node that owns the account has no capacity left.
-    NodeFull,
     /// The placement names a node the control plane does not know.
     UnknownNode,
 }
@@ -65,7 +63,6 @@ impl RoutingRefusal {
             Self::NoPlacement => "account_unavailable",
             Self::Moving => "account_moving",
             Self::Unreachable => "account_unavailable",
-            Self::NodeFull => "node_full",
             Self::UnknownNode => "account_unavailable",
         }
     }
@@ -74,11 +71,9 @@ impl RoutingRefusal {
     pub fn status(&self) -> StatusCode {
         match self {
             Self::NoAccount => StatusCode::UNAUTHORIZED,
-            Self::Moving
-            | Self::Unreachable
-            | Self::NodeFull
-            | Self::NoPlacement
-            | Self::UnknownNode => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Moving | Self::Unreachable | Self::NoPlacement | Self::UnknownNode => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
         }
     }
 
@@ -408,15 +403,6 @@ async fn proxy_request(
             "This account's content node is unavailable.",
         );
     }
-    if (node.capacity_runtimes > 0 && node.open_runtimes >= node.capacity_runtimes)
-        || (node.capacity_streams > 0 && node.active_streams >= node.capacity_streams)
-    {
-        return refusal_response(
-            RoutingRefusal::NodeFull,
-            "This account's content node is at capacity.",
-        );
-    }
-
     forward_request(&inner, request, &placement, &node, &effective).await
 }
 
@@ -1123,6 +1109,33 @@ mod tests {
         )
     }
 
+    async fn refusing_capture_request(
+        State(captured): State<mpsc::UnboundedSender<CapturedRequest>>,
+        request: Request<Body>,
+    ) -> Response {
+        let _ = capture_request(State(captured), request).await;
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": {
+                    "code": "node_capacity_reached",
+                    "message": "node runtime capacity reached"
+                }
+            })),
+        )
+            .into_response()
+    }
+
+    fn fake_refusing_node_app() -> (Router, mpsc::UnboundedReceiver<CapturedRequest>) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        (
+            Router::new()
+                .fallback(refusing_capture_request)
+                .with_state(sender),
+            receiver,
+        )
+    }
+
     async fn response_json(response: Response) -> Value {
         let body = to_bytes(response.into_body(), LOGIN_BODY_LIMIT)
             .await
@@ -1368,19 +1381,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_node_at_capacity_is_refused() {
+    async fn a_node_at_capacity_gets_the_request_and_its_refusal_is_forwarded() {
         let context = context().await;
         add_account(&context.control, "account-a", "alice").await;
         add_session(&context.control, "account-a", "token-a").await;
+        let (node, mut captured) = fake_refusing_node_app();
+        let endpoint = start_fake_node(node).await;
         add_node(
             &context.control,
             "node-a",
-            "http://127.0.0.1:9".into(),
+            endpoint,
             eggui_control::now_ms(),
             1,
             1,
-            0,
-            0,
+            1,
+            1,
         )
         .await;
         place(&context.control, "account-a", "node-a").await;
@@ -1396,7 +1411,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(response_json(response).await["error"]["code"], "node_full");
+        assert_eq!(
+            response_json(response).await["error"]["code"],
+            "node_capacity_reached"
+        );
+        let forwarded = captured.recv().await.expect("router forwarded at capacity");
+        assert_eq!(forwarded.path_and_query, "/api/v1/conversations");
     }
 
     #[tokio::test]

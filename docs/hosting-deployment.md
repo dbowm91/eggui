@@ -359,8 +359,49 @@ control-plane address bucket; configure edge connection/flood limits separately.
 | `POST /api/v1/admin/accounts/{id}/placement` | ServerManage | Places an account on a node, optionally with an expected generation |
 
 An account that cannot be placed is reported with a reason: `no_placement`,
-`account_moving`, `node_draining`, `node_unreachable` or `node_full`. A draining
-or unreachable node accepts no new account, and an unknown node is refused.
+`account_moving`, `node_draining` or `node_unreachable`. Transient runtime and
+stream pressure remains visible in node usage; it does not make an existing
+placement unplaceable.
+
+### Node capacity, admission and memory
+
+Content-node limits are process-local and validated when the server starts:
+
+| Setting | Default | Valid range and fallback |
+|---|---:|---|
+| `EGGUI_MAX_OPEN_ACCOUNTS` | 32 | 1..=256; malformed or out-of-range values warn and use 32 |
+| `EGGUI_NODE_MAX_STREAMS` | 256 | 1..=4096; malformed or out-of-range values warn and use 256 |
+| `EGGUI_STORE_CACHE_KIB` | 8192 KiB | 512..=65536; malformed or out-of-range values warn and use 8192 |
+| `EGGUI_STORE_POOL` | 4 | 1..=16; values are clamped, malformed values use 4 |
+
+The SQLite page-cache estimate is `max_open_accounts × store_pool_size ×
+store_cache_kib`. At defaults that is `32 × 4 × 8192 KiB = 1 GiB`. This is
+only the maximum page-cache footprint; per-runtime service memory, stream
+buffers, files and other process memory are additional and should be measured
+on the target host. `eggui doctor` and startup report the effective values and
+this estimate without printing data paths or secrets.
+
+`/api/v1/readyz`, router readiness and the admin node list expose real
+`open_runtimes` / `capacity_runtimes` and `active_streams` /
+`capacity_streams` values from the content process (heartbeat values may lag
+by one heartbeat interval). `capacity_streams` is the node-wide SSE limit; the
+existing per-account SSE setting remains separate (default 8).
+
+At the runtime limit the node evicts an idle, unpinned least-recently-used
+runtime when it can. Already-open accounts, active runs and cancels continue
+to work. If every runtime is pinned, a new account runtime is refused with
+HTTP 503 `node_capacity_reached`; login can still succeed, and the first
+authenticated API request that needs a runtime is where this refusal appears.
+At the node-wide stream limit, a new run-event stream receives HTTP 503
+`stream_capacity_reached`. Per-account stream exhaustion remains
+`rate_limited` (429). Reads and cancels are not refused by the stream limit.
+
+The router forwards requests based on placement and reachability; it does not
+pre-refuse from a possibly stale capacity heartbeat. The owning node decides
+admission and its typed refusal is returned through the router. If a node is
+pinned at capacity, wait for work to finish, move accounts using the procedure
+below, or raise the configured limit after checking host memory and restart
+the node.
 
 ### Moving an account
 

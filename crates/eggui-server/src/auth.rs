@@ -674,7 +674,12 @@ pub async fn require_session(
     let runtime = match state.accounts.as_ref() {
         Some(accounts) => match accounts.runtime(&account.id).await {
             Ok(runtime) => Some(runtime),
-            Err(error) => return account_unavailable(&error),
+            Err(crate::accounts::registry::RuntimeError::NodeCapacityReached) => {
+                return node_capacity_reached();
+            }
+            Err(crate::accounts::registry::RuntimeError::Account(error)) => {
+                return account_unavailable(&error);
+            }
         },
         None => None,
     };
@@ -1158,6 +1163,15 @@ fn account_disabled(message: &str) -> Response {
     error_response(StatusCode::FORBIDDEN, "account_disabled", message)
 }
 
+/// The node cannot admit another account runtime while all slots are pinned.
+fn node_capacity_reached() -> Response {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "node_capacity_reached",
+        "This node is at its account-runtime capacity. Retry shortly or contact the operator.",
+    )
+}
+
 /// The account's content could not be opened. The other accounts keep
 /// serving.
 fn account_unavailable(error: &crate::accounts::AccountError) -> Response {
@@ -1504,6 +1518,43 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn runtime_capacity_is_a_typed_503_after_login() {
+        let (mut state, store, directory) = state().await;
+        let bootstrap = bootstrap(&store).await.unwrap();
+        let login = login_call(
+            &router(state.clone()),
+            BOOTSTRAP_USERNAME,
+            BOOTSTRAP_PASSWORD,
+        )
+        .await;
+        assert_eq!(login.status(), StatusCode::OK);
+        let cookie = session_cookie_of(&login).unwrap();
+
+        let accounts = Arc::new(crate::accounts::AccountRegistry::new_with_limit(
+            Arc::new(store.clone()),
+            directory.path(),
+            1,
+        ));
+        accounts.runtime("other-account").await.unwrap();
+        let pin = accounts.pin("other-account");
+        state.accounts = Some(accounts);
+
+        let response = router(state)
+            .oneshot(request(
+                "GET",
+                "/api/v1/auth/me",
+                None,
+                Some(&format!("{SESSION_COOKIE}={cookie}")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body_json(response).await["code"], "node_capacity_reached");
+        drop(pin);
+        assert!(bootstrap.created);
     }
 
     #[tokio::test]

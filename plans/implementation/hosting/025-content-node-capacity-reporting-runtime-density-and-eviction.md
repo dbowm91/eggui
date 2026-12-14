@@ -1,6 +1,6 @@
 # Hosting H025 — Content-node capacity reporting, runtime density, and admission bounds
 
-Status: **ready** (2026-12-14). Planning pass from the 2026-12-14 scalability audit of H011–H021. No control or content schema change is planned.
+Status: **implementation complete; closure pending validation** (2026-12-14). No control or content schema change was made; the focused gates pass, but full-suite/clippy closure gates remain pending.
 
 Repository baseline: `1255777` (branch `feat/reconcile-agent-web-memory-20261122`) plus the uncommitted H018–H021 working tree (2026-12-14). The owner's closure screenshot edits under `plans/closure/**` are not part of this line.
 

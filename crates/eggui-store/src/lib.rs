@@ -18066,14 +18066,22 @@ pub(crate) fn initialize_for_test(path: &Path) -> Result<(), StoreError> {
 }
 
 fn open_connection(path: &Path) -> Result<Connection, StoreError> {
+    open_connection_with_cache_size_kib(path, pool::configured_cache_size_kib())
+}
+
+fn open_connection_with_cache_size_kib(
+    path: &Path,
+    cache_size_kib: usize,
+) -> Result<Connection, StoreError> {
+    let cache_size_kib = cache_size_kib.clamp(pool::MIN_CACHE_SIZE_KIB, pool::MAX_CACHE_SIZE_KIB);
     let connection = Connection::open(path)?;
     connection.busy_timeout(std::time::Duration::from_secs(5))?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
     connection.pragma_update(None, "secure_delete", "ON")?;
     connection.pragma_update(None, "synchronous", "FULL")?;
-    // 8 MiB of page cache per connection, and temporary tables in memory.
-    // Both are bounded so a 32-account host keeps a predictable footprint.
-    connection.pragma_update(None, "cache_size", -8192)?;
+    // A negative cache size is KiB, so it remains bounded independently of
+    // the database's page size. Temporary tables stay in memory.
+    connection.pragma_update(None, "cache_size", -(cache_size_kib as i64))?;
     connection.pragma_update(None, "temp_store", "MEMORY")?;
     // Widget fences carry JSON that must never become search terms. The
     // migration and insert triggers call this deterministic function, so it

@@ -10,8 +10,8 @@
 //! before, and `Store::call` keeps its signature.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use rusqlite::Connection;
@@ -25,6 +25,43 @@ pub const DEFAULT_POOL_SIZE: usize = 4;
 
 /// The hard bound on a configured pool size.
 pub const MAX_POOL_SIZE: usize = 16;
+
+/// The default per-connection SQLite page cache in KiB.
+pub const DEFAULT_CACHE_SIZE_KIB: usize = 8192;
+/// The lower bound on the per-connection SQLite page cache.
+pub const MIN_CACHE_SIZE_KIB: usize = 512;
+/// The upper bound on the per-connection SQLite page cache.
+pub const MAX_CACHE_SIZE_KIB: usize = 65536;
+
+static CONFIGURED_CACHE_SIZE_KIB: OnceLock<usize> = OnceLock::new();
+
+/// Parse the cache setting without reading process-global environment.
+pub fn parse_cache_size_kib(value: &str) -> Option<usize> {
+    value
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|size| (MIN_CACHE_SIZE_KIB..=MAX_CACHE_SIZE_KIB).contains(size))
+}
+
+/// The validated per-connection cache size, resolved once at process startup.
+pub fn configured_cache_size_kib() -> usize {
+    *CONFIGURED_CACHE_SIZE_KIB.get_or_init(|| {
+        let Some(value) = std::env::var("EGGUI_STORE_CACHE_KIB").ok() else {
+            return DEFAULT_CACHE_SIZE_KIB;
+        };
+        match parse_cache_size_kib(&value) {
+            Some(size) => size,
+            None => {
+                tracing::warn!(
+                    fallback = DEFAULT_CACHE_SIZE_KIB,
+                    "invalid EGGUI_STORE_CACHE_KIB; using the default page cache"
+                );
+                DEFAULT_CACHE_SIZE_KIB
+            }
+        }
+    })
+}
 
 /// Resolve the pool size: `EGGUI_STORE_POOL`, clamped to 1..=16, defaulting to
 /// [`DEFAULT_POOL_SIZE`]. A malformed value falls back to the default rather
@@ -318,6 +355,30 @@ mod tests {
             Ok(())
         })
         .expect("the pool reopens after an exclusive operation");
+    }
+
+    #[test]
+    fn the_store_cache_setting_has_bounded_defaults_and_parsing() {
+        assert_eq!(DEFAULT_CACHE_SIZE_KIB, 8192);
+        assert_eq!(parse_cache_size_kib("512"), Some(512));
+        assert_eq!(parse_cache_size_kib("65536"), Some(65536));
+        assert_eq!(parse_cache_size_kib("511"), None);
+        assert_eq!(parse_cache_size_kib("65537"), None);
+        assert_eq!(parse_cache_size_kib("invalid"), None);
+    }
+
+    #[test]
+    fn an_explicit_cache_setting_reaches_the_sqlite_pragma() {
+        let directory = tempfile::tempdir().unwrap();
+        let connection = crate::open_connection_with_cache_size_kib(
+            &directory.path().join("cache.sqlite3"),
+            1536,
+        )
+        .unwrap();
+        let cache: i64 = connection
+            .pragma_query_value(None, "cache_size", |row| row.get(0))
+            .unwrap();
+        assert_eq!(cache, -1536);
     }
 
     #[test]

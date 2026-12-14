@@ -563,19 +563,21 @@ fn doctor_control_accounts(
             )),
         }
     }
-    let bound = crate::accounts::registry::MAX_OPEN_ACCOUNTS;
+    let capacity = crate::capacity::NodeCapacityConfig::from_env();
+    let bound = capacity.max_open_accounts;
+    let pool = store_pool_size();
+    let cache_kib = eggui_store::pool::configured_cache_size_kib() as u64;
+    let page_cache_kib = u64::try_from(bound)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(pool)
+        .saturating_mul(cache_kib);
     let report = format!(
-        "account runtime bound: {bound}; on-disk account roots: {} (the live open count is not observable by doctor; the admin account list reports it)",
+        "node capacity: EGGUI_MAX_OPEN_ACCOUNTS={bound} (1..=256), EGGUI_NODE_MAX_STREAMS={} (1..=4096), EGGUI_STORE_CACHE_KIB={cache_kib} (512..=65536 KiB), EGGUI_STORE_POOL={pool}; estimated maximum SQLite page-cache footprint: {page_cache_kib} KiB ({bound} × {pool} × {cache_kib}); excludes per-runtime overhead and other memory; on-disk account roots: {}",
+        capacity.node_max_streams,
         disk_roots.len()
     );
     println!("ok  {report}");
     reports.push(report);
-    if disk_roots.len() > bound {
-        failures.push(format!(
-            "on-disk account roots exceed the open-runtime bound ({}/{bound}); remedy: reduce provisioned roots or raise the configured host bound.",
-            disk_roots.len()
-        ));
-    }
     // H002: the plan asks the doctor for the descriptor budget. The doctor
     // is a separate process, so it cannot see the running server's open
     // descriptors; it reports the host limit and the worst-case footprint

@@ -11,6 +11,7 @@ rusqlite = { version = "0.37", features = ["bundled", "functions"] }
 serde_json.workspace = true
 serde.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
 

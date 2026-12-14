@@ -76,6 +76,7 @@ mod blob_service;
 mod bots;
 mod bounded_generation;
 mod browser;
+mod capacity;
 #[cfg(test)]
 mod client_api_contract;
 mod coding;
@@ -786,6 +787,8 @@ struct AppState {
     /// H012: this process's place in the cluster, when it has one.
     /// It is absent in the unit-test build and on a router.
     node_identity: Option<node_agent::NodeIdentity>,
+    /// Process-wide node-stream admission, shared by all account-scoped states.
+    node_stream_limiter: capacity::NodeStreamLimiter,
     #[cfg(feature = "test-fixtures")]
     test_stream_cancelled: Arc<Notify>,
     #[cfg(feature = "test-fixtures")]
@@ -1051,6 +1054,9 @@ impl AppState {
             mcp: mcp::McpHost::disabled(),
             csp: plugins::app_csp(None, None).into(),
             node_identity: None,
+            node_stream_limiter: capacity::NodeStreamLimiter::new(
+                capacity::DEFAULT_NODE_MAX_STREAMS,
+            ),
             event_notify: Arc::new(Notify::new()),
             workspace_notify: Arc::new(Notify::new()),
             activity_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1938,6 +1944,22 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     let configured_rate_limits = rate_limit::load_settings(&control)
         .await
         .map_err(|error| format!("server rate-limit settings could not be loaded: {error}"))?;
+    let node_capacity_config = capacity::NodeCapacityConfig::from_env();
+    let node_stream_limiter =
+        capacity::NodeStreamLimiter::new(node_capacity_config.node_max_streams);
+    let store_cache_kib = eggui_store::pool::configured_cache_size_kib();
+    let store_pool_size = eggui_store::pool::configured_pool_size();
+    let estimated_page_cache_kib = (node_capacity_config.max_open_accounts as u64)
+        .saturating_mul(store_pool_size as u64)
+        .saturating_mul(store_cache_kib as u64);
+    tracing::info!(
+        max_open_accounts = node_capacity_config.max_open_accounts,
+        node_max_streams = node_capacity_config.node_max_streams,
+        store_pool_size,
+        store_cache_kib,
+        estimated_page_cache_kib,
+        "effective capacity settings (page-cache estimate excludes per-runtime overhead and other memory)"
+    );
     let bootstrap = auth::bootstrap(&control)
         .await
         .map_err(|error| format!("the control plane could not be prepared: {error}"))?;
@@ -1970,9 +1992,10 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
             "the legacy content was adopted into the account root"
         );
     }
-    let registry = Arc::new(accounts::AccountRegistry::new(
+    let registry = Arc::new(accounts::AccountRegistry::new_with_limit(
         control.clone(),
         data_dir.clone(),
+        node_capacity_config.max_open_accounts,
     ));
     let runtime = registry
         .runtime(&bootstrap.account_id)
@@ -2008,12 +2031,14 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| format!("http://{bound}"));
     let identity =
         node_agent::NodeIdentity::new(node_id.clone(), node_endpoint, env!("CARGO_PKG_VERSION"));
+    let capacity_reporter =
+        capacity::NodeCapacityReporter::new(registry.clone(), node_stream_limiter.clone());
     let node = node_agent::NodeAgent::new(
         control.clone(),
         identity.clone(),
-        Arc::new(node_agent::NoCapacity),
-        accounts::registry::MAX_OPEN_ACCOUNTS as i64,
-        configured_rate_limits.max_sse_streams_per_account as i64,
+        Arc::new(capacity_reporter),
+        node_capacity_config.max_open_accounts as i64,
+        node_capacity_config.node_max_streams as i64,
     );
     let node_generation = node
         .register()
@@ -2102,6 +2127,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     spawn_rate_bucket_cleanup(control.as_ref().clone());
     state.auth.accounts = Some(registry.clone());
     state.node_identity = Some(node.identity().clone());
+    state.node_stream_limiter = node_stream_limiter.clone();
     // H012: a content node in a cluster refuses a request for an account it
     // does not own, and it refuses it before the account database is opened.
     // Single-host mode keeps serving every account it owns, so the guard
@@ -25231,18 +25257,31 @@ async fn run_events(
             "That generation run was not found.",
         );
     }
-    let permit = match state
+    let node_permit = match state.node_stream_limiter.try_acquire() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "stream_capacity_reached",
+                "This node is at its live event-stream capacity. Retry shortly.",
+            );
+        }
+    };
+    let account_permit = match state
         .auth
         .shared_limits
         .acquire_sse_stream(&state.account_id)
         .await
     {
         Ok(permit) => permit,
-        Err(refusal) => return rate_limit_response(refusal),
+        Err(refusal) => {
+            drop(node_permit);
+            return rate_limit_response(refusal);
+        }
     };
-    // H006: the gauge tracks an open stream for as long as this response
-    // lives, so a disconnect decrements it with the permit.
-    let _stream = SseStreamGuard::new();
+    // These guards are captured by the response stream below, so gauges and
+    // both admission slots live until completion or the response is dropped.
+    let stream_guard = SseStreamGuard::new();
     let after = query.after.unwrap_or(0);
     let stream = futures_util::stream::unfold(
         (
@@ -25325,7 +25364,7 @@ async fn run_events(
         },
     )
     .inspect(move |_| {
-        let _ = &permit;
+        let _ = (&account_permit, &node_permit, &stream_guard);
     });
     Response::builder()
         .status(StatusCode::OK)
@@ -27201,6 +27240,48 @@ mod tests {
         ));
         assert_eq!(stored[1].sequence, 2);
         assert!(matches!(stored[1].event, GenerationEventKind::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn run_events_holds_node_capacity_until_response_drop() {
+        let (_directory, mut state) = test_state().await;
+        let run_id = begin_event_test_run(&state).await;
+        state.node_stream_limiter = capacity::NodeStreamLimiter::new(1);
+        let streams_before = eggui_core::metrics::global().sse_streams.get();
+
+        let response = run_events(
+            state.clone(),
+            AxumPath(run_id.clone()),
+            Query(EventsQuery { after: None }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(state.node_stream_limiter.active_count(), 1);
+        assert_eq!(
+            eggui_core::metrics::global().sse_streams.get(),
+            streams_before + 1
+        );
+
+        let refused = run_events(
+            state.clone(),
+            AxumPath(run_id),
+            Query(EventsQuery { after: None }),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(refused.into_body(), 4096)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["code"], "stream_capacity_reached");
+        assert_eq!(state.node_stream_limiter.active_count(), 1);
+
+        drop(response);
+        assert_eq!(state.node_stream_limiter.active_count(), 0);
+        assert_eq!(
+            eggui_core::metrics::global().sse_streams.get(),
+            streams_before
+        );
     }
 
     #[tokio::test]
