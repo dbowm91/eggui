@@ -87,6 +87,60 @@ impl Label for StoreOp {
     }
 }
 
+/// The closed set of control-plane calls counted at the ControlStore boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ControlOp {
+    SessionLookup,
+    AccountRead,
+    PermissionsRead,
+    PlacementRead,
+    RateCharge,
+    SessionTouch,
+    NodeRead,
+    WorkQueue,
+}
+
+impl ControlOp {
+    pub const ALL: [Self; 8] = [
+        Self::SessionLookup,
+        Self::AccountRead,
+        Self::PermissionsRead,
+        Self::PlacementRead,
+        Self::RateCharge,
+        Self::SessionTouch,
+        Self::NodeRead,
+        Self::WorkQueue,
+    ];
+}
+
+impl Label for ControlOp {
+    const ALL: &'static [Self] = &ControlOp::ALL;
+    fn index(self) -> usize {
+        match self {
+            Self::SessionLookup => 0,
+            Self::AccountRead => 1,
+            Self::PermissionsRead => 2,
+            Self::PlacementRead => 3,
+            Self::RateCharge => 4,
+            Self::SessionTouch => 5,
+            Self::NodeRead => 6,
+            Self::WorkQueue => 7,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::SessionLookup => "session_lookup",
+            Self::AccountRead => "account_read",
+            Self::PermissionsRead => "permissions_read",
+            Self::PlacementRead => "placement_read",
+            Self::RateCharge => "rate_charge",
+            Self::SessionTouch => "session_touch",
+            Self::NodeRead => "node_read",
+            Self::WorkQueue => "work_queue",
+        }
+    }
+}
+
 /// The closed set of background worker loops. H009 reuses these names for the
 /// control-plane schedule kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -585,6 +639,10 @@ pub struct Metrics {
     pub sse_streams: Gauge,
     pub sse_replay_batches_total: Counter,
     pub provider_request_duration_ms: HistogramVec<ProviderOutcome>,
+    pub events_appended_total: Counter,
+    pub event_flush_ms: Histogram,
+    pub control_ops_total: CounterVec<ControlOp>,
+    pub store_busy_total: Counter,
 }
 
 impl Default for Metrics {
@@ -659,6 +717,23 @@ impl Metrics {
                 "eggui_provider_request_duration_ms",
                 "Provider request duration in milliseconds by outcome.",
                 "outcome",
+            ),
+            events_appended_total: Counter::new(
+                "eggui_events_appended_total",
+                "Persisted generation events.",
+            ),
+            event_flush_ms: Histogram::new(
+                "eggui_event_flush_ms",
+                "Generation event coalescing flush duration in milliseconds.",
+            ),
+            control_ops_total: CounterVec::new(
+                "eggui_control_ops_total",
+                "ControlStore calls by operation kind.",
+                "op",
+            ),
+            store_busy_total: Counter::new(
+                "eggui_store_busy_total",
+                "SQLite operations that returned busy or locked.",
             ),
         }
     }
@@ -757,6 +832,26 @@ impl Metrics {
                 kind: "histogram",
                 label_sets: ProviderOutcome::ALL.len(),
             },
+            FamilyInfo {
+                name: "eggui_events_appended_total",
+                kind: "counter",
+                label_sets: 1,
+            },
+            FamilyInfo {
+                name: "eggui_event_flush_ms",
+                kind: "histogram",
+                label_sets: 1,
+            },
+            FamilyInfo {
+                name: "eggui_control_ops_total",
+                kind: "counter",
+                label_sets: ControlOp::ALL.len(),
+            },
+            FamilyInfo {
+                name: "eggui_store_busy_total",
+                kind: "counter",
+                label_sets: 1,
+            },
         ]
     }
 
@@ -780,6 +875,10 @@ impl Metrics {
         self.sse_streams.render(&mut out);
         self.sse_replay_batches_total.render(&mut out);
         self.provider_request_duration_ms.render(&mut out);
+        self.events_appended_total.render(&mut out);
+        self.event_flush_ms.render(&mut out);
+        self.control_ops_total.render(&mut out);
+        self.store_busy_total.render(&mut out);
         out
     }
 }
@@ -808,9 +907,23 @@ mod tests {
         for (position, label) in ProviderOutcome::ALL.iter().enumerate() {
             assert_eq!(label.index(), position, "{label:?}");
         }
+        for (position, label) in ControlOp::ALL.iter().enumerate() {
+            assert_eq!(label.index(), position, "{label:?}");
+        }
         for label in StoreOp::ALL {
             assert_eq!(
                 StoreOp::ALL
+                    .iter()
+                    .filter(|other| other.label() == label.label())
+                    .count(),
+                1,
+                "duplicate label {}",
+                label.label()
+            );
+        }
+        for label in ControlOp::ALL {
+            assert_eq!(
+                ControlOp::ALL
                     .iter()
                     .filter(|other| other.label() == label.label())
                     .count(),
@@ -878,6 +991,7 @@ mod tests {
     fn every_family_renders_with_its_help_and_type() {
         let metrics = Metrics::new();
         let text = metrics.render();
+        assert_eq!(metrics.families().len(), 20);
         for family in metrics.families() {
             assert!(
                 text.contains(&format!("# HELP {} ", family.name)),
@@ -895,6 +1009,7 @@ mod tests {
     #[test]
     fn labels_stay_inside_the_closed_set_and_never_grow_the_scrape() {
         let metrics = Metrics::new();
+        assert_eq!(metrics.families().len(), 20);
         for family in metrics.families() {
             assert!(
                 family.label_sets <= 64,
@@ -906,8 +1021,23 @@ mod tests {
         let before = metrics.render().lines().count();
         for _ in 0..2_000 {
             metrics.store_ops_total.inc(StoreOp::Other);
+            metrics.control_ops_total.inc(ControlOp::WorkQueue);
+            metrics.events_appended_total.inc();
         }
-        assert_eq!(metrics.render().lines().count(), before);
+        let text = metrics.render();
+        assert_eq!(text.lines().count(), before);
+        assert_eq!(metrics.control_ops_total.get(ControlOp::WorkQueue), 2_000);
+        assert_eq!(metrics.events_appended_total.value(), 2_000);
+        for untrusted in [
+            "account-id-sentinel",
+            "session-secret-sentinel",
+            "prompt-content-sentinel",
+        ] {
+            assert!(
+                !text.contains(untrusted),
+                "unexpected scrape content: {untrusted}"
+            );
+        }
     }
 
     #[test]
@@ -915,6 +1045,8 @@ mod tests {
         let metrics = Metrics::new();
         metrics.store_ops_total.add(StoreOp::EventAppend, 7);
         metrics.sse_replay_batches_total.add(3);
+        metrics.control_ops_total.inc(ControlOp::SessionLookup);
+        metrics.events_appended_total.inc();
         let text = metrics.render();
         for line in text.lines() {
             if line.starts_with('#') || line.is_empty() {
@@ -931,6 +1063,8 @@ mod tests {
         }
         assert!(text.contains("eggui_store_ops_total{op=\"event_append\"} 7"));
         assert!(text.contains("eggui_sse_replay_batches_total 3"));
+        assert!(text.contains(r#"eggui_control_ops_total{op="session_lookup"} 1"#));
+        assert!(text.contains("eggui_events_appended_total 1"));
     }
 
     #[test]

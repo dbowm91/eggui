@@ -35,6 +35,33 @@ enum Inner {
     Postgres(PostgresControl),
 }
 
+/// Closed categories emitted by the control-store operation observer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlOperation {
+    SessionLookup,
+    AccountRead,
+    PermissionsRead,
+    PlacementRead,
+    RateCharge,
+    SessionTouch,
+    NodeRead,
+    WorkQueue,
+}
+
+static CONTROL_OPERATION_OBSERVER: std::sync::OnceLock<fn(ControlOperation)> =
+    std::sync::OnceLock::new();
+
+/// Install the process-wide observer used by the server metrics registry.
+pub fn set_control_operation_observer(observer: fn(ControlOperation)) {
+    let _ = CONTROL_OPERATION_OBSERVER.set(observer);
+}
+
+fn record_control_operation(operation: ControlOperation) {
+    if let Some(observer) = CONTROL_OPERATION_OBSERVER.get() {
+        observer(operation);
+    }
+}
+
 impl ControlStore {
     /// Open the backend the configuration names.
     pub async fn open_configured(config: &ControlConfig) -> Result<Self, ControlError> {
@@ -116,6 +143,7 @@ impl ControlStore {
     }
 
     pub async fn account_count(&self) -> Result<i64, ControlError> {
+        record_control_operation(ControlOperation::AccountRead);
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.account_count().await,
             Inner::Postgres(postgres) => postgres.account_count().await,
@@ -126,6 +154,7 @@ impl ControlStore {
         after_id: Option<String>,
         limit: usize,
     ) -> Result<Vec<Account>, ControlError> {
+        record_control_operation(ControlOperation::AccountRead);
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.accounts_after(after_id, limit).await,
             Inner::Postgres(postgres) => postgres.accounts_after(after_id, limit).await,
@@ -273,12 +302,14 @@ impl ControlStore {
         }
     }
     pub async fn list_accounts(&self) -> Result<Vec<Account>, ControlError> {
+        record_control_operation(ControlOperation::AccountRead);
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.list_accounts().await,
             Inner::Postgres(postgres) => postgres.list_accounts().await,
         }
     }
     pub async fn accounts_to_service(&self) -> Result<Vec<Account>, ControlError> {
+        record_control_operation(ControlOperation::AccountRead);
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.accounts_to_service().await,
             Inner::Postgres(postgres) => postgres.accounts_to_service().await,
@@ -288,6 +319,7 @@ impl ControlStore {
         &self,
         ids: &[String],
     ) -> Result<Vec<Account>, ControlError> {
+        record_control_operation(ControlOperation::AccountRead);
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.accounts_to_service_among(ids).await,
             Inner::Postgres(postgres) => postgres.accounts_to_service_among(ids).await,
@@ -297,12 +329,14 @@ impl ControlStore {
         &self,
         username: &str,
     ) -> Result<Option<Account>, ControlError> {
+        record_control_operation(ControlOperation::AccountRead);
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.account_by_username(username).await,
             Inner::Postgres(postgres) => postgres.account_by_username(username).await,
         }
     }
     pub async fn account_by_id(&self, id: &str) -> Result<Option<Account>, ControlError> {
+        record_control_operation(ControlOperation::AccountRead);
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.account_by_id(id).await,
             Inner::Postgres(postgres) => postgres.account_by_id(id).await,
@@ -402,6 +436,7 @@ impl ControlStore {
         &self,
         token_hash: &str,
     ) -> Result<Option<Session>, ControlError> {
+        record_control_operation(ControlOperation::SessionLookup);
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.session_by_token_hash(token_hash).await,
             Inner::Postgres(postgres) => postgres.session_by_token_hash(token_hash).await,
@@ -413,6 +448,7 @@ impl ControlStore {
         last_seen_at_ms: i64,
         expires_at_ms: i64,
     ) -> Result<(), ControlError> {
+        record_control_operation(ControlOperation::SessionTouch);
         match &self.inner {
             Inner::Sqlite(sqlite) => {
                 sqlite
@@ -599,6 +635,7 @@ impl ControlStore {
         &self,
         account_id: &str,
     ) -> Result<Vec<String>, ControlError> {
+        record_control_operation(ControlOperation::PermissionsRead);
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.permissions_for_account(account_id).await,
             Inner::Postgres(postgres) => postgres.permissions_for_account(account_id).await,
@@ -974,6 +1011,7 @@ impl ControlStore {
         burst: u32,
         now_ms: i64,
     ) -> Result<Option<i64>, ControlError> {
+        record_control_operation(ControlOperation::RateCharge);
         match &self.inner {
             Inner::Sqlite(sqlite) => {
                 sqlite
@@ -1076,6 +1114,7 @@ impl ControlStore {
 
     /// Read one node.
     pub async fn node_by_id(&self, node_id: &str) -> Result<Option<Node>, ControlError> {
+        record_control_operation(ControlOperation::NodeRead);
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.node_by_id(node_id).await,
             Inner::Postgres(postgres) => postgres.node_by_id(node_id).await,
@@ -1084,6 +1123,7 @@ impl ControlStore {
 
     /// Every registered node.
     pub async fn list_nodes(&self) -> Result<Vec<Node>, ControlError> {
+        record_control_operation(ControlOperation::NodeRead);
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.list_nodes().await,
             Inner::Postgres(postgres) => postgres.list_nodes().await,
@@ -1110,6 +1150,7 @@ impl ControlStore {
         &self,
         account_id: &str,
     ) -> Result<Option<AccountPlacement>, ControlError> {
+        record_control_operation(ControlOperation::PlacementRead);
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.placement_for(account_id).await,
             Inner::Postgres(postgres) => postgres.placement_for(account_id).await,
@@ -1118,6 +1159,7 @@ impl ControlStore {
 
     /// Every placement.
     pub async fn list_placements(&self) -> Result<Vec<AccountPlacement>, ControlError> {
+        record_control_operation(ControlOperation::PlacementRead);
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.list_placements().await,
             Inner::Postgres(postgres) => postgres.list_placements().await,
@@ -1129,6 +1171,7 @@ impl ControlStore {
         &self,
         node_id: &str,
     ) -> Result<Vec<AccountPlacement>, ControlError> {
+        record_control_operation(ControlOperation::PlacementRead);
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.placements_by_node(node_id).await,
             Inner::Postgres(postgres) => postgres.placements_by_node(node_id).await,
@@ -1217,6 +1260,7 @@ impl ControlStore {
 
     /// Read the move of one account.
     pub async fn move_for(&self, account_id: &str) -> Result<Option<AccountMove>, ControlError> {
+        record_control_operation(ControlOperation::PlacementRead);
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.move_for(account_id).await,
             Inner::Postgres(postgres) => postgres.move_for(account_id).await,
@@ -1225,6 +1269,7 @@ impl ControlStore {
 
     /// Every move row.
     pub async fn list_moves(&self) -> Result<Vec<AccountMove>, ControlError> {
+        record_control_operation(ControlOperation::PlacementRead);
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.list_moves().await,
             Inner::Postgres(postgres) => postgres.list_moves().await,
@@ -1233,6 +1278,7 @@ impl ControlStore {
 
     /// Insert or replace a projected work item.
     pub async fn enqueue_work_item(&self, item: &WorkItem) -> Result<(), ControlError> {
+        record_control_operation(ControlOperation::WorkQueue);
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.enqueue_work_item(item).await,
             Inner::Postgres(postgres) => postgres.enqueue_work_item(item).await,
@@ -1249,6 +1295,7 @@ impl ControlStore {
         now_ms: i64,
         lease_ms: i64,
     ) -> Result<Vec<WorkItem>, ControlError> {
+        record_control_operation(ControlOperation::WorkQueue);
         match &self.inner {
             Inner::Sqlite(sqlite) => {
                 sqlite
@@ -1273,6 +1320,7 @@ impl ControlStore {
         now_ms: i64,
         lease_ms: i64,
     ) -> Result<bool, ControlError> {
+        record_control_operation(ControlOperation::WorkQueue);
         match &self.inner {
             Inner::Sqlite(sqlite) => {
                 sqlite
@@ -1295,6 +1343,7 @@ impl ControlStore {
         attempts: i64,
         now_ms: i64,
     ) -> Result<bool, ControlError> {
+        record_control_operation(ControlOperation::WorkQueue);
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.complete_work_item(id, owner, attempts, now_ms).await,
             Inner::Postgres(postgres) => {
@@ -1314,6 +1363,7 @@ impl ControlStore {
         error: &str,
         now_ms: i64,
     ) -> Result<bool, ControlError> {
+        record_control_operation(ControlOperation::WorkQueue);
         match &self.inner {
             Inner::Sqlite(sqlite) => {
                 sqlite
@@ -1337,6 +1387,7 @@ impl ControlStore {
         due_at_ms: i64,
         now_ms: i64,
     ) -> Result<bool, ControlError> {
+        record_control_operation(ControlOperation::WorkQueue);
         match &self.inner {
             Inner::Sqlite(sqlite) => {
                 sqlite
@@ -1363,6 +1414,7 @@ impl ControlStore {
         error: &str,
         now_ms: i64,
     ) -> Result<bool, ControlError> {
+        record_control_operation(ControlOperation::WorkQueue);
         match &self.inner {
             Inner::Sqlite(sqlite) => {
                 sqlite
@@ -1379,6 +1431,7 @@ impl ControlStore {
 
     /// Cancel an item and clear any lease it holds.
     pub async fn cancel_work_item(&self, id: &str) -> Result<bool, ControlError> {
+        record_control_operation(ControlOperation::WorkQueue);
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.cancel_work_item(id).await,
             Inner::Postgres(postgres) => postgres.cancel_work_item(id).await,
@@ -1390,6 +1443,7 @@ impl ControlStore {
         &self,
         filter: &WorkItemFilter,
     ) -> Result<Vec<WorkItem>, ControlError> {
+        record_control_operation(ControlOperation::WorkQueue);
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.list_work_items(filter).await,
             Inner::Postgres(postgres) => postgres.list_work_items(filter).await,
@@ -1401,6 +1455,7 @@ impl ControlStore {
     /// `oldest_due_at_ms` covers queued items and leased items whose lease has
     /// expired by `now_ms`.
     pub async fn queue_depth(&self, now_ms: i64) -> Result<Vec<QueueDepth>, ControlError> {
+        record_control_operation(ControlOperation::WorkQueue);
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.queue_depth(now_ms).await,
             Inner::Postgres(postgres) => postgres.queue_depth(now_ms).await,
@@ -1415,6 +1470,7 @@ impl ControlStore {
         now_ms: i64,
         lease_ms: i64,
     ) -> Result<bool, ControlError> {
+        record_control_operation(ControlOperation::WorkQueue);
         match &self.inner {
             Inner::Sqlite(sqlite) => {
                 sqlite
@@ -1435,6 +1491,7 @@ impl ControlStore {
         account_id: &str,
         owner: &str,
     ) -> Result<bool, ControlError> {
+        record_control_operation(ControlOperation::WorkQueue);
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.release_account_lease(account_id, owner).await,
             Inner::Postgres(postgres) => postgres.release_account_lease(account_id, owner).await,
@@ -1446,6 +1503,7 @@ impl ControlStore {
         &self,
         account_id: &str,
     ) -> Result<Option<AccountLease>, ControlError> {
+        record_control_operation(ControlOperation::WorkQueue);
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.account_lease(account_id).await,
             Inner::Postgres(postgres) => postgres.account_lease(account_id).await,
@@ -1454,6 +1512,7 @@ impl ControlStore {
 
     /// List all account leases in account-id order.
     pub async fn list_account_leases(&self) -> Result<Vec<AccountLease>, ControlError> {
+        record_control_operation(ControlOperation::WorkQueue);
         match &self.inner {
             Inner::Sqlite(sqlite) => sqlite.list_account_leases().await,
             Inner::Postgres(postgres) => postgres.list_account_leases().await,

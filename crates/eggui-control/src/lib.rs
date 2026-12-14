@@ -19,7 +19,7 @@ pub use postgres::{CutoverReport, PostgresControl, TableFingerprint, cutover_to_
 pub mod provider_access;
 pub use config::{ControlBackend, ControlConfig};
 mod backend;
-pub use backend::ControlStore;
+pub use backend::{ControlOperation, ControlStore, set_control_operation_observer};
 mod role_audit;
 pub mod token;
 

@@ -1,5 +1,7 @@
 #![recursion_limit = "256"]
 
+mod control_metrics;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
@@ -1215,6 +1217,7 @@ async fn probe_eggsearch_readiness(
 const SERVER_WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    control_metrics::install();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(SERVER_WORKER_STACK_BYTES)
@@ -12979,7 +12982,10 @@ async fn append_run_event_with_global_usage_claim(
         }
     };
     appended
-        .map(|_| state.event_notify.notify_waiters())
+        .map(|_| {
+            eggui_core::metrics::global().events_appended_total.inc();
+            state.event_notify.notify_waiters()
+        })
         .map_err(|_| ())?;
     if let Some((run_id, call_index, input_tokens, output_tokens)) = agent_usage
         && let Err(error) = state
@@ -14077,17 +14083,25 @@ async fn flush_provider_delta_buffer(
     let Some(text) = buffer.take() else {
         return Ok(());
     };
-    let sequence = next_event_sequence(state, run_id).await?;
-    append_run_event(
-        state,
-        GenerationEvent {
-            version: eggui_core::GENERATION_EVENT_VERSION,
-            run_id: run_id.to_owned(),
-            sequence,
-            event: GenerationEventKind::TextDelta { text },
-        },
-    )
-    .await
+    let started = Instant::now();
+    let result = async {
+        let sequence = next_event_sequence(state, run_id).await?;
+        append_run_event(
+            state,
+            GenerationEvent {
+                version: eggui_core::GENERATION_EVENT_VERSION,
+                run_id: run_id.to_owned(),
+                sequence,
+                event: GenerationEventKind::TextDelta { text },
+            },
+        )
+        .await
+    }
+    .await;
+    eggui_core::metrics::global()
+        .event_flush_ms
+        .observe_ms(started.elapsed().as_secs_f64() * 1000.0);
+    result
 }
 
 async fn next_event_sequence(state: &AppState, run_id: &str) -> Result<u64, ()> {
@@ -22108,6 +22122,7 @@ async fn dispatch_run(state: AppState, mut run: eggui_core::RunRecord) -> Result
                 },
             };
             state.store.append_event(event).await.map_err(|_| ())?;
+            eggui_core::metrics::global().events_appended_total.inc();
             return Ok(());
         }
     };

@@ -177,7 +177,17 @@ pub fn store_error_code(message: &str) -> Option<&str> {
 }
 impl std::error::Error for StoreError {}
 impl From<rusqlite::Error> for StoreError {
-    fn from(_: rusqlite::Error) -> Self {
+    fn from(error: rusqlite::Error) -> Self {
+        if matches!(
+            &error,
+            rusqlite::Error::SqliteFailure(failure, _)
+                if matches!(
+                    failure.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        ) {
+            eggui_core::metrics::global().store_busy_total.inc();
+        }
         Self("SQLite operation failed.".into())
     }
 }
