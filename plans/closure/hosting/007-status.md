@@ -1,10 +1,11 @@
 # Hosting H007 — Store connection lifecycle and pragma profile: closure record
 
-Status: **conditionally closed** (2026-12-11). The pool, the single pragma profile,
-the exclusive path and the descriptor report are implemented and covered by passing
-tests. **Three of the six acceptance items are not met**, because no capacity run was
-made: there is no before/after p95, no opens-per-operation percentage and no
-`stream-50` busy count. No later plan may quote one from this milestone.
+Status: **conditionally closed** (reconciled 2026-12-14 with H022 evidence). The pool,
+the single pragma profile, the exclusive path and the descriptor report are
+implemented and covered by passing tests. H022 measured current opens per
+operation, p95 latency and `stream-50` busy counts (0 busy events); the original
+before/after comparisons remain unavailable because H006 recorded no baseline, so
+no historical improvement is claimed. See [the H022 baseline note](../../research/2026-12-14-capacity-baseline.md).
 
 Plan: [007](../../implementation/hosting/007-store-connection-lifecycle-and-pragma-profile.md).
 Source roadmap: [hosting roadmap](../../subsystems/hosting-roadmap.md).
@@ -32,10 +33,10 @@ Decisions: none. No schema, no SQL text and no durability change.
 
 | Plan section | Status and evidence |
 |---|---|
-| 10.1 opens stay flat and opens per operation fall by 95% | **partly met** — `operations_reuse_connections_instead_of_opening_one_each` proves the mechanism: after warmup the pool's own open counter does not grow with operation count. The 95% figure is **not measured**, because H006 recorded no baseline. |
-| 10.2 p95 improves on `crud` and `stream`, no regression on `replay` | **not measured** — no harness run was made against this change. |
-| 10.3 no `SQLITE_BUSY` failure in `stream-50`, retries counted and bounded | **not measured** — no `stream-50` run was made. The five-second `busy_timeout` is preserved and unchanged, but there is no separate busy-retry counter, so "counted" is not satisfied either. |
-| 10.4 every existing store and server test passes unchanged | **met for the store suite** — `cargo test -p eggui-store -- --test-threads=4` is 426 passed, 0 failed, with no test edited to accommodate the pool. Server subsets pass (metrics 6, contract and permissions 7, static 5); the whole `eggui` binary suite was not re-run in one pass here because H008 held `main.rs`, so this row claims the store suite and named subsets, not the full binary suite. |
+| 10.1 opens stay flat and opens per operation fall by 95% | **partly met** — `operations_reuse_connections_instead_of_opening_one_each` proves the mechanism: after warmup the pool's own open counter does not grow with operation count. H022 measured current opens per operation: 0 on warm crud-200/1000, 0.025 on crud-10000, 0.069–0.244 on stream/replay rows and 1.12–1.33 on probe rows (the last includes opens outside op wrappers). The 95% fall cannot be proved retroactively because H006 recorded no pre-H007 baseline; the current values are the new baseline. |
+| 10.2 p95 improves on `crud` and `stream`, no regression on `replay` | **measured as current baseline; improvement unproved** — H022 measured completion p95: crud 49.5/34.2/47.3 ms (200/1,000/10,000 stored); stream-10 117.2/87.9/89.6 ms and stream-50 1293.9/1126.1/1171.7 ms; replay-10 75.9/107.2/79.1 ms and replay-50 816.4/1113.0/1558.2 ms. No pre-H007 run exists for a before/after comparison. |
+| 10.3 no `SQLITE_BUSY` failure in `stream-50`, retries counted and bounded | **partly met, measured** — H022 recorded `eggui_store_busy_total` delta **0** on every stream-50 row (and all rows), with 0 HTTP failures, so no SQLITE_BUSY failure was observed. The five-second `busy_timeout` is unchanged; H022 added the busy-failure counter (it increments when an operation fails with `DatabaseBusy`/`DatabaseLocked`), but there is still no explicit busy-retry loop/counter, so "retries counted and bounded" is not fully satisfied. |
+| 10.4 every existing store and server test passes unchanged | **met with a known load-sensitive guard** — `cargo test -p eggui-store -- --test-threads=4` passed 426 tests when H007 closed; on the later integrated branch the full server suite passed 1,525 tests, 0 failed, 10 ignored. The later integrated store run passed 428 tests and failed the pre-existing load-sensitive `retrieval_p95_stays_within_host_noise_bound_at_five_thousand_memories` guard (selective p95 29.3 ms vs 15 ms under shared-host load; the same guard failed on the pre-hosting baseline `aa21f0f`). No pool/cache test failed. |
 | 10.5 `doctor` reports the new footprint and stays within the host limit | **met** — the report prints the limit, the footprint and the per-runtime breakdown; `local_ops.rs:3151` asserts `32 * (16 + store_pool_size())`. On this host the soft limit is 1,048,575 against a footprint of 640 at the 32-runtime bound with the default pool of 4. |
 | 10.6 a reopened connection reports WAL and FULL | **met** — `a_pooled_connection_reports_wal_full_and_the_bounded_cache`. |
 
@@ -79,10 +80,24 @@ does not achieve.
 - A test in the original plan asserted that a corrupted file is detected on a live pool. It
   asserted a false claim and was rewritten to assert the refusal that actually happens.
 
+## H022 reconciliation (2026-12-14)
+
+H022 measured the store-path gaps in [the capacity baseline](../../research/2026-12-14-capacity-baseline.md):
+busy count 0 across all rows, opens per operation quoted above, and current p95
+latency for crud/stream/replay. Historical before/after numbers remain
+unreconstructible and are not invented; `stream-100` is unmeasured because the
+frozen baseline's HTTP connection cap is 64.
+
+Integrated-branch validation (2026-12-15): `cargo fmt --all -- --check` and
+`cargo clippy --workspace --all-targets -- -D warnings` passed; the full server
+suite passed 1,525 tests (0 failed, 10 ignored); the full store suite passed 428
+and failed only the known load-sensitive retrieval p95 guard recorded above.
+
 ## Known risks and what this record does not claim
 
-- **No latency or opens number in this record is a measurement.** The only measured facts are
-  test counts, the descriptor arithmetic and the host limit.
+- **No latency or opens number in this record is a measurement.** The measured numbers
+  live in the H022 research note; this record keeps test counts, descriptor arithmetic
+  and the host limit.
 - A pool of four connections to one SQLite file can **increase** lock contention rather than
   reduce it under write-heavy load; the review named this and it remains unmeasured here.
 - `cache_size=-8192` multiplies by the pool size: 4 connections is 32 MiB of page cache per

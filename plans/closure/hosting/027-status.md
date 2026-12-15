@@ -1,8 +1,8 @@
 # H027 — implementation status: staged uploads, shared bounded cache, and off-runtime password hashing
 
-Status: **closed** (2026-12-14). No control/content schema migration, route, DTO, attachment-key, password-parameter/PHC, or bundle-format change. The implementation preserves schema 9 and the ADR-0047 authenticated-proxy attachment contract.
+Status: **closed** (2026-12-15; implementation commit `bba69c7`, integrated). No control/content schema migration, route, DTO, attachment-key, password-parameter/PHC, or bundle-format change. The implementation preserves schema 9 and the ADR-0047 authenticated-proxy attachment contract.
 
-Related: [H027 plan](../../implementation/hosting/027-request-path-resource-isolation-attachments-cache-and-password-hashing.md), [ADR-0047](../../adrs/ADR-0047-attachment-object-storage.md), [hosting deployment guide](../../../docs/hosting-deployment.md). Implementation branch: `h027`, based on `32a590c`.
+Related: [H027 plan](../../implementation/hosting/027-request-path-resource-isolation-attachments-cache-and-password-hashing.md), [ADR-0047](../../adrs/ADR-0047-attachment-object-storage.md), [hosting deployment guide](../../../docs/hosting-deployment.md). Implementation was developed on worktree branch `h027` based on `32a590c` and integrated as `bba69c7`.
 
 ## What landed
 
@@ -42,6 +42,19 @@ Related: [H027 plan](../../implementation/hosting/027-request-path-resource-isol
 | `cargo test -p eggui-server --bin eggui -- --test-threads=1 memory_eval::long_horizon::long_horizon_standard --nocapture` | **1 passed** in isolation (15.54 s); it also passed in the final broad run |
 
 Note: an earlier broad-suite attempt saw the existing `memory_eval::long_horizon::long_horizon_standard` debug 120-second guard report 128.228 s; its isolated run and the final full suite passed. No memory-evaluation code was changed. The corrected cache LRU test setup was a test-only adjustment.
+
+Integrated-branch validation (2026-12-15, from `/Users/davidbowman/projects/eggui`):
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Passed. |
+| `cargo clippy --workspace --all-targets -- -D warnings` | Passed. |
+| `cargo test -p eggui-server --bin eggui -- --test-threads=4` | **1,525 passed, 0 failed, 10 ignored** (342.98 s), including upload staging, blob lifecycle/cache, password hashing and S3-gated coverage. |
+| `cargo test -p eggui-control --lib` | 65 passed. |
+| `EGGUI_TEST_POSTGRES=postgres://localhost/eggui_test cargo test -p eggui-control --lib -- --test-threads=1` | 65 passed. |
+| `EGGUI_TEST_S3=1 EGGUI_TEST_S3_ENDPOINT=http://127.0.0.1:9000 cargo test -p eggui-server --bin eggui -- blob --test-threads=1` | **52 passed, 0 failed** against local MinIO. |
+| `cargo test -p eggui-store --lib` | 428 passed, 1 known load-sensitive retrieval p95 failure; all pool/cache tests passed. |
+| Web gates (`generate:client-api-types`, `check:client-api-types`, `check`, `build`, and Node 22 `test`) | Passed; 143 files / 1,330 web tests passed under Node 22. |
 
 ## Configuration and compatibility
 

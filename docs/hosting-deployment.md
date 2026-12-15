@@ -754,6 +754,87 @@ control backend with its schema and account count, data/config directory permiss
 disk headroom, and the existing open-runtime/descriptor bound, alongside its
 local storage and provider checks. Doctor output names remedies for failures.
 
+## Metrics and capacity measurements
+
+`GET /api/v1/admin/metrics` returns Prometheus text exposition format 0.0.4 and
+requires the `server.read` permission. It reads process-local atomics only; a
+scrape never opens a database and never includes account IDs, usernames, session
+IDs, paths or content. Every family has a closed label set and bounded
+cardinality. Scrape each server role separately; the values are per process.
+
+| Area | Families |
+|---|---|
+| Store and SQLite | `eggui_store_ops_total`, `eggui_store_op_duration_ms`, `eggui_store_conn_opens_total`, `eggui_store_commit_duration_ms`, `eggui_store_pool_inflight`, `eggui_store_pool_wait_ms`, `eggui_store_busy_total` |
+| Account runtimes and scheduler | `eggui_account_runtime_open`, `eggui_account_runtime_opens_total`, `eggui_account_runtime_open_duration_ms`, `eggui_scheduler_tick_duration_ms`, `eggui_scheduler_accounts_visited_total`, `eggui_scheduler_due_total` |
+| Runs, SSE and replay | `eggui_runs_active`, `eggui_sse_streams`, `eggui_sse_replay_batches_total` |
+| Provider and event journal | `eggui_provider_request_duration_ms`, `eggui_events_appended_total`, `eggui_event_flush_ms` |
+| Control plane | `eggui_control_ops_total` with the closed `op` values `session_lookup`, `account_read`, `permissions_read`, `placement_read`, `rate_charge`, `session_touch`, `node_read` and `work_queue` |
+
+`eggui_store_busy_total` counts SQLite operations that returned busy or locked;
+the store keeps its existing five-second busy timeout and has no retry loop.
+`eggui_control_ops_total` is counted at the `ControlStore` boundary and is the
+input for measuring control operations per request before and after hot-path
+changes. `eggui_events_appended_total` and `eggui_event_flush_ms` cover the
+generation-event append and coalescing-flush paths.
+
+### Release measurement procedure
+
+Capacity claims require a named host, a release build, and a recorded workload;
+debug-build numbers are labelled non-capacity and must not be quoted as service
+objectives. For a comparable run:
+
+1. Record the host and profile: CPU model and core count, RAM, OS/kernel,
+   architecture/target triple, storage type, free disk, `rustc` version, git
+   commit, build profile, and the sha256 of both binaries.
+2. Build and keep the server and benchmark from the same tree. `eggui-bench`
+   starts the sibling `eggui` binary, so pair `target/release/eggui-bench` with
+   `target/release/eggui`. A before/after comparison must name which server
+   binary each side used; do not rebuild the baseline between rows.
+3. Record topology (single or router plus content node), control backend
+   (`sqlite` or `postgres`), attachment backend (`local` or `s3`), stored and
+   active account counts, stream count, and corpus bytes/compressibility. Use a
+   fresh harness-owned scratch directory for every row. Secrets belong only in a
+   private mode-0600 `--backend-config` file, never in arguments, reports, logs or
+   committed files. Postgres rows require a dedicated empty benchmark database.
+4. Keep fixture setup separate from scenario timing. `eggui-bench --stored-accounts
+   N --active-accounts K` creates N accounts through the admin API and activates
+   only the K users a scenario needs; `setup_ms` is reported separately and is not
+   part of scenario percentiles. The legacy `--accounts N` activates all N.
+5. Report request failures, premature closures, `eggui_store_busy_total` delta,
+   control-operation deltas and replay/flush deltas with the percentiles. A
+   refused, timed-out or corrupted row is an unmeasured/failed row with its
+   reason, not a percentile sample.
+6. Note monitor limits: whole-invocation server RSS and CPU samples include
+   fixture setup and corpus upload and are not steady-state; wall duration
+   includes corpus opens when a row uses the attachment corpus, while an admin
+   scrape starts after corpus open. Shared-host load must be recorded. Do not
+   smooth noisy 50-stream or scrape rows into a single claimed bound.
+
+The shipped `eggserve-server` HTTP connection cap is 64. A harness opening more
+simultaneous client connections than that cannot complete the scenario; record
+such a row as unmeasured (or change the product limit in a separately approved
+plan) rather than treating transport refusals as node capacity. The node-wide
+SSE admission limit (`EGGUI_NODE_MAX_STREAMS`, default 256) is separate from that
+HTTP connection cap.
+
+Example release commands (run from the repository root; adjust stored/active
+counts and backend options to the row being measured):
+
+```sh
+cargo build --release -p eggui-server --bin eggui
+cargo build --release -p eggui-bench --bin eggui-bench
+./target/release/eggui-bench probe --stored-accounts 10000 --probe-requests 90 --probe-rps 10
+./target/release/eggui-bench stream --stored-accounts 200 --active-accounts 50 --streams 50
+./target/release/eggui-bench stream --stored-accounts 200 --active-accounts 50 --streams 50 --scrape-interval-ms 100
+```
+
+Router/Postgres/S3 rows add `--topology router --control-backend postgres` and
+(where bucket attachments are measured) `--attachment-backend s3` with a private
+`--backend-config`; Postgres must be reachable first. The current measured
+baseline, exact commands, unmeasured rows and host caveats are in
+[the 2026-12-14 capacity baseline](../plans/research/2026-12-14-capacity-baseline.md)
+and [the H022 closure record](../plans/closure/hosting/022-status.md).
+
 ## Due-work index
 
 Control schema 5 adds `account_schedule`: one row per account and worker kind,

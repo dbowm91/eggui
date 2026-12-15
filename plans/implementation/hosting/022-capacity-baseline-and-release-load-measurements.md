@@ -1,6 +1,6 @@
 # Hosting H022 — Capacity baseline and release load measurements
 
-Status: **ready** (2026-12-14). Planning pass from the 2026-12-14 scalability audit of H011–H021. No product behavior change is intended beyond bounded measurement instrumentation and the benchmark harness. This plan discharges the measurement gap left by the conditionally closed H006, H007 and H008 plans.
+Status: **conditionally closed** (2026-12-15; [closure record](../../closure/hosting/022-status.md)). The bounded metrics, harness and named-host release matrix are implemented and the research note records exact commands and results. The `stream-100` row is unmeasured because the frozen baseline's shipped HTTP connection cap is 64, and H006's scrape-overhead target was measured and missed; see the closure record for the explicit conditions.
 
 Repository baseline: `1255777` (branch `feat/reconcile-agent-web-memory-20261122`) plus the uncommitted H018–H021 working tree (2026-12-14). The owner's closure screenshot edits under `plans/closure/**` are not part of this line.
 

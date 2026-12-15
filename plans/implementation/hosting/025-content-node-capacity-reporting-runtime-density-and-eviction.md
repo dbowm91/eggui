@@ -1,6 +1,6 @@
 # Hosting H025 — Content-node capacity reporting, runtime density, and admission bounds
 
-Status: **implementation complete; closure pending validation** (2026-12-14). No control or content schema change was made; the focused gates pass, but full-suite/clippy closure gates remain pending.
+Status: **closed** (2026-12-15; [closure record](../../closure/hosting/025-status.md)). Implementation commit `9af838b` is integrated; formatting, warnings-denied workspace clippy, focused gates and the full server suite pass. No control or content schema change; full-default-density memory is unmeasured and recorded in the closure record.
 
 Repository baseline: `1255777` (branch `feat/reconcile-agent-web-memory-20261122`) plus the uncommitted H018–H021 working tree (2026-12-14). The owner's closure screenshot edits under `plans/closure/**` are not part of this line.
 
