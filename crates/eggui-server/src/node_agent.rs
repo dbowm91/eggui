@@ -53,9 +53,11 @@ pub trait CapacityReporter: Send + Sync {
 }
 
 /// A capacity reporter that always reports zero.
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct NoCapacity;
 
+#[cfg(test)]
 impl CapacityReporter for NoCapacity {
     fn open_runtimes(&self) -> i64 {
         0
