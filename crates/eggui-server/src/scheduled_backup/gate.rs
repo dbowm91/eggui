@@ -1,10 +1,13 @@
 //! H016: the scheduled per-account backup, against a real control plane.
 
-use std::{fs, path::PathBuf, sync::Arc};
+use std::{fs, path::PathBuf, sync::Arc, time::Instant};
 
-use eggui_control::{Account, ControlStore, WorkItem, WorkItemFilter, WorkItemState};
+use eggui_control::{Account, ControlError, ControlStore, WorkItem, WorkItemFilter, WorkItemState};
 
-use super::{KIND_BACKUP, backup_work_item_id, project_due_backups, run_account_backup};
+use super::{
+    BackupProjectionStage, KIND_BACKUP, backup_work_item_id, project_due_backups,
+    project_due_backups_with_cursor, project_due_backups_with_cursor_hook, run_account_backup,
+};
 use crate::accounts::registry::AccountRegistry;
 use crate::node_agent::{NoCapacity, NodeAgent, NodeIdentity};
 use crate::worker_fleet::WorkDisposition;
@@ -264,6 +267,33 @@ fn second_connection(fixture: &Fixture) -> rusqlite::Connection {
         .expect("open the control database through a second connection")
 }
 
+/// Seed many active accounts and interleaved ready placements efficiently.
+fn seed_multinode_projection_fixture(fixture: &Fixture, count: usize) {
+    let mut connection = second_connection(fixture);
+    let transaction = connection.transaction().expect("begin fixture transaction");
+    {
+        let mut account_insert = transaction
+            .prepare("INSERT INTO accounts(id,username,display_name,password_hash,state,must_change_password,created_at_ms,updated_at_ms,last_login_at_ms,data_root,disabled_at_ms,role_id) VALUES(?1,?1,?1,'fixture-hash','active',0,?2,?2,NULL,?3,NULL,'user')")
+            .expect("prepare fixture account insert");
+        let mut placement_insert = transaction
+            .prepare("INSERT INTO account_placement(account_id,node_id,generation,state,updated_at_ms) VALUES(?1,?2,1,'ready',?3)")
+            .expect("prepare fixture placement insert");
+        let now = eggui_control::now_ms();
+        for index in 0..count {
+            let account_id = format!("fixture-{index:05}");
+            let root = format!("/fixture/accounts/{account_id}");
+            account_insert
+                .execute(rusqlite::params![account_id, now, root])
+                .expect("insert fixture account");
+            let node_id = if index % 2 == 0 { "node-a" } else { "node-b" };
+            placement_insert
+                .execute(rusqlite::params![account_id, node_id, now])
+                .expect("insert interleaved fixture placement");
+        }
+    }
+    transaction.commit().expect("commit fixture rows");
+}
+
 #[tokio::test]
 async fn a_failed_interval_read_retries_at_the_default_interval() {
     let fixture = fixture().await;
@@ -458,6 +488,263 @@ async fn the_projection_enqueues_only_the_accounts_whose_own_interval_elapsed() 
         .await
         .expect("project the due backups");
     assert_eq!(projected, 0, "an armed account is not projected twice");
+}
+
+#[tokio::test]
+async fn node_scoped_backup_rotation_is_independent_of_interleaved_nodes() {
+    let fixture = fixture().await;
+    register_node(fixture.control.clone(), "node-a").await;
+    register_node(fixture.control.clone(), "node-b").await;
+    for (account_id, node_id) in [
+        ("acct-a", "node-a"),
+        ("acct-b", "node-b"),
+        ("acct-c", "node-a"),
+        ("acct-d", "node-b"),
+    ] {
+        place(&fixture.control, account_id, node_id).await;
+    }
+
+    let now = eggui_control::now_ms();
+    let kinds = backup_kinds();
+    let mut a_cursor = None;
+    let mut b_cursor = None;
+    for expected in ["acct-a", "acct-c"] {
+        assert_eq!(
+            project_due_backups_with_cursor(
+                &fixture.control,
+                &kinds,
+                "node-a",
+                now,
+                1,
+                &mut a_cursor,
+            )
+            .await
+            .unwrap(),
+            1,
+            "node-a pages only its own placement: {expected}"
+        );
+        assert_eq!(
+            project_due_backups_with_cursor(
+                &fixture.control,
+                &kinds,
+                "node-b",
+                now,
+                1,
+                &mut b_cursor,
+            )
+            .await
+            .unwrap(),
+            1,
+            "node-b rotates independently"
+        );
+    }
+    assert!(a_cursor.is_none());
+    assert!(b_cursor.is_none());
+    let items = fixture
+        .control
+        .list_work_items(&WorkItemFilter {
+            node_id: None,
+            kind: Some(KIND_BACKUP.to_owned()),
+            account_id: None,
+            state: None,
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(items.len(), 4);
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| (item.account_id.as_str(), item.node_id.as_str()))
+            .collect::<std::collections::HashSet<_>>(),
+        [
+            ("acct-a", "node-a"),
+            ("acct-b", "node-b"),
+            ("acct-c", "node-a"),
+            ("acct-d", "node-b"),
+        ]
+        .into_iter()
+        .collect()
+    );
+}
+
+#[tokio::test]
+async fn backup_projection_retries_every_failed_page_stage_without_overwriting_work() {
+    for failure in [
+        BackupProjectionStage::PlacementPage,
+        BackupProjectionStage::SettingsRead,
+        BackupProjectionStage::WorkItemsRead,
+        BackupProjectionStage::Enqueue,
+    ] {
+        let fixture = fixture().await;
+        register_node(fixture.control.clone(), "node-a").await;
+        place(&fixture.control, "acct-a", "node-a").await;
+        place(&fixture.control, "acct-b", "node-a").await;
+        let now = eggui_control::now_ms();
+        let mut cursor = None;
+        let mut injected = false;
+        let error = project_due_backups_with_cursor_hook(
+            &fixture.control,
+            &backup_kinds(),
+            "node-a",
+            now,
+            1,
+            &mut cursor,
+            |stage| {
+                if stage == failure && !injected {
+                    injected = true;
+                    Err(ControlError("injected projection-stage failure".into()))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(injected, "the {failure:?} failure was injected");
+        assert_eq!(error.to_string(), "injected projection-stage failure");
+        assert!(cursor.is_none(), "{failure:?} must not advance the cursor");
+
+        assert_eq!(
+            project_due_backups_with_cursor(
+                &fixture.control,
+                &backup_kinds(),
+                "node-a",
+                now,
+                1,
+                &mut cursor,
+            )
+            .await
+            .unwrap(),
+            1,
+            "the next tick retries the original page"
+        );
+        assert!(
+            cursor.is_some(),
+            "successful work commits its staged cursor"
+        );
+        let filter = WorkItemFilter {
+            node_id: Some("node-a".into()),
+            kind: Some(KIND_BACKUP.to_owned()),
+            account_id: Some("acct-a".into()),
+            state: None,
+            limit: None,
+        };
+        let before = fixture.control.list_work_items(&filter).await.unwrap();
+        assert_eq!(before.len(), 1, "retry created one stable work row");
+        let original_updated_at = before[0].updated_at_ms;
+        let mut restart_cursor = None;
+        assert_eq!(
+            project_due_backups_with_cursor(
+                &fixture.control,
+                &backup_kinds(),
+                "node-a",
+                now + 1,
+                1,
+                &mut restart_cursor,
+            )
+            .await
+            .unwrap(),
+            0,
+            "replaying the page does not enqueue a duplicate"
+        );
+        let after = fixture.control.list_work_items(&filter).await.unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].updated_at_ms, original_updated_at);
+    }
+}
+
+#[tokio::test]
+async fn backup_projection_2000_and_10000_multinode_fixture_observations() {
+    for count in [2_000usize, 10_000] {
+        let setup_started = Instant::now();
+        let fixture = fixture().await;
+        register_node(fixture.control.clone(), "node-a").await;
+        register_node(fixture.control.clone(), "node-b").await;
+        seed_multinode_projection_fixture(&fixture, count);
+        let setup_ms = setup_started.elapsed().as_millis();
+
+        let projection_started = Instant::now();
+        let mut page_stages = 0usize;
+        let mut settings_reads = 0usize;
+        let mut work_item_reads = 0usize;
+        let mut enqueue_calls = 0usize;
+        let mut total_projected = 0usize;
+        for node_id in ["node-a", "node-b"] {
+            let mut cursor = None;
+            loop {
+                total_projected += project_due_backups_with_cursor_hook(
+                    &fixture.control,
+                    &backup_kinds(),
+                    node_id,
+                    eggui_control::now_ms(),
+                    256,
+                    &mut cursor,
+                    |stage| {
+                        match stage {
+                            BackupProjectionStage::PlacementPage => page_stages += 1,
+                            BackupProjectionStage::SettingsRead => settings_reads += 1,
+                            BackupProjectionStage::WorkItemsRead => work_item_reads += 1,
+                            BackupProjectionStage::Enqueue => enqueue_calls += 1,
+                        }
+                        Ok(())
+                    },
+                )
+                .await
+                .expect("project one bounded node page");
+                if cursor.is_none() {
+                    break;
+                }
+            }
+        }
+        let projection_ms = projection_started.elapsed().as_millis();
+        let expected_page_stages = 2 * (count / 2).div_ceil(256);
+        assert_eq!(page_stages, expected_page_stages);
+        assert_eq!(settings_reads, page_stages, "one settings read per page");
+        assert_eq!(work_item_reads, page_stages, "one work-item read per page");
+        assert_eq!(enqueue_calls, page_stages, "one enqueue per populated page");
+        assert_eq!(total_projected, count);
+
+        let items = fixture
+            .control
+            .list_work_items(&WorkItemFilter {
+                node_id: None,
+                kind: Some(KIND_BACKUP.to_owned()),
+                account_id: None,
+                state: None,
+                limit: None,
+            })
+            .await
+            .expect("read fixture work coverage");
+        let coverage: std::collections::HashSet<_> =
+            items.iter().map(|item| item.account_id.as_str()).collect();
+        assert_eq!(items.len(), count);
+        assert_eq!(coverage.len(), count, "all accounts are covered once");
+        assert!(items.iter().all(|item| {
+            let index = item
+                .account_id
+                .strip_prefix("fixture-")
+                .and_then(|value| value.parse::<usize>().ok());
+            index.is_some_and(|index| {
+                item.node_id == if index % 2 == 0 { "node-a" } else { "node-b" }
+            })
+        }));
+        let observed_work_queue_calls = work_item_reads + enqueue_calls;
+        let total_control_calls = page_stages + settings_reads + observed_work_queue_calls;
+        eprintln!(
+            "fixture_observation backup placements={count} nodes=2 page_limit=256 coverage={}/{} page_calls={} settings_reads={} work_item_reads={} enqueues={} observed_work_queue_calls={} projection_control_calls={} setup_ms={} projection_ms={} (fixture observation, not an SLO)",
+            coverage.len(),
+            count,
+            page_stages,
+            settings_reads,
+            work_item_reads,
+            enqueue_calls,
+            observed_work_queue_calls,
+            total_control_calls,
+            setup_ms,
+            projection_ms,
+        );
+    }
 }
 
 #[tokio::test]

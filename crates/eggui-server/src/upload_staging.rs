@@ -105,6 +105,24 @@ pub(crate) struct StagedUpload {
     _permit: OwnedSemaphorePermit,
 }
 
+impl StagedUpload {
+    /// H033 test seam: wrap an existing staged file and hold a staging slot.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        path: PathBuf,
+        bytes: usize,
+        sha256: String,
+    ) -> Result<Self, StageError> {
+        let permit = try_acquire().ok_or(StageError::Io)?;
+        Ok(Self {
+            path,
+            bytes,
+            sha256,
+            _permit: permit,
+        })
+    }
+}
+
 impl Drop for StagedUpload {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);

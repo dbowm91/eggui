@@ -1341,6 +1341,10 @@ const CHECKS: &[(&str, Check)] = &[
         check_an_account_is_placed_on_a_node_and_read_back,
     ),
     (
+        "node_scoped_placement_pages_rotate_without_gaps_and_validate_inputs",
+        check_node_scoped_placement_pages_rotate_without_gaps_and_validate_inputs,
+    ),
+    (
         "a_stale_generation_is_refused_and_leaves_the_placement_alone",
         check_a_stale_generation_is_refused_and_leaves_the_placement_alone,
     ),
@@ -1518,6 +1522,117 @@ fn check_an_account_is_placed_on_a_node_and_read_back(store: &ControlStore) -> C
         let on_b = store.placements_by_node("node-b").await.unwrap();
         assert_eq!(on_b.len(), 1);
         assert_eq!(on_b[0].account_id, "id-beta");
+    })
+}
+
+fn check_node_scoped_placement_pages_rotate_without_gaps_and_validate_inputs(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let now = now_ms();
+        for name in ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"] {
+            store.insert_account(&account(name, "hash")).await.unwrap();
+        }
+        store.register_node(&node("node-a", 1)).await.unwrap();
+        store.register_node(&node("node-b", 1)).await.unwrap();
+        for (account_id, node_id) in [
+            ("id-alpha", "node-a"),
+            ("id-bravo", "node-b"),
+            ("id-charlie", "node-a"),
+            ("id-delta", "node-b"),
+            ("id-echo", "node-a"),
+            ("id-foxtrot", "node-a"),
+        ] {
+            store
+                .place_account(account_id, node_id, None, now)
+                .await
+                .unwrap();
+        }
+        assert!(
+            store
+                .begin_move("id-foxtrot", "node-a", "node-b", now)
+                .await
+                .unwrap()
+        );
+
+        let first = store
+            .list_placements_page_for_node("node-a", 2, None)
+            .await
+            .unwrap();
+        let repeat_first = store
+            .list_placements_page_for_node("node-a", 2, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            first.next_cursor, repeat_first.next_cursor,
+            "the first page cursor is deterministic"
+        );
+        assert_eq!(
+            first
+                .items
+                .iter()
+                .map(|placement| placement.account_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["id-alpha", "id-charlie"]
+        );
+        assert!(first.next_cursor.is_some());
+
+        let mut cursor = None;
+        let mut observed = Vec::new();
+        loop {
+            let page = store
+                .list_placements_page_for_node("node-a", 2, cursor.as_deref())
+                .await
+                .unwrap();
+            observed.extend(page.items.into_iter().map(|placement| placement.account_id));
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(observed, vec!["id-alpha", "id-charlie", "id-echo"]);
+        let unique: std::collections::HashSet<_> = observed.iter().collect();
+        assert_eq!(
+            unique.len(),
+            observed.len(),
+            "a rotation contains no duplicates"
+        );
+        let wrapped = store
+            .list_placements_page_for_node("node-a", 2, None)
+            .await
+            .unwrap();
+        assert_eq!(wrapped.items[0].account_id, observed[0]);
+
+        let empty = store
+            .list_placements_page_for_node("node-empty", 2, None)
+            .await
+            .unwrap();
+        assert!(empty.items.is_empty());
+        assert!(empty.next_cursor.is_none());
+        assert_eq!(
+            store
+                .list_placements_page_for_node("node-a", 0, None)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "invalid_limit"
+        );
+        assert_eq!(
+            store
+                .list_placements_page_for_node("node-a", 1001, None)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "invalid_limit"
+        );
+        assert_eq!(
+            store
+                .list_placements_page_for_node("node-a", 2, Some("bad-cursor"))
+                .await
+                .unwrap_err()
+                .to_string(),
+            "invalid_cursor"
+        );
     })
 }
 
@@ -2204,6 +2319,36 @@ fn check_an_attachment_object_round_trips_and_is_removed(store: &ControlStore) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sqlite_node_scoped_page_uses_the_existing_node_state_index() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("query-plan.sqlite3");
+        let _store = ControlStore::open(&path).await.unwrap();
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let mut statement = connection
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT account_id,node_id,generation,state,updated_at_ms FROM account_placement WHERE node_id=?1 AND state='ready' AND account_id>?2 ORDER BY account_id LIMIT ?3",
+            )
+            .unwrap();
+        let plan = statement
+            .query_map(rusqlite::params!["node-a", "id-000", 257_i64], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join(" | ");
+        assert!(
+            plan.contains("account_placement_node"),
+            "node-scoped page should use the existing index: {plan}"
+        );
+        assert!(
+            plan.contains("ORDER BY") || plan.contains("TEMP B-TREE"),
+            "record whether SQLite must order the node's eligible rows: {plan}"
+        );
+        println!("SQLite node-scoped placement EXPLAIN QUERY PLAN: {plan}");
+    }
 
     #[tokio::test]
     async fn sqlite_runs_shared_control_contract() {

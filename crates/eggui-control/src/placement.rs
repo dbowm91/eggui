@@ -340,6 +340,38 @@ impl SqliteControl {
         }).await
     }
 
+    /// One bounded keyset page of ready placements for one node.
+    pub async fn list_placements_page_for_node(
+        &self,
+        node_id: &str,
+        limit: usize,
+        after: Option<String>,
+    ) -> Result<Vec<AccountPlacement>, ControlError> {
+        let node_id = node_id.to_owned();
+        let limit = i64::try_from(limit.saturating_add(1)).unwrap_or(1001);
+        self.call(move |connection| {
+            let mut collected = Vec::new();
+            if let Some(after) = after {
+                let mut statement = connection.prepare(
+                    "SELECT account_id,node_id,generation,state,updated_at_ms FROM account_placement WHERE node_id=?1 AND state='ready' AND account_id>?2 ORDER BY account_id LIMIT ?3",
+                )?;
+                let rows = statement.query_map(
+                    rusqlite::params![node_id, after, limit],
+                    placement_from_row,
+                )?;
+                collected.extend(rows.collect::<Result<Vec<_>, _>>()?);
+            } else {
+                let mut statement = connection.prepare(
+                    "SELECT account_id,node_id,generation,state,updated_at_ms FROM account_placement WHERE node_id=?1 AND state='ready' ORDER BY account_id LIMIT ?2",
+                )?;
+                let rows = statement.query_map(rusqlite::params![node_id, limit], placement_from_row)?;
+                collected.extend(rows.collect::<Result<Vec<_>, _>>()?);
+            }
+            Ok(collected)
+        })
+        .await
+    }
+
     /// Count placements grouped by node.
     pub async fn placement_count_by_node(
         &self,

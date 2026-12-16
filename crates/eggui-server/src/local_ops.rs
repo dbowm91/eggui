@@ -71,6 +71,27 @@ pub fn worker_lock(data_dir: &Path) -> Result<File, String> {
     Ok(file)
 }
 
+/// H033: the one canonical node-wide attachment/backup barrier root.
+///
+/// A hosted node roots every account under `<data_dir>/accounts/<id>`, so an
+/// account content store's parent is the per-account root and must never be
+/// used as the barrier. The registry supplies the node base directory. A
+/// single-owner layout has no registry and keeps the content store's parent.
+pub fn attachment_barrier_root(
+    accounts: Option<&crate::accounts::AccountRegistry>,
+    store: &eggui_store::Store,
+) -> PathBuf {
+    if let Some(registry) = accounts {
+        return registry.data_dir().to_path_buf();
+    }
+    store
+        .path()
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .to_path_buf()
+}
+
 pub fn lock_attachments(data_dir: &Path, shared: bool) -> Result<File, String> {
     let file = open_lock(&control_lock_path(data_dir, "attachments"))?;
     if shared {

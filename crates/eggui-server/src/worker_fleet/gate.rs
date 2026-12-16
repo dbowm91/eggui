@@ -13,15 +13,16 @@ use axum::{
     http::{Request, StatusCode},
     routing::get,
 };
-use eggui_control::{Account, ControlStore, WorkItem, WorkItemFilter, WorkItemState};
+use eggui_control::{Account, ControlError, ControlStore, WorkItem, WorkItemFilter, WorkItemState};
 use tokio::sync::{Mutex, Notify};
 use tower::ServiceExt;
 
 use super::{
     ACCOUNT_LEASE_MS, ACCOUNT_LEASE_RENEW_INTERVAL, DRAIN_TIMEOUT, FleetTimings, KIND_TASKS,
-    KindRegistry, POLL_INTERVAL, WORK_LEASE_MS, WORKER_KINDS, WorkDisposition, WorkerFleet,
-    WorkersMode, in_process_loops_enabled, parse_work_item_retention_days,
-    parse_worker_concurrency, readiness, reconcile_due_schedules, validate_startup_mode,
+    KindRegistry, POLL_INTERVAL, ScheduleProjectionStage, WORK_LEASE_MS, WORKER_KINDS,
+    WorkDisposition, WorkerFleet, WorkersMode, in_process_loops_enabled,
+    parse_work_item_retention_days, parse_worker_concurrency, readiness, reconcile_due_schedules,
+    reconcile_due_schedules_page, reconcile_due_schedules_page_hook, validate_startup_mode,
     workers_enabled,
 };
 use crate::node_agent::{NoCapacity, NodeAgent, NodeIdentity};
@@ -73,6 +74,33 @@ async fn place_account(control: &ControlStore, account_id: &str, node_id: &str) 
         .place_account(account_id, node_id, None, eggui_control::now_ms())
         .await
         .expect("place account");
+}
+
+fn seed_multinode_accounts(directory: &tempfile::TempDir, count: usize) {
+    let mut connection = rusqlite::Connection::open(directory.path().join("control.sqlite3"))
+        .expect("open fixture database");
+    let transaction = connection.transaction().expect("begin fixture transaction");
+    {
+        let mut account_insert = transaction
+            .prepare("INSERT INTO accounts(id,username,display_name,password_hash,state,must_change_password,created_at_ms,updated_at_ms,last_login_at_ms,data_root,disabled_at_ms,role_id) VALUES(?1,?1,?1,'fixture-hash','active',0,?2,?2,NULL,?3,NULL,'user')")
+            .expect("prepare fixture account insert");
+        let mut placement_insert = transaction
+            .prepare("INSERT INTO account_placement(account_id,node_id,generation,state,updated_at_ms) VALUES(?1,?2,1,'ready',?3)")
+            .expect("prepare fixture placement insert");
+        let now = eggui_control::now_ms();
+        for index in 0..count {
+            let account_id = format!("fixture-{index:05}");
+            let root = format!("/fixture/accounts/{account_id}");
+            account_insert
+                .execute(rusqlite::params![account_id, now, root])
+                .expect("insert fixture account");
+            let node_id = if index % 2 == 0 { "node-a" } else { "node-b" };
+            placement_insert
+                .execute(rusqlite::params![account_id, node_id, now])
+                .expect("insert interleaved fixture placement");
+        }
+    }
+    transaction.commit().expect("commit fixture rows");
 }
 
 fn work_item(id: &str, account_id: &str, node_id: &str, due_at_ms: i64) -> WorkItem {
@@ -297,6 +325,248 @@ async fn worker_fleet_refuses_work_placed_on_another_node() {
         0,
         "no handler opened the remote account"
     );
+}
+
+#[tokio::test]
+async fn schedule_projection_rotates_bounded_account_pages_across_nodes() {
+    let (control, _directory) = test_control().await;
+    register_node(control.clone(), "node-a").await;
+    register_node(control.clone(), "node-b").await;
+    for (account_id, node_id) in [
+        ("account-a", "node-a"),
+        ("account-b", "node-b"),
+        ("account-c", "node-a"),
+        ("account-d", "node-b"),
+    ] {
+        place_account(&control, account_id, node_id).await;
+    }
+
+    let kinds = vec![KIND_TASKS.to_owned()];
+    let mut cursor = None;
+    for _ in 0..4 {
+        assert_eq!(
+            reconcile_due_schedules_page(
+                &control,
+                "schedule-rotator",
+                &kinds,
+                eggui_control::now_ms(),
+                1,
+                &mut cursor,
+            )
+            .await
+            .unwrap(),
+            1,
+            "each bounded account page projects its due task"
+        );
+    }
+    assert!(cursor.is_none(), "the bounded account rotation wraps");
+    let items = control
+        .list_work_items(&WorkItemFilter {
+            node_id: None,
+            kind: Some(KIND_TASKS.to_owned()),
+            account_id: None,
+            state: None,
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(items.len(), 4);
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| (item.account_id.as_str(), item.node_id.as_str()))
+            .collect::<HashSet<_>>(),
+        [
+            ("account-a", "node-a"),
+            ("account-b", "node-b"),
+            ("account-c", "node-a"),
+            ("account-d", "node-b"),
+        ]
+        .into_iter()
+        .collect()
+    );
+}
+
+#[tokio::test]
+async fn schedule_projection_retries_every_failed_page_stage_without_overwriting_work() {
+    for failure in [
+        ScheduleProjectionStage::AccountPage,
+        ScheduleProjectionStage::AccountSelection,
+        ScheduleProjectionStage::ScheduleSeed,
+        ScheduleProjectionStage::DueScheduleClaim,
+        ScheduleProjectionStage::PlacementRead,
+        ScheduleProjectionStage::ExistingWorkRead,
+        ScheduleProjectionStage::Enqueue,
+    ] {
+        let (control, _directory) = test_control().await;
+        register_node(control.clone(), "node-a").await;
+        place_account(&control, "account-a", "node-a").await;
+        place_account(&control, "account-b", "node-a").await;
+        let first_account = control.list_accounts_page(1, None).await.unwrap().items[0]
+            .id
+            .clone();
+        let kinds = vec![KIND_TASKS.to_owned()];
+        let now = eggui_control::now_ms();
+        let mut cursor = None;
+        let mut injected = false;
+        let error = reconcile_due_schedules_page_hook(
+            &control,
+            "schedule-retry",
+            &kinds,
+            now,
+            1,
+            &mut cursor,
+            |stage| {
+                if stage == failure && !injected {
+                    injected = true;
+                    Err(ControlError("injected schedule-stage failure".into()))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(injected, "the {failure:?} failure was injected");
+        assert_eq!(error.to_string(), "injected schedule-stage failure");
+        assert!(cursor.is_none(), "{failure:?} must not advance the cursor");
+
+        assert_eq!(
+            reconcile_due_schedules_page(&control, "schedule-retry", &kinds, now, 1, &mut cursor,)
+                .await
+                .unwrap(),
+            1,
+            "the following tick retries the original account page"
+        );
+        assert!(
+            cursor.is_some(),
+            "success commits the staged account cursor"
+        );
+        let filter = WorkItemFilter {
+            node_id: Some("node-a".into()),
+            kind: Some(KIND_TASKS.to_owned()),
+            account_id: Some(first_account),
+            state: None,
+            limit: None,
+        };
+        let before = control.list_work_items(&filter).await.unwrap();
+        assert_eq!(before.len(), 1, "the retry produces one stable work item");
+        let original_updated_at = before[0].updated_at_ms;
+        let mut replay_cursor = None;
+        let _ = reconcile_due_schedules_page(
+            &control,
+            "schedule-retry",
+            &kinds,
+            now + 1,
+            1,
+            &mut replay_cursor,
+        )
+        .await
+        .unwrap();
+        let after = control.list_work_items(&filter).await.unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].updated_at_ms, original_updated_at);
+    }
+}
+
+#[tokio::test]
+async fn schedule_projection_2000_and_10000_multinode_fixture_observations() {
+    for count in [2_000usize, 10_000] {
+        let setup_started = Instant::now();
+        let (control, directory) = test_control().await;
+        register_node(control.clone(), "node-a").await;
+        register_node(control.clone(), "node-b").await;
+        seed_multinode_accounts(&directory, count);
+        let setup_ms = setup_started.elapsed().as_millis();
+
+        let projection_started = Instant::now();
+        let mut stage_calls = [0usize; 7];
+        let mut total_projected = 0usize;
+        let mut cursor = None;
+        loop {
+            total_projected += reconcile_due_schedules_page_hook(
+                &control,
+                "schedule-scale-projector",
+                &[KIND_TASKS.to_owned()],
+                eggui_control::now_ms(),
+                256,
+                &mut cursor,
+                |stage| {
+                    let index = match stage {
+                        ScheduleProjectionStage::AccountPage => 0,
+                        ScheduleProjectionStage::AccountSelection => 1,
+                        ScheduleProjectionStage::ScheduleSeed => 2,
+                        ScheduleProjectionStage::DueScheduleClaim => 3,
+                        ScheduleProjectionStage::PlacementRead => 4,
+                        ScheduleProjectionStage::ExistingWorkRead => 5,
+                        ScheduleProjectionStage::Enqueue => 6,
+                    };
+                    stage_calls[index] += 1;
+                    Ok(())
+                },
+            )
+            .await
+            .expect("reconcile one bounded account page");
+            if cursor.is_none() {
+                break;
+            }
+        }
+        let projection_ms = projection_started.elapsed().as_millis();
+        let pages = count.div_ceil(256);
+        assert_eq!(stage_calls, [pages; 7]);
+        assert_eq!(total_projected, count);
+        assert!(
+            cursor.is_none(),
+            "the account rotation wraps after full coverage"
+        );
+
+        let items = control
+            .list_work_items(&WorkItemFilter {
+                node_id: None,
+                kind: Some(KIND_TASKS.to_owned()),
+                account_id: None,
+                state: None,
+                limit: None,
+            })
+            .await
+            .expect("read fixture work coverage");
+        let coverage: HashSet<_> = items.iter().map(|item| item.account_id.as_str()).collect();
+        assert_eq!(items.len(), count);
+        assert_eq!(
+            coverage.len(),
+            count,
+            "every account has one projected task"
+        );
+        assert!(items.iter().all(|item| {
+            let index = item
+                .account_id
+                .strip_prefix("fixture-")
+                .and_then(|value| value.parse::<usize>().ok());
+            index.is_some_and(|index| {
+                item.node_id == if index % 2 == 0 { "node-a" } else { "node-b" }
+            })
+        }));
+        let account_read_calls = stage_calls[0] + stage_calls[1];
+        let placement_read_calls = stage_calls[4];
+        let work_queue_calls = stage_calls[5] + stage_calls[6];
+        let schedule_seed_calls = stage_calls[2];
+        let schedule_claim_calls = stage_calls[3];
+        let observed_control_calls: usize = stage_calls.iter().sum();
+        eprintln!(
+            "fixture_observation schedule accounts={count} nodes=2 page_limit=256 coverage={}/{} account_pages={} account_read_calls={} placement_read_calls={} work_queue_calls={} schedule_seed_calls={} schedule_claim_calls={} observed_control_calls={} setup_ms={} projection_ms={} (fixture observation, not an SLO)",
+            coverage.len(),
+            count,
+            pages,
+            account_read_calls,
+            placement_read_calls,
+            work_queue_calls,
+            schedule_seed_calls,
+            schedule_claim_calls,
+            observed_control_calls,
+            setup_ms,
+            projection_ms,
+        );
+    }
 }
 
 #[tokio::test]

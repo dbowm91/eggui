@@ -4,6 +4,7 @@ use eggui_control::ControlStore;
 use eggui_store::Store;
 
 use crate::blob::{BlobStore, object_key};
+use crate::blob_ops::cache::BlobReadCache;
 
 /// Result of an object/metadata deletion attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +77,7 @@ pub async fn delete_object(
     control: &ControlStore,
     account_id: &str,
     sha256: &str,
+    cache: &BlobReadCache,
 ) -> Result<DeleteObjectReport, String> {
     // Keep the control read as the first check so an unreadable catalogue
     // refuses deletion before any object is removed.
@@ -95,7 +97,14 @@ pub async fn delete_object(
     }
     let key = object_key(account_id, sha256);
     let object_deleted = match store.delete(&key).await {
-        Ok(deleted) => deleted,
+        Ok(deleted) => {
+            // H033: the cached bytes are stale after a successful delete
+            // attempt, whether or not the object still existed. The short
+            // cache lock is taken after the backend call returns, never while
+            // backend I/O is in flight.
+            cache.remove(account_id, sha256).await;
+            deleted
+        }
         Err(error) => {
             return Ok(DeleteObjectReport {
                 object_deleted: false,

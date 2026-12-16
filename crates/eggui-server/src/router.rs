@@ -110,6 +110,10 @@ pub struct RouterState {
     /// `Configured` adds `x-eggui-router-token`; `Invalid` refuses forwarding
     /// with `router_token_unavailable` instead of silently dropping the token.
     pub router_token: crate::auth::RouterTokenConfig,
+    /// The app-shell CSP computed from the same plugin, widget and preview
+    /// configuration the node uses. Router static responses and node static
+    /// responses therefore share one policy for the same startup configuration.
+    pub csp: Arc<str>,
     /// How long a placement lookup is cached.
     pub placement_ttl_ms: i64,
     /// How long a node may stay silent before it is treated as gone.
@@ -132,9 +136,16 @@ impl RouterState {
             host_allowlist,
             shared_limits,
             router_token: crate::auth::RouterTokenConfig::from_env(),
+            csp: crate::plugins::BASE_APP_CSP.into(),
             placement_ttl_ms: PLACEMENT_CACHE_TTL_MS,
             heartbeat_grace_ms: NODE_HEARTBEAT_GRACE_MS,
         }
+    }
+
+    /// Supply the startup-computed app CSP (plugin/widget/preview origins).
+    pub fn with_csp(mut self, csp: impl Into<Arc<str>>) -> Self {
+        self.csp = csp.into();
+        self
     }
 }
 
@@ -252,6 +263,61 @@ pub fn router(state: RouterState) -> Router {
         .with_state(inner)
 }
 
+/// Opt-in loopback diagnostics listener for the router process's bounded
+/// metrics registry. Unset disables the listener; a non-loopback bind is
+/// refused at startup and never exposed through the public listener.
+pub const ROUTER_METRICS_ADDR_ENV: &str = "EGGUI_ROUTER_METRICS_ADDR";
+
+pub(crate) fn parse_router_metrics_addr(
+    value: Option<&str>,
+) -> Result<Option<SocketAddr>, &'static str> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let address = value
+        .parse::<SocketAddr>()
+        .map_err(|_| "router metrics address must be an IP socket address")?;
+    if address.port() == 0 {
+        return Err("router metrics port must not be zero");
+    }
+    if !address.ip().is_loopback() {
+        return Err("router metrics listener must bind to loopback");
+    }
+    Ok(Some(address))
+}
+
+/// Serve the same bounded, identifier-free metrics text on the opt-in
+/// loopback diagnostics listener. It opens no account database.
+pub(crate) async fn start_router_metrics_listener(
+    address: SocketAddr,
+) -> Result<tokio::task::JoinHandle<()>, std::io::Error> {
+    if !address.ip().is_loopback() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "router metrics listener must bind to loopback",
+        ));
+    }
+    let listener = tokio::net::TcpListener::bind(address).await?;
+    let app = Router::new().route("/metrics", get(router_metrics));
+    Ok(tokio::spawn(async move {
+        if let Err(error) = axum::serve(listener, app).await {
+            tracing::warn!(error = %error, "router metrics listener stopped");
+        }
+    }))
+}
+
+async fn router_metrics() -> Response {
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        eggui_core::metrics::global().render(),
+    )
+        .into_response()
+}
+
 async fn health() -> Json<Value> {
     Json(json!({"status": "ok", "role": "router"}))
 }
@@ -327,6 +393,7 @@ async fn proxy_request(
             request.uri(),
             request.headers(),
             &effective.scheme,
+            inner.state.csp.as_ref(),
         );
     }
 
@@ -345,12 +412,14 @@ async fn proxy_request(
         request.headers(),
         &inner.state.hosting_config,
     );
-    if peer.0.is_some()
-        && let Err(refusal) = inner
-            .state
-            .shared_limits
-            .check_address_request(effective.client_addr)
-            .await
+    // Charge every forwarded API request, including one with no resolved
+    // transport peer. Missing peer resolves to the fixed unspecified sentinel
+    // in effective_request, so it is one bounded bucket and never a skip.
+    if let Err(refusal) = inner
+        .state
+        .shared_limits
+        .check_address_request(effective.client_addr)
+        .await
     {
         return rate_limited_response(refusal.retry_after_seconds);
     }
@@ -774,6 +843,14 @@ mod tests {
         limits: Option<crate::rate_limit::Limits>,
         configure: impl FnOnce(&mut RouterState),
     ) -> TestContext {
+        context_with_bind("127.0.0.1:0".parse().unwrap(), limits, configure).await
+    }
+
+    async fn context_with_bind(
+        bind: SocketAddr,
+        limits: Option<crate::rate_limit::Limits>,
+        configure: impl FnOnce(&mut RouterState),
+    ) -> TestContext {
         let directory = tempfile::tempdir().expect("create temporary data directory");
         let control = Arc::new(
             ControlStore::open(directory.path().join("control.sqlite3"))
@@ -781,7 +858,7 @@ mod tests {
                 .expect("open control store"),
         );
         let config = Arc::new(crate::hosting::PublicConfig {
-            bind: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+            bind,
             public_url: None,
             trust_proxy: None,
         });
@@ -1155,6 +1232,68 @@ mod tests {
         serde_json::from_slice(&body).expect("decode response JSON")
     }
 
+    #[test]
+    fn router_metrics_address_is_opt_in_and_loopback_only() {
+        assert_eq!(parse_router_metrics_addr(None), Ok(None));
+        assert_eq!(parse_router_metrics_addr(Some("")), Ok(None));
+        assert_eq!(parse_router_metrics_addr(Some("  ")), Ok(None));
+        assert_eq!(
+            parse_router_metrics_addr(Some("127.0.0.1:9090")),
+            Ok(Some("127.0.0.1:9090".parse().unwrap()))
+        );
+        assert_eq!(
+            parse_router_metrics_addr(Some("[::1]:9090")),
+            Ok(Some("[::1]:9090".parse().unwrap()))
+        );
+        for refused in [
+            "0.0.0.0:9090",
+            "192.0.2.1:9090",
+            "[::]:9090",
+            "127.0.0.1:0",
+            "localhost:9090",
+            "not-an-address",
+        ] {
+            assert!(
+                parse_router_metrics_addr(Some(refused)).is_err(),
+                "{refused} must be refused"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn router_metrics_listener_refuses_non_loopback_and_serves_identifier_free_text() {
+        let refused: SocketAddr = "0.0.0.0:9090".parse().unwrap();
+        let error = start_router_metrics_listener(refused).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = probe.local_addr().unwrap();
+        drop(probe);
+        let handle = start_router_metrics_listener(address).await.unwrap();
+        let response = reqwest::Client::new()
+            .get(format!("http://{address}/metrics"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert!(
+            response.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/plain; version=0.0.4")
+        );
+        let text = response.text().await.unwrap();
+        assert!(text.contains("# HELP eggui_control_ops_total"));
+        assert!(text.contains("eight closed instrumented families"));
+        for identifier in ["account-1", "session-1", "alice", "token-a", "127.0.0.1"] {
+            assert!(
+                !text.contains(identifier),
+                "the router metrics exposed {identifier}"
+            );
+        }
+        handle.abort();
+    }
+
     #[tokio::test]
     async fn protected_path_without_a_session_is_unauthorized() {
         let context = context().await;
@@ -1186,6 +1325,7 @@ mod tests {
                 &uri,
                 &HeaderMap::new(),
                 "http",
+                crate::plugins::BASE_APP_CSP,
             );
             let actual = context
                 .app
@@ -1808,6 +1948,170 @@ mod tests {
             bucket_tokens_milli(&context.directory, "account:account-a"),
             9_000,
             "the second request was refused before the node charged the account",
+        );
+    }
+
+    #[tokio::test]
+    async fn production_router_resolves_the_connection_peer_for_charge_and_forwarding() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bind = listener.local_addr().unwrap();
+        let limits = test_limits(10, 1);
+        let context = context_with_bind(bind, Some(limits), |_| {}).await;
+        add_account(&context.control, "account-a", "alice").await;
+        add_session(&context.control, "account-a", "token-a").await;
+        let (fake, mut captured) = fake_capture_app();
+        let endpoint = start_fake_node(fake).await;
+        add_node(
+            &context.control,
+            "node-a",
+            endpoint,
+            eggui_control::now_ms(),
+            8,
+            0,
+            8,
+            0,
+        )
+        .await;
+        place(&context.control, "account-a", "node-a").await;
+        let runtime = eggserve_server::config::RuntimeConfig::builder()
+            .bind(bind)
+            .build()
+            .unwrap();
+        let server = eggserve_server::Server::builder()
+            .runtime(runtime)
+            .from_listener(listener)
+            .build()
+            .unwrap();
+        let handle = server
+            .start_with_service(eggserve_server::tower::TowerToEggserve::new(
+                crate::AxumService(context.app.clone()),
+            ))
+            .await
+            .unwrap();
+        let client = reqwest::Client::new();
+        let response = client
+            .get(format!("http://{bind}/api/v1/auth/me"))
+            .header(
+                header::COOKIE,
+                format!("{}={}", crate::auth::SESSION_COOKIE, "token-a"),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let received = captured
+            .recv()
+            .await
+            .expect("the router forwarded the request");
+        let bind_host = bind.to_string();
+        assert_eq!(received.forwarded_for.as_deref(), Some("127.0.0.1"));
+        assert_eq!(received.forwarded_proto.as_deref(), Some("http"));
+        assert_eq!(received.forwarded_host.as_deref(), Some(bind_host.as_str()));
+        assert_tokens_near(
+            bucket_tokens_milli(&context.directory, "address:127.0.0.1"),
+            0,
+            "the production transport peer must consume the single address token",
+        );
+        assert_eq!(
+            bucket_tokens_milli(&context.directory, "address:0.0.0.0"),
+            None,
+            "the resolved transport peer must not fall back to the sentinel"
+        );
+        let refused = client
+            .get(format!("http://{bind}/api/v1/auth/me"))
+            .header(
+                header::COOKIE,
+                format!("{}={}", crate::auth::SESSION_COOKIE, "token-a"),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        let body: Value = refused.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "rate_limited");
+        handle.shutdown();
+        handle.wait().await;
+    }
+
+    #[tokio::test]
+    async fn missing_transport_peer_uses_the_fixed_sentinel_and_ignores_forwarded_values() {
+        let limits = test_limits(10, 1);
+        let context = context_with(Some(limits), |state| {
+            let config = Arc::new(crate::hosting::PublicConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                public_url: None,
+                trust_proxy: Some("127.0.0.1:0".parse().unwrap()),
+            });
+            state.host_allowlist =
+                Arc::new(crate::hosting::HostOriginAllowlist::from_config(&config).unwrap());
+            state.hosting_config = config;
+        })
+        .await;
+        add_account(&context.control, "account-a", "alice").await;
+        add_session(&context.control, "account-a", "token-a").await;
+        let (fake, mut captured) = fake_capture_app();
+        let endpoint = start_fake_node(fake).await;
+        add_node(
+            &context.control,
+            "node-a",
+            endpoint,
+            eggui_control::now_ms(),
+            8,
+            0,
+            8,
+            0,
+        )
+        .await;
+        place(&context.control, "account-a", "node-a").await;
+        let mut first = request(
+            Method::GET,
+            "/api/v1/auth/me",
+            Some("token-a"),
+            Body::empty(),
+        );
+        first
+            .headers_mut()
+            .insert("x-forwarded-for", HeaderValue::from_static("198.51.100.7"));
+        first
+            .headers_mut()
+            .insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        first.headers_mut().insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("spoofed.example"),
+        );
+        let response = context.app.clone().oneshot(first).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let received = captured
+            .recv()
+            .await
+            .expect("the router forwarded the request");
+        assert_eq!(received.forwarded_for.as_deref(), Some("0.0.0.0"));
+        assert_eq!(received.forwarded_proto.as_deref(), Some("http"));
+        assert_eq!(received.forwarded_host.as_deref(), Some("127.0.0.1:0"));
+        assert_tokens_near(
+            bucket_tokens_milli(&context.directory, "address:0.0.0.0"),
+            0,
+            "a missing peer must charge the fixed sentinel bucket once",
+        );
+        assert_eq!(
+            bucket_tokens_milli(&context.directory, "address:198.51.100.7"),
+            None,
+            "a header address must not be trusted when the peer is missing"
+        );
+        let mut second = request(
+            Method::GET,
+            "/api/v1/auth/me",
+            Some("token-a"),
+            Body::empty(),
+        );
+        second
+            .headers_mut()
+            .insert("x-forwarded-for", HeaderValue::from_static("198.51.100.7"));
+        let refused = context.app.oneshot(second).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response_json(refused).await["error"]["code"],
+            "rate_limited"
         );
     }
 

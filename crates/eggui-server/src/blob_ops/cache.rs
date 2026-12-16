@@ -201,6 +201,14 @@ impl BlobReadCache {
 
     /// Remove every cached object belonging to one account.
     pub async fn remove_account(&self, account_id: &str) -> usize {
+        self.remove_account_now(account_id)
+    }
+
+    /// Remove every cached object belonging to one account without awaiting.
+    ///
+    /// The registry's synchronous close/eviction hooks call this; it takes
+    /// only the short cache lock and performs no backend I/O.
+    pub fn remove_account_now(&self, account_id: &str) -> usize {
         let mut state = self.lock();
         let keys = state
             .entries

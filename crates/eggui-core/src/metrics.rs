@@ -620,6 +620,10 @@ impl<L: Label> HistogramVec<L> {
     }
 }
 
+/// The counted scope of `eggui_control_ops_total`: the eight closed,
+/// instrumented ControlStore operation families, not every control method.
+pub const CONTROL_OPS_SCOPE: &str = "eight_closed_families";
+
 /// The process-wide metric families named by H006 section 5. The names and
 /// label sets are frozen: later plans reference them and must not rename them.
 pub struct Metrics {
@@ -728,7 +732,7 @@ impl Metrics {
             ),
             control_ops_total: CounterVec::new(
                 "eggui_control_ops_total",
-                "ControlStore calls by operation kind.",
+                "ControlStore calls in the eight closed instrumented families (account_read, session_lookup, session_touch, permissions_read, rate_charge, node_read, placement_read, work_queue); excludes other control methods.",
                 "op",
             ),
             store_busy_total: Counter::new(
@@ -992,6 +996,10 @@ mod tests {
         let metrics = Metrics::new();
         let text = metrics.render();
         assert_eq!(metrics.families().len(), 20);
+        assert!(text.contains(
+            "# HELP eggui_control_ops_total ControlStore calls in the eight closed instrumented families"
+        ));
+        assert!(text.contains("excludes other control methods"));
         for family in metrics.families() {
             assert!(
                 text.contains(&format!("# HELP {} ", family.name)),

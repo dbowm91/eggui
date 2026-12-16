@@ -364,9 +364,15 @@ async fn blob_ops_gc_deletes_only_unreferenced_objects() {
         .await
         .expect("attach file to page");
 
-    let referenced_report = gc::delete_object(&store, &control, account_id, &referenced_hash)
-        .await
-        .expect("referenced GC report");
+    let referenced_report = gc::delete_object(
+        &store,
+        &control,
+        account_id,
+        &referenced_hash,
+        &crate::blob_ops::cache::BlobReadCache::default(),
+    )
+    .await
+    .expect("referenced GC report");
     assert!(!referenced_report.object_deleted);
     assert!(!referenced_report.row_deleted);
     assert!(referenced_report.skipped_referenced);
@@ -396,9 +402,15 @@ async fn blob_ops_gc_deletes_only_unreferenced_objects() {
     )
     .await;
 
-    let report = gc::delete_object(&store, &control, account_id, &unreferenced_hash)
-        .await
-        .expect("unreferenced GC report");
+    let report = gc::delete_object(
+        &store,
+        &control,
+        account_id,
+        &unreferenced_hash,
+        &crate::blob_ops::cache::BlobReadCache::default(),
+    )
+    .await
+    .expect("unreferenced GC report");
     assert!(report.object_deleted);
     assert!(report.row_deleted);
     assert!(!report.skipped_referenced);
@@ -1326,9 +1338,15 @@ async fn blob_ops_attachment_gc_keeps_object_while_attachment_row_shares_hash() 
             .await
             .expect("register shared attachment");
     }
-    let report = gc::delete_object(&store, &control, account_id, &hash)
-        .await
-        .expect("gc report");
+    let report = gc::delete_object(
+        &store,
+        &control,
+        account_id,
+        &hash,
+        &crate::blob_ops::cache::BlobReadCache::default(),
+    )
+    .await
+    .expect("gc report");
     assert!(
         report.skipped_referenced,
         "GC deleted an object still named by attachment rows: {report:?}"
@@ -1816,4 +1834,651 @@ async fn blob_ops_attachment_cache_never_stores_hash_mismatch() {
         .expect("read after repair");
     assert_eq!(bytes, b"good bytes");
     assert_eq!(counting.gets(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// H033 corrective gates: canonical barrier root, staged sync, guard, cache.
+// ---------------------------------------------------------------------------
+
+async fn h033_hosted_state(
+    cache: Arc<crate::blob_ops::cache::BlobReadCache>,
+) -> (
+    tempfile::TempDir,
+    crate::AppState,
+    Arc<crate::accounts::AccountRegistry>,
+) {
+    let directory = tempfile::tempdir().expect("hosted state directory");
+    let base = directory.path().to_path_buf();
+    let control = Arc::new(
+        ControlStore::open_sync(base.join("control.sqlite3")).expect("open hosted control"),
+    );
+    let account_id = "tenant-a";
+    let now = eggui_control::now_ms();
+    control
+        .insert_account(&eggui_control::Account {
+            id: account_id.to_owned(),
+            username: "tenant-a@example.test".to_owned(),
+            display_name: account_id.to_owned(),
+            password_hash: "test-hash".to_owned(),
+            role: "admin".to_owned(),
+            role_id: "admin".to_owned(),
+            state: "active".to_owned(),
+            data_root: base
+                .join("accounts")
+                .join(account_id)
+                .to_string_lossy()
+                .into_owned(),
+            disabled_at_ms: None,
+            must_change_password: false,
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_login_at_ms: None,
+        })
+        .await
+        .expect("insert hosted account");
+    let registry = Arc::new(crate::accounts::AccountRegistry::new_with_limit_and_cache(
+        control.clone(),
+        base,
+        4,
+        cache,
+    ));
+    let runtime = registry
+        .runtime(account_id)
+        .await
+        .expect("open hosted runtime");
+    let mut state = crate::AppState::with_control(
+        "127.0.0.1:1",
+        runtime.providers.clone(),
+        runtime.store.clone(),
+        control,
+    );
+    state.account_id = account_id.to_owned();
+    state.attachments = runtime.attachments.clone();
+    state.auth.accounts = Some(registry.clone());
+    (directory, state, registry)
+}
+
+fn h033_staged_upload(
+    directory: &Path,
+    bytes: &[u8],
+) -> (crate::upload_staging::StagedUpload, crate::AttachmentRecord) {
+    let path = directory.join(format!("staged-{}.bin", uuid::Uuid::new_v4()));
+    std::fs::write(&path, bytes).expect("write staged bytes");
+    let sha256 = sha256_hex(bytes);
+    let staged = crate::upload_staging::StagedUpload::for_test(path, bytes.len(), sha256.clone())
+        .expect("wrap staged upload");
+    let record = crate::AttachmentRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        name: "staged.txt".to_owned(),
+        media_type: "text/plain".to_owned(),
+        bytes: bytes.len(),
+        sha256,
+        kind: Some(crate::StoredKind::Text),
+    };
+    (staged, record)
+}
+
+#[tokio::test]
+async fn h033_barrier_root_is_node_wide_for_hosted_and_single_owner() {
+    let cache = Arc::new(crate::blob_ops::cache::BlobReadCache::default());
+    let (_directory, state, registry) = h033_hosted_state(cache).await;
+    let base = registry.data_dir().to_path_buf();
+    let account_root = state
+        .store
+        .path()
+        .parent()
+        .expect("account content root")
+        .to_path_buf();
+    assert_eq!(state.attachment_barrier_root(), base);
+    assert_eq!(account_root, base.join("accounts").join("tenant-a"));
+    assert_ne!(
+        state.attachment_barrier_root(),
+        account_root,
+        "the hosted barrier must not be the per-account content root"
+    );
+
+    let single = tempfile::tempdir().expect("single owner directory");
+    let root = single.path().join("data");
+    let store = eggui_store::Store::open(root.join("eggui.sqlite3"))
+        .await
+        .expect("open single owner store");
+    assert_eq!(
+        crate::local_ops::attachment_barrier_root(None, &store),
+        root,
+        "the single-owner barrier stays the data directory"
+    );
+}
+
+#[tokio::test]
+async fn h033_persist_staged_syncs_object_and_metadata_before_rename() {
+    let directory = tempfile::tempdir().expect("publication directory");
+    let attachments = directory.path().join("attachments");
+    let store = crate::AttachmentStore::new(attachments.clone());
+    let bytes = b"durable staged publish bytes";
+    let (staged, record) = h033_staged_upload(directory.path(), bytes);
+    let object = attachments.join(format!("{}.blob", record.id));
+    let metadata = attachments.join(format!("{}.json", record.id));
+    let events = Arc::new(std::sync::Mutex::new(Vec::<(String, bool, bool)>::new()));
+    let hook_events = events.clone();
+    let hook_object = object.clone();
+    let hook_metadata = metadata.clone();
+    let hooked = store
+        .clone()
+        .with_staged_sync_hook(Arc::new(move |path, stage| {
+            let _ = path;
+            hook_events.lock().expect("events lock").push((
+                stage.to_owned(),
+                hook_object.exists(),
+                hook_metadata.exists(),
+            ));
+            Ok(())
+        }));
+    hooked
+        .persist_staged(&record, &staged)
+        .await
+        .expect("staged publication succeeds");
+    let recorded = events.lock().expect("events lock").clone();
+    let stages = recorded
+        .iter()
+        .map(|event| event.0.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(stages, vec!["object", "metadata"]);
+    assert!(
+        !recorded[0].1 && !recorded[0].2,
+        "the object sync must run before either rename"
+    );
+    assert!(
+        !recorded[1].2,
+        "the metadata sync must run before the metadata rename"
+    );
+    assert!(object.is_file());
+    assert!(metadata.is_file());
+    assert_eq!(std::fs::read(&object).expect("read object"), bytes);
+}
+
+#[tokio::test]
+async fn h033_sync_failure_prevents_upload_publication_and_rows() {
+    let directory = tempfile::tempdir().expect("publication directory");
+    let providers =
+        eggui_integrations::ProviderManager::open(directory.path().join("providers.toml"))
+            .await
+            .expect("open providers");
+    let store = eggui_store::Store::open(directory.path().join("eggui.sqlite3"))
+        .await
+        .expect("open content store");
+    let mut state = crate::AppState::new("127.0.0.1:1", providers, store);
+    let bytes = b"injected staged sync failure";
+    let sha256 = sha256_hex(bytes);
+    state.attachments = state
+        .attachments
+        .clone()
+        .with_staged_sync_hook(Arc::new(|_, stage| {
+            if stage == "metadata" {
+                Err(std::io::Error::other("injected metadata sync failure"))
+            } else {
+                Ok(())
+            }
+        }));
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        "x-eggui-filename",
+        axum::http::HeaderValue::from_static("fail.txt"),
+    );
+    headers.insert(
+        "content-type",
+        axum::http::HeaderValue::from_static("text/plain"),
+    );
+    let response = crate::upload_attachment(
+        state.clone(),
+        headers,
+        axum::body::Body::from(bytes.to_vec()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        state.store.attachment_count_by_sha(sha256).await.unwrap(),
+        0,
+        "a sync failure must not write a content row"
+    );
+    let attachments = directory.path().join("attachments");
+    if let Ok(entries) = std::fs::read_dir(&attachments) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.ends_with(".blob") && !name.ends_with(".json") && !name.contains(".tmp"),
+                "a failed publication left {name} behind"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn h033_hosted_upload_and_delete_of_same_sha_serialize_on_canonical_barrier() {
+    let cache = Arc::new(crate::blob_ops::cache::BlobReadCache::default());
+    let (_directory, state, _registry) = h033_hosted_state(cache).await;
+    let bytes = b"hosted same sha race bytes";
+    let record = h020_put_registered(&state, bytes).await;
+    let root = state.attachment_barrier_root();
+    let held = crate::local_ops::lock_attachments(&root, false).expect("hold canonical barrier");
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        "x-eggui-filename",
+        axum::http::HeaderValue::from_static("race.txt"),
+    );
+    headers.insert(
+        "content-type",
+        axum::http::HeaderValue::from_static("text/plain"),
+    );
+    let upload_state = state.clone();
+    let upload = tokio::spawn(async move {
+        crate::upload_attachment(
+            upload_state,
+            headers,
+            axum::body::Body::from(bytes.to_vec()),
+        )
+        .await
+    });
+    let delete_state = state.clone();
+    let id = record.id.clone();
+    let delete = tokio::spawn(async move {
+        crate::delete_attachment(delete_state, axum::extract::Path(id)).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    assert!(
+        !upload.is_finished(),
+        "upload publication must wait for the canonical barrier"
+    );
+    assert!(
+        !delete.is_finished(),
+        "delete must wait for the canonical barrier"
+    );
+    drop(held);
+    let upload_response = upload.await.expect("upload task joins");
+    let delete_response = delete.await.expect("delete task joins");
+    assert_eq!(upload_response.status(), StatusCode::CREATED);
+    assert_eq!(delete_response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        state
+            .store
+            .attachment_count_by_sha(record.sha256.clone())
+            .await
+            .unwrap(),
+        1,
+        "same-SHA upload and delete must leave one valid content row"
+    );
+    assert!(
+        state
+            .store
+            .attachment_meta(record.id.clone())
+            .await
+            .unwrap()
+            .is_none(),
+        "the deleted attachment row must be gone"
+    );
+    assert_eq!(
+        h020_local_blob_files(&state.attachments.directory),
+        1,
+        "the surviving content row must keep exactly one local object"
+    );
+}
+
+async fn h033_insert_local_account(control: &ControlStore, data_root: &Path) {
+    let now = eggui_control::now_ms();
+    control
+        .insert_account(&eggui_control::Account {
+            id: "local".to_owned(),
+            username: "local@example.test".to_owned(),
+            display_name: "local".to_owned(),
+            password_hash: "test-hash".to_owned(),
+            role: "admin".to_owned(),
+            role_id: "admin".to_owned(),
+            state: "active".to_owned(),
+            data_root: data_root.to_string_lossy().into_owned(),
+            disabled_at_ms: None,
+            must_change_password: false,
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_login_at_ms: None,
+        })
+        .await
+        .expect("insert local control account");
+}
+
+async fn h033_wait_until_clean(
+    state: &crate::AppState,
+    bucket: &dyn BlobStore,
+    key: &str,
+    sha256: &str,
+) {
+    for _ in 0..600 {
+        let object_gone = bucket.get(key).await.is_err();
+        let row_gone = state
+            .auth
+            .control
+            .attachment_object("local", sha256)
+            .await
+            .unwrap()
+            .is_none();
+        if object_gone && row_gone {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn h033_cancelled_upload_cleans_unregistered_object_and_control_row() {
+    let directory = tempfile::tempdir().expect("state directory");
+    let bucket = h020_local_bucket_store(directory.path()).await;
+    let store: Arc<dyn BlobStore> = bucket.clone();
+    let cache = Arc::new(crate::blob_ops::cache::BlobReadCache::default());
+    let (_state_directory, state) = h020_bucket_state_with_cache(Some(store), cache).await;
+    let bytes = b"cancelled publication bytes";
+    let hash = sha256_hex(bytes);
+    let key = object_key("local", &hash);
+    let root = state.attachment_barrier_root();
+    let held = crate::local_ops::lock_attachments(&root, false).expect("hold canonical barrier");
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        "x-eggui-filename",
+        axum::http::HeaderValue::from_static("cancel.txt"),
+    );
+    headers.insert(
+        "content-type",
+        axum::http::HeaderValue::from_static("text/plain"),
+    );
+    let upload_state = state.clone();
+    let upload = tokio::spawn(async move {
+        crate::upload_attachment(
+            upload_state,
+            headers,
+            axum::body::Body::from(bytes.to_vec()),
+        )
+        .await
+    });
+    let mut written = false;
+    for _ in 0..200 {
+        if bucket.get(&key).await.is_ok() {
+            written = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(written, "the object is written before the barrier");
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    upload.abort();
+    let _ = upload.await;
+    drop(held);
+    h033_wait_until_clean(&state, bucket.as_ref(), &key, &hash).await;
+    assert!(
+        matches!(bucket.get(&key).await, Err(BlobError::NotFound(_))),
+        "a cancelled upload left an un-catalogued bucket object"
+    );
+    assert!(
+        state
+            .auth
+            .control
+            .attachment_object("local", &hash)
+            .await
+            .unwrap()
+            .is_none(),
+        "a cancelled upload left an attachment_objects row"
+    );
+    assert_eq!(state.store.attachment_count_by_sha(hash).await.unwrap(), 0);
+}
+
+/// H033 live gate: a cancelled upload against the local MinIO endpoint removes
+/// the object and its control row through the drop-spawned publication cleanup.
+#[tokio::test]
+async fn h033_live_minio_cancelled_upload_cleans_unregistered_object() {
+    let Some(bucket) = live_bucket_store() else {
+        println!("skipped live MinIO H033 cancellation gate: EGGUI_TEST_S3 is unset");
+        return;
+    };
+    let store: Arc<dyn BlobStore> = bucket.clone();
+    let cache = Arc::new(crate::blob_ops::cache::BlobReadCache::default());
+    let (_state_directory, state) = h020_bucket_state_with_cache(Some(store), cache).await;
+    let bytes = format!("live cancelled publication {}", uuid::Uuid::new_v4()).into_bytes();
+    let hash = sha256_hex(&bytes);
+    let key = object_key("local", &hash);
+    let root = state.attachment_barrier_root();
+    let held = crate::local_ops::lock_attachments(&root, false).expect("hold canonical barrier");
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        "x-eggui-filename",
+        axum::http::HeaderValue::from_static("cancel.txt"),
+    );
+    headers.insert(
+        "content-type",
+        axum::http::HeaderValue::from_static("text/plain"),
+    );
+    let upload_state = state.clone();
+    let upload = tokio::spawn(async move {
+        crate::upload_attachment(upload_state, headers, axum::body::Body::from(bytes)).await
+    });
+    let mut written = false;
+    for _ in 0..600 {
+        if bucket.get(&key).await.is_ok() {
+            written = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        written,
+        "the object is written to the live bucket before the canonical barrier"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    upload.abort();
+    let _ = upload.await;
+    drop(held);
+    h033_wait_until_clean(&state, bucket.as_ref(), &key, &hash).await;
+    assert!(
+        matches!(bucket.get(&key).await, Err(BlobError::NotFound(_))),
+        "a cancelled upload left an un-catalogued object in the live bucket"
+    );
+    assert!(
+        state
+            .auth
+            .control
+            .attachment_object("local", &hash)
+            .await
+            .unwrap()
+            .is_none(),
+        "a cancelled upload left an attachment_objects row"
+    );
+    assert_eq!(state.store.attachment_count_by_sha(hash).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn h033_explicit_cleanup_removes_unregistered_object_row_and_cache() {
+    let directory = tempfile::tempdir().expect("state directory");
+    let bucket = h020_local_bucket_store(directory.path()).await;
+    let store: Arc<dyn BlobStore> = bucket.clone();
+    let cache = Arc::new(crate::blob_ops::cache::BlobReadCache::default());
+    let (_state_directory, state) = h020_bucket_state_with_cache(Some(store), cache.clone()).await;
+    let bytes = b"explicit cleanup bytes";
+    let hash = sha256_hex(bytes);
+    let key = object_key("local", &hash);
+    let staged_path = directory.path().join("staged-cleanup.txt");
+    std::fs::write(&staged_path, bytes).expect("write staged bytes");
+    let staged =
+        crate::upload_staging::StagedUpload::for_test(staged_path, bytes.len(), hash.clone())
+            .expect("wrap staged upload");
+    let record = state
+        .attachments
+        .prepare_staged("cleanup.txt".into(), "text/plain".into(), &staged)
+        .await
+        .expect("prepare staged publication");
+    assert!(bucket.get(&key).await.is_ok());
+    assert!(
+        cache
+            .put("local", &hash, bytes::Bytes::from_static(bytes))
+            .await
+    );
+    let guard = crate::PublicationGuard::arm(
+        state.attachments.clone(),
+        record.clone(),
+        state.attachment_barrier_root(),
+    );
+    guard.cleanup().await;
+    assert!(matches!(
+        bucket.get(&key).await,
+        Err(BlobError::NotFound(_))
+    ));
+    assert!(
+        state
+            .auth
+            .control
+            .attachment_object("local", &hash)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(cache.get("local", &hash).await.is_none());
+}
+
+#[tokio::test]
+async fn h033_cleanup_preserves_bytes_registered_by_another_upload() {
+    let directory = tempfile::tempdir().expect("state directory");
+    let bucket = h020_local_bucket_store(directory.path()).await;
+    let store: Arc<dyn BlobStore> = bucket.clone();
+    let (_state_directory, state) = h020_bucket_state(Some(store)).await;
+    let bytes = b"shared publication bytes";
+    let hash = sha256_hex(bytes);
+    let key = object_key("local", &hash);
+    let staged_path = directory.path().join("staged-shared.txt");
+    std::fs::write(&staged_path, bytes).expect("write staged bytes");
+    let staged =
+        crate::upload_staging::StagedUpload::for_test(staged_path, bytes.len(), hash.clone())
+            .expect("wrap staged upload");
+    let record = state
+        .attachments
+        .prepare_staged("shared.txt".into(), "text/plain".into(), &staged)
+        .await
+        .expect("prepare staged publication");
+    state
+        .attachments
+        .publish_staged(&record, &staged)
+        .await
+        .expect("publish staged catalogue row");
+    let guard = crate::PublicationGuard::arm(
+        state.attachments.clone(),
+        record.clone(),
+        state.attachment_barrier_root(),
+    );
+    let other_id = uuid::Uuid::new_v4().to_string();
+    state
+        .store
+        .register_attachment(
+            other_id,
+            "other.txt".into(),
+            "text/plain".into(),
+            bytes.len(),
+            hash.clone(),
+            "text".into(),
+        )
+        .await
+        .expect("concurrent same-SHA registration");
+    guard.cleanup().await;
+    assert!(
+        bucket.get(&key).await.is_ok(),
+        "cleanup removed bytes another content row references"
+    );
+    assert!(
+        state
+            .auth
+            .control
+            .attachment_object("local", &hash)
+            .await
+            .unwrap()
+            .is_some(),
+        "cleanup removed the catalogue row of a referenced object"
+    );
+    assert_eq!(state.store.attachment_count_by_sha(hash).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn h033_gc_delete_invalidates_shared_cache() {
+    let directory = tempfile::tempdir().expect("state directory");
+    let bucket = h020_local_bucket_store(directory.path()).await;
+    let store: Arc<dyn BlobStore> = bucket.clone();
+    let cache = Arc::new(crate::blob_ops::cache::BlobReadCache::default());
+    let (state_directory, state) =
+        h020_bucket_state_with_cache(Some(store.clone()), cache.clone()).await;
+    h033_insert_local_account(&state.auth.control, state_directory.path()).await;
+    let bytes = b"gc cache invalidation bytes";
+    let hash = sha256_hex(bytes);
+    let key = object_key("local", &hash);
+    bucket.put(&key, bytes, &hash).await.expect("put object");
+    record_object(&state.auth.control, "local", &hash, bytes.len(), "local").await;
+    assert!(
+        cache
+            .put("local", &hash, bytes::Bytes::from_static(bytes))
+            .await
+    );
+    let report = gc::delete_object(
+        store.as_ref(),
+        &state.auth.control,
+        "local",
+        &hash,
+        cache.as_ref(),
+    )
+    .await
+    .expect("gc delete report");
+    assert!(report.object_deleted && report.row_deleted);
+    assert!(
+        cache.get("local", &hash).await.is_none(),
+        "GC delete left a stale shared cache entry"
+    );
+}
+
+#[tokio::test]
+async fn h033_sweep_invalidates_shared_cache() {
+    let directory = tempfile::tempdir().expect("state directory");
+    let bucket = h020_local_bucket_store(directory.path()).await;
+    let store: Arc<dyn BlobStore> = bucket.clone();
+    let cache = Arc::new(crate::blob_ops::cache::BlobReadCache::default());
+    let (state_directory, state) = h020_bucket_state_with_cache(Some(store), cache.clone()).await;
+    h033_insert_local_account(&state.auth.control, state_directory.path()).await;
+    let bytes = b"sweep cache invalidation bytes";
+    let hash = sha256_hex(bytes);
+    let key = object_key("local", &hash);
+    bucket.put(&key, bytes, &hash).await.expect("put object");
+    state
+        .auth
+        .control
+        .record_attachment_object(&AttachmentObject {
+            account_id: "local".to_owned(),
+            sha256: hash.clone(),
+            bytes: bytes.len() as i64,
+            backend: "local".to_owned(),
+            created_at_ms: eggui_control::now_ms() - crate::ATTACHMENT_GC_TTL_MS - 1_000,
+        })
+        .await
+        .expect("record stale object");
+    assert!(
+        cache
+            .put("local", &hash, bytes::Bytes::from_static(bytes))
+            .await
+    );
+    let response = crate::attachment_gc(state.clone()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(matches!(
+        bucket.get(&key).await,
+        Err(BlobError::NotFound(_))
+    ));
+    assert!(
+        cache.get("local", &hash).await.is_none(),
+        "sweep left a stale shared cache entry"
+    );
+    assert!(
+        state
+            .auth
+            .control
+            .attachment_object("local", &hash)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

@@ -47,6 +47,14 @@ pub fn bundle_file_name(now_ms: i64) -> String {
     format!("{:013}-{}.tar.gz", now_ms, uuid::Uuid::new_v4().simple())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackupProjectionStage {
+    PlacementPage,
+    SettingsRead,
+    WorkItemsRead,
+    Enqueue,
+}
+
 /// Project every account on one node whose own backup interval has elapsed.
 ///
 /// An account is due when its last backup is older than its own interval,
@@ -83,20 +91,33 @@ pub async fn project_due_backups_with_cursor(
     limit: usize,
     cursor: &mut Option<String>,
 ) -> Result<usize, ControlError> {
+    project_due_backups_with_cursor_hook(control, kinds, node_id, now_ms, limit, cursor, |_| Ok(()))
+        .await
+}
+
+async fn project_due_backups_with_cursor_hook<F>(
+    control: &ControlStore,
+    kinds: &[String],
+    node_id: &str,
+    now_ms: i64,
+    limit: usize,
+    cursor: &mut Option<String>,
+    mut before_stage: F,
+) -> Result<usize, ControlError>
+where
+    F: FnMut(BackupProjectionStage) -> Result<(), ControlError>,
+{
     if limit == 0 || !kinds.iter().any(|kind| kind == KIND_BACKUP) {
         return Ok(0);
     }
+    before_stage(BackupProjectionStage::PlacementPage)?;
     let page = control
-        .list_placements_page(limit, cursor.as_deref())
+        .list_placements_page_for_node(node_id, limit, cursor.as_deref())
         .await?;
-    *cursor = page.next_cursor;
-    let placements: Vec<_> = page
-        .items
-        .into_iter()
-        .filter(|placement| placement.node_id == node_id)
-        .filter(|placement| !matches!(placement.state.as_str(), "moving" | "unreachable"))
-        .collect();
+    let next_cursor = page.next_cursor;
+    let placements = page.items;
     if placements.is_empty() {
+        *cursor = next_cursor;
         return Ok(0);
     }
 
@@ -113,11 +134,13 @@ pub async fn project_due_backups_with_cursor(
         .chain(freshness_keys.iter())
         .cloned()
         .collect();
+    before_stage(BackupProjectionStage::SettingsRead)?;
     let settings = control.server_settings_by_keys(&setting_keys).await?;
     let ids: Vec<String> = placements
         .iter()
         .map(|placement| backup_work_item_id(&placement.account_id))
         .collect();
+    before_stage(BackupProjectionStage::WorkItemsRead)?;
     let existing: std::collections::HashMap<String, WorkItem> = control
         .work_items_by_ids(&ids)
         .await?
@@ -166,8 +189,10 @@ pub async fn project_due_backups_with_cursor(
     }
     let projected = queued.len();
     if !queued.is_empty() {
+        before_stage(BackupProjectionStage::Enqueue)?;
         control.enqueue_work_items(&queued).await?;
     }
+    *cursor = next_cursor;
     Ok(projected)
 }
 

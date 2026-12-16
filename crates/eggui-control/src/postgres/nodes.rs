@@ -223,6 +223,33 @@ impl PostgresControl {
         Ok(rows.iter().map(placement_from_row).collect())
     }
 
+    /// One bounded keyset page of ready placements for one node.
+    pub async fn list_placements_page_for_node(
+        &self,
+        node_id: &str,
+        limit: usize,
+        after: Option<String>,
+    ) -> Result<Vec<AccountPlacement>, ControlError> {
+        let limit = i64::try_from(limit.saturating_add(1)).unwrap_or(1001);
+        let rows = if let Some(after) = after {
+            sqlx::query(&format!("SELECT {PLACEMENT_COLUMNS} FROM account_placement WHERE node_id=$1 AND state=$2 AND account_id>$3 ORDER BY account_id LIMIT $4"))
+                .bind(node_id)
+                .bind(PLACEMENT_STATE_READY)
+                .bind(after)
+                .bind(limit)
+                .fetch_all(self.pool())
+                .await?
+        } else {
+            sqlx::query(&format!("SELECT {PLACEMENT_COLUMNS} FROM account_placement WHERE node_id=$1 AND state=$2 ORDER BY account_id LIMIT $3"))
+                .bind(node_id)
+                .bind(PLACEMENT_STATE_READY)
+                .bind(limit)
+                .fetch_all(self.pool())
+                .await?
+        };
+        Ok(rows.iter().map(placement_from_row).collect())
+    }
+
     /// Count placements grouped by node.
     pub async fn placement_count_by_node(
         &self,

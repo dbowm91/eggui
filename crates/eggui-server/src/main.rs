@@ -870,6 +870,16 @@ impl AppState {
         Some(registry.pin(&self.account_id))
     }
 
+    /// H033: the one canonical node-wide attachment/backup barrier root.
+    ///
+    /// Upload publication, delete, GC/sweep, Library purge and the backup
+    /// shared lock all derive their lock path from this root. For a hosted
+    /// account the registry's node base directory wins over the per-account
+    /// content store parent; a single-owner layout keeps the store parent.
+    pub(crate) fn attachment_barrier_root(&self) -> std::path::PathBuf {
+        crate::local_ops::attachment_barrier_root(self.auth.accounts.as_deref(), &self.store)
+    }
+
     /// H002: whether the account's runtime is open right now.
     pub(crate) fn account_runtime_open(&self, account_id: &str) -> bool {
         self.auth.accounts.as_ref().is_some_and(|registry| {
@@ -1334,13 +1344,44 @@ async fn run_router(
     ));
     limits.spawn_lease_heartbeat();
     spawn_rate_bucket_cleanup(control.as_ref().clone());
-    let app = router::router(router::RouterState::new(
-        control.clone(),
-        sessions,
-        hosted_config,
-        allowlist,
-        limits,
-    ));
+    // Read the same plugin configuration and widget/preview origins the
+    // content node reads so the router's static fallback uses the same CSP
+    // without opening any account database or starting a sandbox.
+    let env_widget = std::env::var("EGGUI_WIDGET_PORT").ok();
+    let widget_bind = parse_widget_bind(
+        options.widget_port.as_deref().or(env_widget.as_deref()),
+        public_config.bind,
+    )
+    .map_err(|error| format!("widget port configuration: {error}"))?;
+    let preview_origin = format!("http://{widget_bind}");
+    let app_origin = format!("http://{}", public_config.bind);
+    let plugins = plugins::PluginHost::load(
+        config_dir.join("plugins.toml"),
+        app_origin,
+        Some(widget_bind),
+    )?;
+    let csp = plugins::app_csp(
+        plugins.widget_origin().as_deref(),
+        Some(preview_origin.as_str()),
+    );
+    let router_metrics_addr = router::parse_router_metrics_addr(
+        std::env::var(router::ROUTER_METRICS_ADDR_ENV)
+            .ok()
+            .as_deref(),
+    )
+    .map_err(|error| format!("router metrics configuration: {error}"))?;
+    if let Some(address) = router_metrics_addr {
+        router::start_router_metrics_listener(address)
+            .await
+            .map_err(|error| {
+                format!("router metrics listener could not bind {address}: {error}")
+            })?;
+        tracing::info!(%address, "EggUI router metrics diagnostics listening");
+    }
+    let app = router::router(
+        router::RouterState::new(control.clone(), sessions, hosted_config, allowlist, limits)
+            .with_csp(csp),
+    );
     let addr = public_config.bind;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
@@ -3218,7 +3259,14 @@ struct AttachmentStore {
     /// an unknown backend, every operation fails closed with
     /// `attachment_backend_unavailable` instead of writing to the node's disk.
     unavailable_reason: Option<String>,
+    /// H033 test seam: observes staged temp `sync_all` ordering and can
+    /// inject a sync failure before either temp file is renamed.
+    #[cfg(test)]
+    staged_sync_hook: Option<StagedSyncHook>,
 }
+
+#[cfg(test)]
+type StagedSyncHook = Arc<dyn Fn(&Path, &str) -> std::io::Result<()> + Send + Sync>;
 
 /// H014: one account's attachment bytes in an object store.
 ///
@@ -3534,7 +3582,30 @@ impl AttachmentStore {
             write_lock: Arc::new(tokio::sync::Mutex::new(())),
             backend: None,
             unavailable_reason: None,
+            #[cfg(test)]
+            staged_sync_hook: None,
         }
+    }
+
+    /// H033: sync one staged publication temp file before its rename.
+    ///
+    /// The test seam records the ordering and can return an error before any
+    /// final file is published; production syncs the file on the blocking pool.
+    async fn sync_staged_temp(&self, path: &Path, stage: &'static str) -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(hook) = self.staged_sync_hook.clone() {
+            return hook(path, stage);
+        }
+        let _ = stage;
+        let file = tokio::fs::OpenOptions::new().write(true).open(path).await?;
+        file.sync_all().await
+    }
+
+    /// H033 test seam: install a hook that observes or fails temp syncs.
+    #[cfg(test)]
+    fn with_staged_sync_hook(mut self, hook: StagedSyncHook) -> Self {
+        self.staged_sync_hook = Some(hook);
+        self
     }
 
     /// The object store that holds this account's bytes, when it has one.
@@ -3549,6 +3620,8 @@ impl AttachmentStore {
             write_lock: Arc::new(tokio::sync::Mutex::new(())),
             backend: Some(backend),
             unavailable_reason: None,
+            #[cfg(test)]
+            staged_sync_hook: None,
         }
     }
 
@@ -3563,6 +3636,8 @@ impl AttachmentStore {
             write_lock: Arc::new(tokio::sync::Mutex::new(())),
             backend: None,
             unavailable_reason: Some(reason),
+            #[cfg(test)]
+            staged_sync_hook: None,
         }
     }
 
@@ -3806,46 +3881,60 @@ impl AttachmentStore {
         let metadata = self
             .metadata_path(&record.id)
             .ok_or(AttachmentFailure::Storage)?;
-        let temp = self.directory.join(format!(".{}.tmp", record.id));
-        if tokio::fs::copy(&staged.path, &temp).await.is_err() {
-            let _ = tokio::fs::remove_file(&temp).await;
+        let object_temp = self.directory.join(format!(".{}.blob.tmp", record.id));
+        let metadata_temp = self.directory.join(format!(".{}.json.tmp", record.id));
+        let json = serde_json::to_vec(record).map_err(|_| AttachmentFailure::Storage)?;
+        if tokio::fs::copy(&staged.path, &object_temp).await.is_err() {
+            let _ = tokio::fs::remove_file(&object_temp).await;
+            let _ = tokio::fs::remove_file(&metadata_temp).await;
+            return Err(AttachmentFailure::Storage);
+        }
+        if tokio::fs::write(&metadata_temp, json).await.is_err() {
+            let _ = tokio::fs::remove_file(&object_temp).await;
+            let _ = tokio::fs::remove_file(&metadata_temp).await;
             return Err(AttachmentFailure::Storage);
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            if tokio::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
+            if tokio::fs::set_permissions(&object_temp, std::fs::Permissions::from_mode(0o600))
+                .await
+                .is_err()
+                || tokio::fs::set_permissions(
+                    &metadata_temp,
+                    std::fs::Permissions::from_mode(0o600),
+                )
                 .await
                 .is_err()
             {
-                let _ = tokio::fs::remove_file(&temp).await;
+                let _ = tokio::fs::remove_file(&object_temp).await;
+                let _ = tokio::fs::remove_file(&metadata_temp).await;
                 return Err(AttachmentFailure::Storage);
             }
         }
-        if tokio::fs::rename(&temp, &object).await.is_err() {
-            let _ = tokio::fs::remove_file(&temp).await;
+        // H033: both temporary files are synced before either rename, so a
+        // crash never publishes a renamed object or metadata that was not on
+        // stable storage. Metadata is prepared before publication reports
+        // success, restoring the pre-H027 durability contract.
+        if self.sync_staged_temp(&object_temp, "object").await.is_err()
+            || self
+                .sync_staged_temp(&metadata_temp, "metadata")
+                .await
+                .is_err()
+        {
+            let _ = tokio::fs::remove_file(&object_temp).await;
+            let _ = tokio::fs::remove_file(&metadata_temp).await;
             return Err(AttachmentFailure::Storage);
         }
-        let metadata_temp = self.directory.join(format!(".{}.json.tmp", record.id));
-        let json = serde_json::to_vec(record).map_err(|_| AttachmentFailure::Storage)?;
-        if tokio::fs::write(&metadata_temp, json).await.is_err()
-            || tokio::fs::rename(&metadata_temp, &metadata).await.is_err()
-        {
+        if tokio::fs::rename(&object_temp, &object).await.is_err() {
+            let _ = tokio::fs::remove_file(&object_temp).await;
+            let _ = tokio::fs::remove_file(&metadata_temp).await;
+            return Err(AttachmentFailure::Storage);
+        }
+        if tokio::fs::rename(&metadata_temp, &metadata).await.is_err() {
             let _ = tokio::fs::remove_file(&metadata_temp).await;
             let _ = tokio::fs::remove_file(&object).await;
             return Err(AttachmentFailure::Storage);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if tokio::fs::set_permissions(&metadata, std::fs::Permissions::from_mode(0o600))
-                .await
-                .is_err()
-            {
-                let _ = tokio::fs::remove_file(&metadata).await;
-                let _ = tokio::fs::remove_file(&object).await;
-                return Err(AttachmentFailure::Storage);
-            }
         }
         Ok(())
     }
@@ -4163,6 +4252,41 @@ impl AttachmentStore {
         record: &AttachmentRecord,
     ) -> Result<bool, AttachmentDeleteError> {
         self.delete_known(&record.id, &record.sha256).await
+    }
+
+    /// H033: remove a local attachment that was never registered.
+    ///
+    /// A cancelled or failed publication can leave the object renamed while
+    /// the metadata sidecar is still temporary or absent. The local layout is
+    /// per attachment id, so no other content row shares these bytes and
+    /// removing the final files and both publication temporaries is safe.
+    async fn delete_unregistered_local(
+        &self,
+        record: &AttachmentRecord,
+    ) -> Result<(), AttachmentDeleteError> {
+        let object = self
+            .object_path(&record.id)
+            .ok_or_else(|| AttachmentDeleteError::Storage("invalid attachment id".into()))?;
+        let metadata = self
+            .metadata_path(&record.id)
+            .ok_or_else(|| AttachmentDeleteError::Storage("invalid attachment id".into()))?;
+        for path in [
+            object,
+            metadata,
+            self.directory.join(format!(".{}.blob.tmp", record.id)),
+            self.directory.join(format!(".{}.json.tmp", record.id)),
+        ] {
+            match tokio::fs::remove_file(&path).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    return Err(AttachmentDeleteError::Storage(
+                        "Local attachment cleanup failed.".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Remove one attachment from the node's own directory.
@@ -5300,6 +5424,101 @@ async fn attachment_context_for_run(
 /// gone. An in-use refusal leaves the object and catalogue row untouched; an
 /// already-absent row (for example a failed registration) still cleans the
 /// bucket object from the record the store returned.
+/// H033: owns cleanup of an object written before its content row is registered.
+///
+/// Armed after `prepare_staged` wrote the object and disarmed only after
+/// `register_attachment` succeeds. Explicit errors await `cleanup`; a dropped
+/// future or panic spawns a bounded cleanup task on the current runtime.
+struct PublicationGuard {
+    store: AttachmentStore,
+    record: AttachmentRecord,
+    barrier_root: std::path::PathBuf,
+    armed: bool,
+}
+
+const PUBLICATION_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+impl PublicationGuard {
+    fn arm(
+        store: AttachmentStore,
+        record: AttachmentRecord,
+        barrier_root: std::path::PathBuf,
+    ) -> Self {
+        Self {
+            store,
+            record,
+            barrier_root,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    async fn cleanup(mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        match tokio::time::timeout(
+            PUBLICATION_CLEANUP_TIMEOUT,
+            cleanup_publication(&self.store, &self.barrier_root, &self.record),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            _ => tracing::warn!(
+                "An unregistered attachment publication could not be cleaned up after an explicit error."
+            ),
+        }
+    }
+}
+
+impl Drop for PublicationGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let store = self.store.clone();
+        let record = self.record.clone();
+        let barrier_root = self.barrier_root.clone();
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!(
+                "An unregistered attachment publication could not be cleaned up: the runtime is shutting down."
+            );
+            return;
+        };
+        handle.spawn(async move {
+            if tokio::time::timeout(
+                PUBLICATION_CLEANUP_TIMEOUT,
+                cleanup_publication(&store, &barrier_root, &record),
+            )
+            .await
+            .is_err()
+            {
+                tracing::warn!("An unregistered attachment publication cleanup did not finish after cancellation.");
+            }
+        });
+    }
+}
+
+async fn cleanup_publication(
+    store: &AttachmentStore,
+    barrier_root: &Path,
+    record: &AttachmentRecord,
+) -> Result<(), AttachmentDeleteError> {
+    let _barrier = crate::local_ops::lock_attachments_async(barrier_root, false)
+        .await
+        .map_err(AttachmentDeleteError::Storage)?;
+    if store.backend.is_some() {
+        store.delete_record(record).await.map(|_| ())
+    } else {
+        store.delete_unregistered_local(record).await
+    }
+}
+
 pub(crate) async fn rollback_registered_attachment(state: &AppState, record: &AttachmentRecord) {
     match state
         .store
@@ -5328,19 +5547,7 @@ async fn upload_attachment(state: AppState, headers: HeaderMap, body: Body) -> R
             .insert("retry-after", HeaderValue::from_static("1"));
         return response;
     };
-    let data_dir = state
-        .auth
-        .accounts
-        .as_ref()
-        .map(|registry| registry.data_dir().to_path_buf())
-        .unwrap_or_else(|| {
-            state
-                .store
-                .path()
-                .parent()
-                .unwrap_or(Path::new("."))
-                .to_path_buf()
-        });
+    let data_dir = state.attachment_barrier_root();
     let staged = match upload_staging::stage_body(&data_dir, body, permit).await {
         Ok(staged) => staged,
         Err(upload_staging::StageError::Empty) => return AttachmentFailure::Empty.into_response(),
@@ -5387,37 +5594,44 @@ async fn upload_attachment(state: AppState, headers: HeaderMap, body: Body) -> R
         Ok(record) => record,
         Err(failure) => return failure.into_response(),
     };
-    let _barrier = match local_ops::lock_attachments_async(&data_dir, false).await {
-        Ok(lock) => lock,
-        Err(_) => {
-            let _ = state.attachments.delete_record(&record).await;
-            return store_error();
+    // H033: once `prepare_staged` has written the object, the guard owns
+    // cleanup until the content row is registered.
+    let mut publication =
+        PublicationGuard::arm(state.attachments.clone(), record.clone(), data_dir.clone());
+    let committed: Result<(), Response> = async {
+        let _barrier = match local_ops::lock_attachments_async(&data_dir, false).await {
+            Ok(lock) => lock,
+            Err(_) => return Err(store_error()),
+        };
+        if let Err(failure) = state.attachments.publish_staged(&record, &staged).await {
+            return Err(failure.into_response());
         }
-    };
-    if let Err(failure) = state.attachments.publish_staged(&record, &staged).await {
-        let _ = state.attachments.delete_record(&record).await;
-        return failure.into_response();
+        if state
+            .store
+            .register_attachment(
+                record.id.clone(),
+                record.name.clone(),
+                record.media_type.clone(),
+                record.bytes,
+                record.sha256.clone(),
+                record.kind().as_str().into(),
+            )
+            .await
+            .is_err()
+        {
+            return Err(store_error());
+        }
+        publication.disarm();
+        Ok(())
     }
-    if state
-        .store
-        .register_attachment(
-            record.id.clone(),
-            record.name.clone(),
-            record.media_type.clone(),
-            record.bytes,
-            record.sha256.clone(),
-            record.kind().as_str().into(),
-        )
-        .await
-        .is_err()
-    {
-        let _ = state.attachments.delete_record(&record).await;
-        return store_error();
+    .await;
+    if let Err(response) = committed {
+        publication.cleanup().await;
+        return response;
     }
     // Only the local rename or S3 catalogue plus content registration are
     // inside the attachment barrier. Body staging, classification and remote
     // transfer have already completed; extraction remains outside it.
-    drop(_barrier);
     drop(_storage_guard);
     drop(staged);
     let extraction = if is_image_kind(record.kind().as_str()) {
@@ -5485,8 +5699,8 @@ async fn attachment_storage(state: AppState) -> Response {
 }
 
 async fn attachment_gc(state: AppState) -> Response {
-    let data_dir = state.store.path().parent().unwrap_or(Path::new("."));
-    let _barrier = match local_ops::lock_attachments_async(data_dir, false).await {
+    let data_dir = state.attachment_barrier_root();
+    let _barrier = match local_ops::lock_attachments_async(&data_dir, false).await {
         Ok(lock) => lock,
         Err(_) => return store_error(),
     };
@@ -5543,6 +5757,7 @@ async fn sweep_blob_objects(state: &AppState, backend: &AttachmentBackend) -> Re
             &backend.control,
             &backend.account_id,
             &object.sha256,
+            backend.cache.as_ref(),
         )
         .await
         .map_err(|error| error.to_string())?;
@@ -5728,8 +5943,8 @@ async fn view_attachment(state: AppState, AxumPath(id): AxumPath<String>) -> Res
     }
 }
 async fn delete_attachment(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
-    let data_dir = state.store.path().parent().unwrap_or(Path::new("."));
-    let _barrier = match local_ops::lock_attachments_async(data_dir, false).await {
+    let data_dir = state.attachment_barrier_root();
+    let _barrier = match local_ops::lock_attachments_async(&data_dir, false).await {
         Ok(lock) => lock,
         Err(_) => return store_error(),
     };
@@ -26065,23 +26280,13 @@ async fn fallback(state: AppState, request: Request) -> Response {
             request.headers(),
             &state.hosting_config,
         );
-        let mut response = with_security_headers_for_scheme(
-            &state,
-            static_response_for_request(request.method(), request.uri(), request.headers()),
+        return static_response_with_security_headers(
+            request.method(),
+            request.uri(),
+            request.headers(),
             &effective.scheme,
+            state.csp.as_ref(),
         );
-        // The bounded tabular worker is served from the app origin, but its
-        // script response gets its own no-network policy. The app shell CSP is
-        // unchanged; this only tightens the worker asset (M003).
-        if is_worker_asset(path) {
-            response.headers_mut().insert(
-                header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static(
-                    "default-src 'none'; script-src 'self'; connect-src 'none'",
-                ),
-            );
-        }
-        return response;
     }
     let error = ApiError::new("not_found", "The requested route was not found.");
     with_security_headers(&state, (StatusCode::NOT_FOUND, Json(error)).into_response())
@@ -26111,12 +26316,25 @@ pub(crate) fn static_response_with_security_headers(
     uri: &Uri,
     request_headers: &HeaderMap,
     scheme: &str,
+    app_csp: &str,
 ) -> Response {
-    with_security_headers_and_csp(
+    let worker_asset = is_worker_asset(uri.path());
+    let csp = if worker_asset {
+        plugins::WORKER_ASSET_CSP
+    } else {
+        app_csp
+    };
+    let csp = HeaderValue::from_str(csp)
+        .unwrap_or_else(|_| HeaderValue::from_static(plugins::BASE_APP_CSP));
+    let mut response = with_security_headers_and_csp(
         static_response_for_request(method, uri, request_headers),
         scheme,
-        HeaderValue::from_static(plugins::BASE_APP_CSP),
-    )
+        csp,
+    );
+    if worker_asset {
+        response.extensions_mut().insert(WorkerAssetDocument);
+    }
+    response
 }
 
 fn with_not_found_response() -> Response {
@@ -26139,27 +26357,18 @@ fn is_worker_asset(path: &str) -> bool {
 /// is the only source these decisions may use: a forwarded header is never
 /// trusted on its own.
 fn request_peer(request: &Request) -> SocketAddr {
-    let transport_peer = request
-        .extensions()
-        .get::<eggserve_server::interop::ConnectionInfoExt>()
-        .and_then(|info| info.0.remote_addr);
-    let framework_peer = request
-        .extensions()
-        .get::<axum::extract::ConnectInfo<SocketAddr>>()
-        .map(|info| info.0);
-    resolve_peer(transport_peer, framework_peer)
+    crate::auth::request_peer(request)
 }
 
 /// The peer address of a request. The transport connection wins over the
 /// framework's own metadata, and an unknown peer stays the unspecified
 /// address so it can never match a trusted proxy.
+#[cfg(test)]
 fn resolve_peer(
     transport_peer: Option<SocketAddr>,
     framework_peer: Option<SocketAddr>,
 ) -> SocketAddr {
-    transport_peer.or(framework_peer).unwrap_or_else(|| {
-        SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
-    })
+    crate::auth::preferred_peer(transport_peer, framework_peer)
 }
 
 async fn admission(state: AppState, mut request: Request, next: Next) -> Response {
@@ -26271,6 +26480,11 @@ fn rate_limit_response(refusal: rate_limit::RateLimitRefusal) -> Response {
 #[derive(Clone, Copy)]
 struct FrameableDocument;
 
+/// Marks the static fallback response for a tabular worker asset, whose
+/// policy is the tighter no-network worker CSP rather than the app shell CSP.
+#[derive(Clone, Copy)]
+struct WorkerAssetDocument;
+
 fn with_security_headers(state: &AppState, response: Response) -> Response {
     with_security_headers_for_scheme(state, response, "http")
 }
@@ -26281,10 +26495,13 @@ fn with_security_headers_for_scheme(
     scheme: &str,
 ) -> Response {
     let frameable_document = response.extensions().get::<FrameableDocument>().is_some();
+    let worker_asset = response.extensions().get::<WorkerAssetDocument>().is_some();
     // A hand-built header can only fail if the CSP is not ASCII; fall back to
     // the unmodified shell policy rather than sending no policy at all.
     let csp = if frameable_document {
         HeaderValue::from_static("frame-ancestors 'self'")
+    } else if worker_asset {
+        HeaderValue::from_static(plugins::WORKER_ASSET_CSP)
     } else {
         HeaderValue::from_str(&state.csp)
             .unwrap_or_else(|_| HeaderValue::from_static(plugins::BASE_APP_CSP))
@@ -36415,6 +36632,89 @@ Body text.
     }
 
     #[tokio::test]
+    async fn production_admin_audit_records_the_transport_connection_peer() {
+        let directory = tempfile::tempdir().unwrap();
+        let providers = ProviderManager::open(directory.path().join("providers.toml"))
+            .await
+            .unwrap();
+        let store = Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let state = AppState::new("127.0.0.1:1", providers, store);
+        let context = auth::AccountContext {
+            account_id: "actor-account".into(),
+            username: "audit-admin".into(),
+            display_name: "Audit Admin".into(),
+            role: "admin".into(),
+            must_change_password: false,
+            session_id: "session-1".into(),
+            session_expires_at_ms: i64::MAX,
+            permissions: vec!["accounts.write".into()],
+            runtime: None,
+        };
+        let app = Router::new()
+            .route("/api/v1/admin/accounts", post(admin::create_account))
+            .layer(middleware::from_fn(
+                move |mut request: Request, next: Next| {
+                    let context = context.clone();
+                    async move {
+                        request.extensions_mut().insert(context);
+                        next.run(request).await
+                    }
+                },
+            ))
+            .with_state(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let runtime = RuntimeConfig::builder()
+            .bind(address)
+            .max_request_body_bytes(ATTACHMENT_REQUEST_LIMIT as u64)
+            .build()
+            .unwrap();
+        let server = Server::builder()
+            .runtime(runtime)
+            .from_listener(listener)
+            .build()
+            .unwrap();
+        let handle = server
+            .start_with_service(TowerToEggserve::new(AxumService(app)))
+            .await
+            .unwrap();
+        let response = reqwest::Client::new()
+            .post(format!("http://{address}/api/v1/admin/accounts"))
+            .json(&serde_json::json!({
+                "username": "audit-peer-user",
+                "password": "audit-peer-password",
+                "role": "user"
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(
+            status,
+            reqwest::StatusCode::CREATED,
+            "response body: {body}"
+        );
+        let entries = state
+            .auth
+            .control
+            .list_audit(
+                Some("account.create".into()),
+                Some("actor-account".into()),
+                None,
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].source_addr.as_deref(), Some("127.0.0.1"));
+        handle.shutdown();
+        handle.wait().await;
+    }
+
+    #[tokio::test]
     async fn eggserve_h1_streams_sse_incrementally_and_cancels_on_disconnect() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -41358,6 +41658,142 @@ Body text.
         assert!(!csp.contains("frame-src *"));
         assert!(!csp.contains("unsafe-inline"));
         assert!(!csp.contains("unsafe-eval"));
+    }
+
+    fn router_sharing_public_state(state: &AppState) -> Router {
+        let control = state.auth.control.clone();
+        let sessions = Arc::new(crate::session_cache::SessionCache::new(control.clone()));
+        let fallback = crate::rate_limit::RateLimiter::new();
+        let limits = Arc::new(crate::rate_limit::SharedLimits::new(
+            control.as_ref().clone(),
+            "router-parity",
+            fallback,
+        ));
+        let mut router_state = crate::router::RouterState::new(
+            control,
+            sessions,
+            state.hosting_config.clone(),
+            state.host_allowlist.clone(),
+            limits,
+        );
+        router_state.csp = state.csp.clone();
+        router_state.router_token = auth::RouterTokenConfig::Unconfigured;
+        crate::router::router(router_state)
+    }
+
+    fn static_parity_request(
+        path: &str,
+        host: Option<&str>,
+        forwarded_proto: Option<&str>,
+    ) -> Request {
+        let mut builder = Request::builder().method(Method::GET).uri(path);
+        if let Some(host) = host {
+            builder = builder.header(header::HOST, host);
+        }
+        if let Some(proto) = forwarded_proto {
+            builder = builder.header("x-forwarded-proto", proto);
+        }
+        let mut request = builder.body(Body::empty()).unwrap();
+        let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(peer));
+        request
+    }
+
+    async fn assert_static_parity(
+        state: &AppState,
+        path: &str,
+        host: Option<&str>,
+        forwarded_proto: Option<&str>,
+    ) -> Response {
+        let node_response = app(state.clone())
+            .oneshot(static_parity_request(path, host, forwarded_proto))
+            .await
+            .unwrap();
+        let router_response = router_sharing_public_state(state)
+            .oneshot(static_parity_request(path, host, forwarded_proto))
+            .await
+            .unwrap();
+        assert_eq!(
+            node_response.status(),
+            router_response.status(),
+            "status for {path}"
+        );
+        for name in [
+            header::CONTENT_SECURITY_POLICY,
+            header::X_CONTENT_TYPE_OPTIONS,
+            header::REFERRER_POLICY,
+            header::STRICT_TRANSPORT_SECURITY,
+        ] {
+            assert_eq!(
+                node_response.headers().get(&name),
+                router_response.headers().get(&name),
+                "header {name} for {path}"
+            );
+        }
+        node_response
+    }
+
+    #[tokio::test]
+    async fn node_and_router_static_fallbacks_agree_on_plugin_csp_and_worker_override() {
+        let (_directory, _fixture, state, _run) =
+            plugin_fixture_state(plugins::fixture::FixtureMode::Full).await;
+        assert_ne!(state.csp.as_ref(), plugins::BASE_APP_CSP);
+        let shell = assert_static_parity(&state, "/", None, None).await;
+        assert_eq!(shell.status(), StatusCode::OK);
+        assert_eq!(
+            shell.headers()[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap(),
+            state.csp.as_ref()
+        );
+        let worker = crate::Assets::iter()
+            .find(|path| path.contains("data-worker-") && path.ends_with(".js"))
+            .expect("the embedded bundle includes a worker asset");
+        let worker_path = format!("/{worker}");
+        let worker_response = assert_static_parity(&state, &worker_path, None, None).await;
+        assert_eq!(worker_response.status(), StatusCode::OK);
+        assert_eq!(
+            worker_response.headers()[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap(),
+            plugins::WORKER_ASSET_CSP
+        );
+    }
+
+    #[tokio::test]
+    async fn node_and_router_static_fallbacks_agree_on_default_csp_and_https_hsts() {
+        let (_directory, mut state) = test_state().await;
+        let config = Arc::new(hosting::PublicConfig {
+            bind: "127.0.0.1:1".parse().unwrap(),
+            public_url: Some("https://public.example.test".into()),
+            trust_proxy: Some("127.0.0.1:0".parse().unwrap()),
+        });
+        state.host_allowlist =
+            Arc::new(hosting::HostOriginAllowlist::from_config(&config).unwrap());
+        state.hosting_config = config;
+        let plain = assert_static_parity(&state, "/", Some("public.example.test"), None).await;
+        assert_eq!(plain.status(), StatusCode::OK);
+        assert_eq!(
+            plain.headers()[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap(),
+            plugins::BASE_APP_CSP
+        );
+        assert!(
+            plain
+                .headers()
+                .get(header::STRICT_TRANSPORT_SECURITY)
+                .is_none()
+        );
+        let secure =
+            assert_static_parity(&state, "/", Some("public.example.test"), Some("https")).await;
+        assert_eq!(secure.status(), StatusCode::OK);
+        assert_eq!(
+            secure.headers()[header::STRICT_TRANSPORT_SECURITY],
+            "max-age=31536000; includeSubDomains"
+        );
     }
 
     #[tokio::test]

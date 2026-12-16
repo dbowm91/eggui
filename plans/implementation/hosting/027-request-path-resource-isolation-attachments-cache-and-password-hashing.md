@@ -1,6 +1,6 @@
 # Hosting H027 — Request-path resource isolation: staged attachment uploads, a shared bounded read cache, and off-runtime password hashing
 
-Status: **closed** (2026-12-15; implementation commit `bba69c7`; [closure record](../../closure/hosting/027-status.md)). Integrated formatting, clippy, server/control suites, live S3 blob tests and web gates pass. No control or content schema change; measured latency/memory remain unmeasured and are recorded in the closure.
+Status: **closed** (reconciled 2026-12-15; implementation commit `bba69c7`; H033 corrective in the uncommitted working tree; [closure record](../../closure/hosting/027-status.md)). Integrated formatting, clippy, server/control suites, live S3 blob tests and web gates pass (full server suite 1,550 passed; live MinIO blob filter 62 passed). H033 unified the canonical node-wide barrier root, restored staged object/metadata `sync_all` before rename, added the reference-safe local/S3 publication guard and completed delete/GC/sweep/runtime close/eviction/removal cache invalidation; the hard-crash orphan window is documented and open. No control or content schema change; measured latency/memory remain unmeasured and are recorded in the closure.
 
 Repository baseline: `1255777` (branch `feat/reconcile-agent-web-memory-20261122`) plus the uncommitted H018–H021 working tree (2026-12-14). The owner's closure screenshot edits under `plans/closure/**` are not part of this line.
 

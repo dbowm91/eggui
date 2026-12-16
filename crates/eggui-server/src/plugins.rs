@@ -2276,6 +2276,11 @@ fn truncate_bytes(value: &str, limit: usize) -> String {
 
 pub(crate) const BASE_APP_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
+/// The tighter no-network policy for the bounded tabular worker. Both server
+/// roles apply this to the same worker asset through the shared static helper.
+pub(crate) const WORKER_ASSET_CSP: &str =
+    "default-src 'none'; script-src 'self'; connect-src 'none'";
+
 /// The app shell is unchanged except for `frame-src` naming the exact loopback
 /// sandbox origins. Both the widget sandbox and the coding preview use the same
 /// listener by default, so the list is deduplicated; no wildcard, no

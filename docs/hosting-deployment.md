@@ -364,6 +364,22 @@ prefix. The router replaces incoming `X-Forwarded-For`, `X-Forwarded-Proto` and
 example overwrites `X-Forwarded-For` with `$remote_addr`; do not append or trust
 headers from clients or an unconfigured proxy/CDN.
 
+Both router and content node resolve the transport peer from the existing
+`ConnectionInfoExt` supplied by `eggserve-server` (with `ConnectInfo` retained for
+direct listeners). The router charges the effective client address
+unconditionally, and a content node skips only the duplicate address charge when it
+verifies the configured shared router token; a direct node request still charges
+once. When no transport peer can be resolved, forwarded headers are untrusted and
+the router charges one fixed bounded sentinel bucket (`0.0.0.0:0`), never an
+attacker-supplied header value. The effective client address and effective HTTPS
+scheme also drive login rate keys, secure cookies, HSTS and the node admin audit
+source address.
+
+Router and node static fallbacks use the same CSP builder and security headers,
+including configured plugin/widget/preview origins and the no-network CSP for
+`data-worker-*.js`. The router static path opens no account storage. HSTS is
+emitted only when the effective scheme is HTTPS.
+
 For a request that traverses the router, the router charges the source-address
 bucket before account/session resolution. A content node skips its address
 charge only when it verifies the configured shared router token on the
@@ -569,7 +585,7 @@ Admin account, placement and backup listings use keyset pagination. Pass optiona
 
 The worker portion of `GET /api/v1/readyz` is now scoped to the serving node: queue depth, live-lease status and placement count do not materialize other nodes' rows. `stale_backup_accounts` remains an installation-wide count, refreshed through a per-node single-flight cache with a maximum 60-second age. The backup freshness listing uses the same bounded account page and cached global summary.
 
-Backup projection processes at most 256 placements per pass, keeps a rotating keyset cursor across passes, and batches settings, existing-item reads and enqueue. Schedule projection and schedule seeding also work a bounded account page at a time. This avoids an installation-wide scan per tick without adding a schema-10 backup-due table; backup due scheduling still reads bounded placement pages.
+Backup projection returns at most 256 ready placements for the local node per page, using the existing `(node_id, state)` index and an account-id keyset cursor. The index does not include account id: SQLite uses it with `USE TEMP B-TREE FOR ORDER BY`, and Postgres uses it with a `Sort Key: account_id`. Returned placement batches and subsequent settings, work-item and enqueue batches are capped, but these query plans do not establish database work bounded by the page size. No migration or index change was made. Schedule projection and seeding work one bounded account page at a time. Both in-memory cursors advance only after page reads and writes succeed; an error retries the same page on the next tick.
 
 `EGGUI_WORKER_CONCURRENCY` controls total in-flight worker items (default 4, valid 1–32). Invalid or out-of-range values log a warning and use 4. Claims rotate through enabled kinds, offering a slot to each due kind before filling a second slot; with one slot the starting kind rotates between claims. Each pass makes at most the available-slot count multiplied by enabled kinds in claim calls, and total work remains within the configured limit.
 
@@ -625,14 +641,32 @@ malformed or out-of-range values fall back to 4 with a warning. If all staging
 slots are occupied, the request gets HTTP 503 `upload_busy` with `Retry-After: 1`
 before the body is read. On Unix the staging directory is mode 0700 and files are
 0600. The streaming limit remains 25 MiB per attachment (with the existing 64 MiB
-request cap); files are removed on success, error or cancellation, and stale files
-are swept at startup. Peak staging disk is bounded by the configured concurrency
-times 25 MiB plus small filesystem overhead (100 MiB at the default concurrency).
+request cap); normal completion and read/generation errors clean staged files and
+release permits, and stale files are swept at startup. Peak staging disk is bounded
+by the configured concurrency times 25 MiB plus small filesystem overhead (100 MiB
+at the default concurrency).
+
 Local blob installs are hash-checked and atomic; bucket puts stream the staged file
-through a single signed PUT. The node-wide attachment barrier covers publication
-only, not body receipt, classification, S3 transfer or extraction. Existing
-per-account scheduled-backup consistency is unchanged; H028 measures whether an
-additional per-account barrier is needed.
+through a single signed PUT. One canonical node-wide attachment barrier root (the
+node's base data directory, or the content store parent for a single-owner layout)
+is shared by upload publication, delete, GC/sweep, Library purge and the backup
+shared lock. The barrier covers publication only, not body receipt,
+classification, S3 transfer or extraction. Staged local publication syncs the
+object temporary file before the object rename and the metadata temporary before
+the metadata rename; a sync failure cleans both temporaries and publishes nothing.
+
+A publication guard is armed after the backend object write and before catalogue
+registration and disarmed after registration. On explicit errors it awaits
+reference-safe cleanup under the canonical barrier; on a dropped future or panic
+it spawns a bounded current-runtime cleanup. Cleanup re-checks content references
+and removes only an unreferenced object, catalogue row and cache entry, so it
+preserves bytes another upload registered for the same SHA. A `SIGKILL` between
+the object write and catalogue registration cannot run this guard and may leave an
+un-catalogued object until sweep or operator cleanup; that hard-crash window is
+documented and not claimed closed. A crash before the local staged rename
+publishes neither an object nor a catalogue row, and staged temporaries are subject
+to the startup sweep. Existing per-account scheduled-backup consistency is
+unchanged; H028 measures whether an additional per-account barrier is needed.
 
 When the control-plane read that selects the account's backend fails, or when
 the stored backend name is not `local` or `s3`, attachment operations fail
@@ -714,7 +748,13 @@ The login limiter allows five failed attempts per normalized username and
 effective client-address pair in a rolling 15-minute window. It is in-memory and
 per process, so failures are not shared across routers and restart clears them.
 Its map is capped at 4,096 keys and six timestamps per key; expired entries and
-oldest unlocked entries are reclaimed, while active lockouts are not evicted.
+oldest unlocked entries are reclaimed, while active lockouts are never evicted.
+When all 4,096 keys hold active lockouts, an unseen key is refused fail-closed
+with the same bounded HTTP 429 `rate_limited` response and `Retry-After` before
+account lookup or password hashing, while existing lockouts keep their normal
+threshold and expiry. The refusal is the same for existing and unknown unseen
+usernames, so it creates no username-existence or timing oracle. The limiter is
+process-local; cross-process login limiting would require a shared store.
 The Server tab controls per-account API requests/minute and burst, global
 per-source-address requests/minute and burst, and concurrent SSE streams per
 account. Defaults are 600/minute, burst 600, and 8 streams. Limits are persisted
@@ -772,10 +812,23 @@ cardinality. Scrape each server role separately; the values are per process.
 
 `eggui_store_busy_total` counts SQLite operations that returned busy or locked;
 the store keeps its existing five-second busy timeout and has no retry loop.
-`eggui_control_ops_total` is counted at the `ControlStore` boundary and is the
-input for measuring control operations per request before and after hot-path
-changes. `eggui_events_appended_total` and `eggui_event_flush_ms` cover the
-generation-event append and coalescing-flush paths.
+`eggui_control_ops_total` counts only the eight instrumented families
+(`account_read`, `session_lookup`, `session_touch`, `permissions_read`,
+`rate_charge`, `node_read`, `placement_read`, `work_queue`). `session_epoch`,
+settings, audit and quota reads are outside the counter, so these values are not
+installation-wide control totals. Every scraped value is process-local; scrape
+each server role separately. For router-topology runs, set
+`EGGUI_ROUTER_METRICS_ADDR` on the router to a loopback IPv4 or IPv6 address
+with a non-zero port (for example `127.0.0.1:9091`). It is unset by default; the
+listener serves the same bounded identifier-free metrics text, opens no account
+database, adds no public route and refuses non-loopback addresses (including
+`0.0.0.0`, `[::]`, hostnames and port 0) at startup. Bench reports carry
+`control_ops_scope: "eight_closed_families"` and per-process
+`control_ops_by_process` entries with `measured`, `before` and `after`;
+`control_ops_summed` is emitted only when both processes are measured and the
+addition does not overflow. `eggui_events_appended_total` and
+`eggui_event_flush_ms` cover the generation-event append and coalescing-flush
+paths.
 
 ### Release measurement procedure
 

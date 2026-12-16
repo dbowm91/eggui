@@ -2,7 +2,7 @@
 
 Status: **closed** (2026-12-15; implementation commit `0cc2542` integrated). The implementation, functional gates and integrated validation pass. The H022 baseline and the integrated-branch post-change sample are recorded below: probe control operations per request fell by 24.7–27.8% and admin/readiness p95 improved at 200, 1,000 and 10,000 stored accounts; crud control operations halved and completion p95 was flat-to-improved within shared-host noise. No performance claim is made for rows not measured.
 
-Related: [H024 plan](../../implementation/hosting/024-control-plane-hot-path-authorization-caches-and-pools.md), [hosting roadmap](../../subsystems/hosting-roadmap.md), [active planning registry](../../registry.md), [deployment guide](../../../docs/hosting-deployment.md), and [ADR-0046](../../adrs/ADR-0046-control-plane-storage.md).
+Related: [H024 plan](../../implementation/hosting/024-control-plane-hot-path-authorization-caches-and-pools.md), [H030 closure](030-status.md), [hosting roadmap](../../subsystems/hosting-roadmap.md), [active planning registry](../../registry.md), [deployment guide](../../../docs/hosting-deployment.md), and [ADR-0046](../../adrs/ADR-0046-control-plane-storage.md).
 
 Implementation was developed in the `h024` worktree on top of `32a590c` and integrated as `0cc2542`; the record was updated after integrated validation on 2026-12-15. No control/content schema or migration changed.
 
@@ -64,7 +64,7 @@ Integrated commit `0cc2542`; root branch validation from `/Users/davidbowman/pro
 
 Before rows are H022 frozen-baseline release rows (`target/bench-baseline-bin/eggui`, sha256 `5303ac64…`, bench sha256 `59450fba…`). After rows used the integrated release server built from the current branch (sha256 `605ee77741db26b4b465afcd5861665cb01f557f862d47dc9911771e54ee29f5`) and the same bench binary, same host (Apple M4 Pro, 14 cores, 24 GiB RAM, macOS 26.6.2), single-node SQLite/local, 90 probe requests at 10 rps (probe) or 2 active accounts (crud). Host load was about 5.0 at the start of the sample. The after rows are the integrated H023–H027 branch, so they show the combined result and cannot isolate H024's share; H024's own tests separately prove cache hits, invalidation and atomic charging. After-row RSS is not claimed because the baseline monitor sidecar's path filter did not match the integrated binary.
 
-| Row | Control ops (before → after) | Ops/request (before → after) | p95 (before → after) |
+| Row | Counted control ops, eight families (before → after) | Ops/request (before → after) | p95 (before → after) |
 |---|---:|---:|---|
 | probe-200 | 544 → 393 | 6.04 → 4.37 (−27.8%) | accounts 6.2 → 1.29 ms; nodes 6.5 → 1.13 ms; readyz 9.9 → 1.29 ms |
 | probe-1000 | 546 → 397 | 6.07 → 4.41 (−27.4%) | accounts 9.4 → 1.74 ms; nodes 13.0 → 1.09 ms; readyz 15.4 → 1.86 ms |
@@ -73,7 +73,7 @@ Before rows are H022 frozen-baseline release rows (`target/bench-baseline-bin/eg
 | crud-200 repeat | 44 → 22 | — | completion 43.9 → 34.1 ms; first-event 8.3 → 2.4 ms |
 | crud-10000 | 44 → 22 | — | completion 47.3 → 36.9 ms; first-event 18.9 → 4.47 ms |
 
-Raw reports remain in the ignored `target/bench-baseline-reports/` and `target/bench-integrated-reports/` directories. Probe control-operation breakdown confirmed the expected cache effect: `permissions_read` went from 61 to 0 on all three probe rows, and `account_read` fell from 151→61, 153→65 and 152→82. Rate charging remained one charge per request (152 per row). Crud control operations halved because account and permission reads dropped to 0 while rate charges stayed at 22. No row reported a store busy event or HTTP/probe failure.
+The before and after columns count only the eight instrumented families in `eggui_control_ops_total`; they are not installation totals. The single-node before and after rows are content-node process counts; H030 records the metric-scope correction and the separate dual-process router-topology rows. Raw reports remain in the ignored `target/bench-baseline-reports/` and `target/bench-integrated-reports/` directories. Probe control-operation breakdown confirmed the expected cache effect: `permissions_read` went from 61 to 0 on all three probe rows, and `account_read` fell from 151→61, 153→65 and 152→82. Rate charging remained one charge per request (152 per row). Crud control operations halved because account and permission reads dropped to 0 while rate charges stayed at 22. No row reported a store busy event or HTTP/probe failure.
 
 ## Rate timestamp-marker risk
 

@@ -1,7 +1,7 @@
 # Capacity baseline and release load measurements — 2026-12-14
 
 Date: 2026-12-14 (runs started 2026-12-14 22:4x and completed 2026-12-15 00:0x local host time).
-Status: evidence note for [H022](../implementation/hosting/022-capacity-baseline-and-release-load-measurements.md); closure at [022-status.md](../closure/hosting/022-status.md). This note records **measured** release-build numbers only. No debug run is used as a capacity claim.
+Status: evidence note for [H022](../implementation/hosting/022-capacity-baseline-and-release-load-measurements.md); closure at [022-status.md](../closure/hosting/022-status.md), with the metric-scope, process-scope and dual-process router-topology re-measurement in [H030](../closure/hosting/030-status.md). This note records **measured** release-build numbers only. No debug run is used as a capacity claim.
 
 ## 1. Host, profiles, binaries, and method
 
@@ -27,7 +27,7 @@ All rows use release `eggui` + `eggui-bench`, topology `single`, control `sqlite
 
 ### 200 stored accounts
 
-| Row | Setup s | Wall ms | First p95 ms | Complete p95 ms | Control | Store ops | Opens (per op) | Busy | Events/flushes | Replay | Probe/corpus p95 | Server RSS MiB | CPU s |
+| Row | Setup s | Wall ms | First p95 ms | Complete p95 ms | Counted control ops | Store ops | Opens (per op) | Busy | Events/flushes | Replay | Probe/corpus p95 | Server RSS MiB | CPU s |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|
 | idle-200 | 1.2 | 0 | – | – | 4 | 0 | 0 (0) | 0 | 0/0 | 0 | – | 183.2 | 3.6 |
 | crud-200 | 1.4 | 116 | 13.0 | 49.5 | 44 | 162 | 0 (0) | 0 | 8/2 | 8 | – | 174.4 | 4.1 |
@@ -39,7 +39,7 @@ All rows use release `eggui` + `eggui-bench`, topology `single`, control `sqlite
 
 ### 1,000 stored accounts
 
-| Row | Setup s | Wall ms | First p95 ms | Complete p95 ms | Control | Store ops | Opens (per op) | Busy | Events/flushes | Replay | Probe/corpus p95 | Server RSS MiB | CPU s |
+| Row | Setup s | Wall ms | First p95 ms | Complete p95 ms | Counted control ops | Store ops | Opens (per op) | Busy | Events/flushes | Replay | Probe/corpus p95 | Server RSS MiB | CPU s |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|
 | idle-1000 | 3.1 | 0 | – | – | 4 | 0 | 0 (0) | 0 | 0/0 | 0 | – | 183.5 | 17.2 |
 | crud-1000 | 3.4 | 92 | 6.6 | 34.2 | 44 | 160 | 0 (0) | 0 | 8/2 | 8 | – | 189.0 | 18.1 |
@@ -51,7 +51,7 @@ All rows use release `eggui` + `eggui-bench`, topology `single`, control `sqlite
 
 ### 10,000 stored accounts
 
-| Row | Setup s | Wall ms | First p95 ms | Complete p95 ms | Control | Store ops | Opens (per op) | Busy | Events/flushes | Replay | Probe/corpus p95 | Server RSS MiB | CPU s |
+| Row | Setup s | Wall ms | First p95 ms | Complete p95 ms | Counted control ops | Store ops | Opens (per op) | Busy | Events/flushes | Replay | Probe/corpus p95 | Server RSS MiB | CPU s |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|
 | idle-10000 | 78.0 | 0 | – | – | 4 | 0 | 0 (0) | 0 | 0/0 | 0 | – | 317.4 | 465.4 |
 | crud-10000 | 84.3 | 155 | 18.9 | 47.3 | 44 | 163 | 4 (0.025) | 0 | 8/2 | 8 | – | 297.1 | 496.9 |
@@ -63,21 +63,35 @@ All rows use release `eggui` + `eggui-bench`, topology `single`, control `sqlite
 
 **Reading the core matrix**
 
-- **Control calls per request.** Every probe row ran exactly 90 HTTP requests (30 each to `/api/v1/admin/accounts`, `/api/v1/admin/nodes`, `/api/v1/readyz`) at 10 rps with 0 failures. Total control operations were 544, 546, and 550 at 200, 1,000, and 10,000 stored accounts → **6.04, 6.07, and 6.11 control ops/request**. The closed metric breakdown at 200/1,000/10,000 was account_read 151/153/152, permissions_read 61/61/61, rate_charge 152/152/152, node_read 60/60/60, placement_read 60/60/60, work_queue 60/60/60, session_lookup 0/0/1, session_touch 0/0/4. For stream/replay rows the raw totals include the 43 corpus-open requests; e.g. stream-10-s200 307 control ops (74 account_read, 74 permissions_read, 148 rate_charge, 9 session_lookup) and stream-50-s200 825 ops; replay-10-s200 347 and replay-50-s200 1,025 ops. crud rows consistently used 44 control ops (11 account_read, 11 permissions_read, 22 rate_charge). These are the H024 before figures.
+- **Counted control calls per request (eight instrumented families).** Every probe row ran exactly 90 HTTP requests (30 each to `/api/v1/admin/accounts`, `/api/v1/admin/nodes`, `/api/v1/readyz`) at 10 rps with 0 failures. Counted control operations were 544, 546, and 550 at 200, 1,000, and 10,000 stored accounts → **6.04, 6.07, and 6.11 counted ops/request**. `eggui_control_ops_total` counts only the eight instrumented families (`account_read`, `session_lookup`, `session_touch`, `permissions_read`, `rate_charge`, `node_read`, `placement_read`, `work_queue`); `session_epoch`, settings, audit and quota reads are outside the counter, so these numbers are not installation-wide control totals. The closed metric breakdown at 200/1,000/10,000 was account_read 151/153/152, permissions_read 61/61/61, rate_charge 152/152/152, node_read 60/60/60, placement_read 60/60/60, work_queue 60/60/60, session_lookup 0/0/1, session_touch 0/0/4. For stream/replay rows the raw totals include the 43 corpus-open requests; e.g. stream-10-s200 307 control ops (74 account_read, 74 permissions_read, 148 rate_charge, 9 session_lookup) and stream-50-s200 825 ops; replay-10-s200 347 and replay-50-s200 1,025 ops. crud rows consistently used 44 control ops (11 account_read, 11 permissions_read, 22 rate_charge). These are the H024 before figures.
 - **H007 store opens and busy.** `eggui_store_busy_total` stayed **0** in every row, including all stream-50 rows. Pool connection opens per store operation were 0 on warm crud-200/1000, 0.025 on crud-10000 (4 opens/163 ops), 0.069–0.244 on 10/50-stream and replay rows, and 1.33 / 1.12 on probe-1000 / probe-10000 (more opens than recorded ops because some opens occur outside timed op wrappers). The SQLite pool reuses connections; no SQLITE_BUSY failure occurred.
 - **H008 first-event and replay.** Current p95 first-event latency is measured for every stream/replay row: 117.2 ms (stream-10-s200) → 1271.0 ms (stream-50-s200), 61.7 → 1087.4 ms at 1000, 89.6 → 1171.7 ms at 10000; replay p95 is 48.6 → 816.4 ms (200), 82.5 → 1113.0 ms (1000), 66.0 → 1558.2 ms (10000). The two named metric families are live: 40 events/10 flushes (10 streams) and 200 events/50 flushes (50 streams), with per-stream flush duration reported in the scrape. Historical pre-H008 before/after numbers cannot be reconstructed from this baseline; these are the new measured baseline values.
 - **Scaling shape.** Stored-account count changes setup cost and readiness/admin p95 (probe accounts p95 6.2 → 9.4 → 33.2 ms; readyz 9.9 → 15.4 → 42.4 ms) but leaves crud p95 and 10-stream scenario p95 roughly flat. Concurrent streaming/replay is the dominant latency and memory driver: stream-50 p95 is 800–1550 ms across stored counts, and at 200/1,000 stored accounts whole-invocation server RSS grows from ~360–440 MiB at 10 streams to ~650–770 MiB at 50 streams (with the 1 GiB corpus and setup included); at 10,000 stored accounts the 10k fixture setup peak raises even 10-stream rows to 641–733 MiB. **Highest tested point with no HTTP failure or store-busy event:** 50 concurrent streams / 50 active accounts at 200, 1,000, and 10,000 stored accounts, and 10,000 stored accounts for idle/crud/probe. 100 concurrent streams was not measurable on this frozen binary (see §4).
 
 ## 3. Shared-control and topology rows
 
-| Row | Setup s | Wall ms | First p95 ms | Complete p95 ms | Control | Store ops | Opens (per op) | Busy | Events/flushes | Replay | Corpus-open p95 | Server RSS MiB | CPU s |
+The two rows in this section are **historical content-node-only** observations from the H022 baseline run: the public scrape reached only the content-node process, so the counts exclude the router process's own control calls. They are retained as historical evidence, not installation totals. [H030](../closure/hosting/030-status.md) corrected the provenance and added the dual-process re-measurement below.
+
+| Row | Setup s | Wall ms | First p95 ms | Complete p95 ms | Counted control ops (content-node process) | Store ops | Opens (per op) | Busy | Events/flushes | Replay | Corpus-open p95 | Server RSS MiB | CPU s |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | router-pg-s3-stream-10-s200 | 57.7 | 9842 | 82.2 | 90.1 | 442 | 2618 | 512 (0.196) | 0 | 40/10 | 37 | 327.4 (p50 166.1) | 1430.1 | 58.2 |
 | router-pg-probe-200 | 26.2 | 8908 | – | – | 396 | 445 | 251 (0.564) | 0 | 0/0 | 0 | – | 937.4 | 26.3 |
 
-- **`router-pg-s3-stream-10-s200`** used 200 stored / 10 active / 10 streams, topology `router` (content node + router roles of the frozen baseline binary), Postgres control (`eggui_bench` recreated empty before the run), and S3 attachments against local MinIO (`eggui-bench` bucket). The 1 GiB corpus uploaded and read back through the router with 43 requests, 0 failures, p50 166.1 ms / p95 327.4 ms / p99 336.7 ms (the same corpus on local disk was ~59–77 ms p95). Control ops: account_read 77, permissions_read 74, placement_read 74, rate_charge 148, session_lookup 10, session_touch 59 → 442 total. Wall includes the slower S3 corpus open; scenario completion p95 (90.1 ms) is comparable to the single-node 10-stream row. RSS is the summed max of content+router descendants over setup+scenario, including the S3 migration and corpus upload.
-- **`router-pg-probe-200`** used 200 stored accounts, Postgres control, local attachments, topology router. All 90 probe requests succeeded (0 failures): p95 accounts 8.66 ms, nodes 8.05 ms, readyz 1.24 ms. Control ops: account_read 92, permissions_read 61, node_read 30, placement_read 91, rate_charge 122, session_lookup 0, session_touch 0 → 396 total. Store ops 445 with 251 opens (0.564 opens/op). The readyz route on the router does not open content runtimes, so its latency is not comparable to the single-node readyz number.
-- Other topology/backend combinations (for example replay or crud through router+Postgres+S3) were not run; the two rows above are the shared-control/topology evidence for this baseline. No row failed.
+- **`router-pg-s3-stream-10-s200`** used 200 stored / 10 active / 10 streams, topology `router` (content node + router roles of the frozen baseline binary), Postgres control (`eggui_bench` recreated empty before the run), and S3 attachments against local MinIO (`eggui-bench` bucket). The 1 GiB corpus uploaded and read back through the router with 43 requests, 0 failures, p50 166.1 ms / p95 327.4 ms / p99 336.7 ms (the same corpus on local disk was ~59–77 ms p95). The public scrape reached only the content-node process (the router proxies `/api/v1/admin/metrics` to the node), so these are content-node-process counted control operations for the eight instrumented families: account_read 77, permissions_read 74, placement_read 74, rate_charge 148, session_lookup 10, session_touch 59 → 442. The router process's own control calls were not measured in this historical row; see the H030 dual-process re-measurement below. Wall includes the slower S3 corpus open; scenario completion p95 (90.1 ms) is comparable to the single-node 10-stream row. RSS is the summed max of content+router descendants over setup+scenario, including the S3 migration and corpus upload.
+- **`router-pg-probe-200`** used 200 stored accounts, Postgres control, local attachments, topology router. All 90 probe requests succeeded (0 failures): p95 accounts 8.66 ms, nodes 8.05 ms, readyz 1.24 ms. The public scrape reached only the content-node process, so these are content-node-process counted control operations for the eight instrumented families: account_read 92, permissions_read 61, node_read 30, placement_read 91, rate_charge 122, session_lookup 0, session_touch 0 → 396. The router process's own control calls were not measured in this historical row. Store ops 445 with 251 opens (0.564 opens/op). The readyz route on the router does not open content runtimes, so its latency is not comparable to the single-node readyz number.
+- Other topology/backend combinations (for example replay or crud through router+Postgres+S3) were not run; the two rows above are the historical content-node-only evidence for this baseline. No row failed.
+
+### H030 dual-process re-measurement (2026-12-15)
+
+H030 added an opt-in loopback-only router metrics listener (`EGGUI_ROUTER_METRICS_ADDR`) and reran only the two router-topology rows with the current release pair. Both processes were scraped before and after the scenario. The counts below use the eight closed instrumented families (`account_read`, `session_lookup`, `session_touch`, `permissions_read`, `rate_charge`, `node_read`, `placement_read`, `work_queue`) and are not installation totals.
+
+| Row | Setup ms | Wall ms | First p95 ms | Complete p95 ms | Content-node counted (before → after, Δ) | Router counted (before → after, Δ) | Summed counted (before → after, Δ) | Other measured values |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `router-pg-s3-stream-10-s200` | 46,273.0 | 5,540.8 | 29.1 | 63.1 | 19 → 272 (253) | 4 → 114 (110) | 23 → 386 (363) | 1 GiB corpus: 43 requests, 0 failures, p50 124.4 ms / p95 127.3 ms / p99 128.0 ms; store ops 1,319, opens 264, busy 0; events/flushes 40/10, replay 40 |
+| `router-pg-probe-200` | 25,954.4 | 8,905.1 | — | — | 20 → 294 (274) | 4 → 103 (99) | 24 → 397 (373) | 90/90 probe requests, 0 failures; p95 accounts 4.25 ms, nodes 5.91 ms, readyz 0.72 ms; store ops 455, opens 261, busy 0; 4.14 summed counted ops/request |
+
+- Both rows reported `control_ops_scope: "eight_closed_families"` and `measured: true` for both `content_node` and `router`; the summed values are arithmetic sums of the two measured deltas, not installed totals. The 363/373 counted operations replace the active router-topology figures in this note; the historical content-node-only rows (442/396) remain labelled historical above and are not directly comparable.
+- Archived ignored reports: `target/bench-h030-reports/router-pg-s3-stream-10-s200.json` and `target/bench-h030-reports/router-pg-probe-200.json`; both were checked for the configured S3 access and secret substrings with 0 occurrences. The mode-600 backend config files under ignored `target/bench-config/` are not committed.
 
 ## 4. Unmeasured rows and failures
 
@@ -115,6 +129,6 @@ These are observed units from the tables above; they are order-of-magnitude plan
 
 ## 7. References
 
-- [H022 plan](../implementation/hosting/022-capacity-baseline-and-release-load-measurements.md), [H022 closure](../closure/hosting/022-status.md).
+- [H022 plan](../implementation/hosting/022-capacity-baseline-and-release-load-measurements.md), [H022 closure](../closure/hosting/022-status.md), [H030 closure](../closure/hosting/030-status.md).
 - [H006 closure](../closure/hosting/006-status.md), [H007 closure](../closure/hosting/007-status.md), [H008 closure](../closure/hosting/008-status.md).
 - [2026-12-11 capacity review](2026-12-11-multi-tenant-capacity-and-scaling.md) — its modelled envelopes are superseded for rows measured above; unmeasured envelope entries remain modelled and are not capacity evidence.

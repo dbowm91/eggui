@@ -233,12 +233,8 @@ pub(crate) async fn restore_asset(state: AppState, AxumPath(id): AxumPath<String
 /// Delete forever. Only a trashed asset can be purged; message-referenced
 /// bytes are kept and only the Library row disappears.
 pub(crate) async fn purge_asset(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
-    let data_dir = state
-        .store
-        .path()
-        .parent()
-        .unwrap_or(std::path::Path::new("."));
-    let _barrier = match crate::local_ops::lock_attachments_async(data_dir, false).await {
+    let data_dir = state.attachment_barrier_root();
+    let _barrier = match crate::local_ops::lock_attachments_async(&data_dir, false).await {
         Ok(lock) => lock,
         Err(_) => return store_error(),
     };
@@ -278,12 +274,8 @@ pub(crate) async fn purge_asset(state: AppState, AxumPath(id): AxumPath<String>)
 }
 
 pub(crate) async fn empty_trash(state: AppState) -> Response {
-    let data_dir = state
-        .store
-        .path()
-        .parent()
-        .unwrap_or(std::path::Path::new("."));
-    let _barrier = match crate::local_ops::lock_attachments_async(data_dir, false).await {
+    let data_dir = state.attachment_barrier_root();
+    let _barrier = match crate::local_ops::lock_attachments_async(&data_dir, false).await {
         Ok(lock) => lock,
         Err(_) => return store_error(),
     };
@@ -443,12 +435,8 @@ async fn purge_expired(state: &AppState) {
     // The maintenance purge removes blobs, so it takes the same attachment
     // barrier as uploads, deletes and Local Ops backup. A busy barrier skips
     // this tick; the next six-hour tick retries.
-    let data_dir = state
-        .store
-        .path()
-        .parent()
-        .unwrap_or(std::path::Path::new("."));
-    let Ok(_barrier) = crate::local_ops::lock_attachments_async(data_dir, false).await else {
+    let data_dir = state.attachment_barrier_root();
+    let Ok(_barrier) = crate::local_ops::lock_attachments_async(&data_dir, false).await else {
         return;
     };
     let cutoff = now_ms() - LIBRARY_TRASH_RETENTION_MS;

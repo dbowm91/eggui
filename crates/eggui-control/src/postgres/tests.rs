@@ -172,6 +172,45 @@ async fn postgres_runs_shared_control_contract() {
     .await;
 }
 
+#[tokio::test]
+async fn postgres_node_scoped_page_can_use_the_existing_node_state_index() {
+    let Some(guard) = isolated().await else {
+        skip("node-scoped placement EXPLAIN");
+        return;
+    };
+    let mut transaction = guard.control.pool().begin().await.unwrap();
+    sqlx::query("SET LOCAL enable_seqscan = off")
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    let rows = sqlx::query(
+        "EXPLAIN SELECT account_id,node_id,generation,state,updated_at_ms FROM account_placement WHERE node_id=$1 AND state=$2 AND account_id>$3 ORDER BY account_id LIMIT $4",
+    )
+    .bind("node-a")
+    .bind("ready")
+    .bind("id-000")
+    .bind(257_i64)
+    .fetch_all(&mut *transaction)
+    .await
+    .unwrap();
+    let plan = rows
+        .iter()
+        .map(|row| row.get::<String, _>(0))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        plan.contains("account_placement_node"),
+        "node-scoped page should use the existing index: {plan}"
+    );
+    assert!(
+        plan.contains("Sort") || plan.contains("Index Scan"),
+        "{plan}"
+    );
+    eprintln!("Postgres node-scoped placement EXPLAIN: {plan}");
+    transaction.rollback().await.unwrap();
+    guard.close().await;
+}
+
 /// A plane that predates schema 7 upgrades in place, keeping its rows.
 ///
 /// The older shape is applied by hand so the test exercises the real path: a

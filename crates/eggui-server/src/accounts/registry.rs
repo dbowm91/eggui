@@ -14,6 +14,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use super::paths::{AccountError, AccountPaths};
 use super::runtime::AccountRuntime;
+use crate::blob_ops::cache::BlobReadCache;
 
 /// The bound on open account runtimes. The plan measures the descriptor
 /// cost of one runtime; the bound keeps a public host inside it.
@@ -48,6 +49,9 @@ struct Inner {
     /// recorded. The first open is the only one that can change the recorded
     /// version, because the open is what runs the migration.
     recorded: Mutex<HashSet<String>>,
+    /// H033: the node-wide verified read cache cleared when an account
+    /// runtime is closed or evicted.
+    cache: Arc<BlobReadCache>,
 }
 
 /// The open account runtimes.
@@ -67,6 +71,21 @@ impl AccountRegistry {
         data_dir: impl Into<PathBuf>,
         limit: usize,
     ) -> Self {
+        Self::new_with_limit_and_cache(
+            control,
+            data_dir,
+            limit,
+            crate::blob_service::node_read_cache(),
+        )
+    }
+
+    /// Build a registry with an explicit runtime bound and read cache.
+    pub fn new_with_limit_and_cache(
+        control: Arc<ControlStore>,
+        data_dir: impl Into<PathBuf>,
+        limit: usize,
+        cache: Arc<BlobReadCache>,
+    ) -> Self {
         assert!(
             (1..=256).contains(&limit),
             "runtime limit must be in 1..=256"
@@ -79,6 +98,7 @@ impl AccountRegistry {
                 state: Mutex::new(State::default()),
                 opens: Mutex::new(HashMap::new()),
                 recorded: Mutex::new(HashSet::new()),
+                cache,
             }),
         }
     }
@@ -216,6 +236,8 @@ impl AccountRegistry {
         eggui_core::metrics::global()
             .account_runtime_open
             .set(state.entries.len() as i64);
+        drop(state);
+        self.inner.cache.remove_account_now(account_id);
         Ok(())
     }
 
@@ -293,9 +315,10 @@ impl AccountRegistry {
             .lock()
             .map_err(|_| AccountError("The account registry is not available.".into()))?;
         if state.entries.len().saturating_add(state.pending_open) >= self.inner.limit {
-            if !evict_lru_unpinned(&mut state) {
+            let Some(victim) = evict_lru_unpinned(&mut state) else {
                 return Err(RuntimeError::NodeCapacityReached);
-            }
+            };
+            self.inner.cache.remove_account_now(&victim);
             eggui_core::metrics::global()
                 .account_runtime_open
                 .set(state.entries.len() as i64);
@@ -345,8 +368,8 @@ fn touch(state: &mut State, account_id: &str) {
     state.order.push(account_id.to_owned());
 }
 
-/// Evict one least-recently-used unpinned runtime.
-fn evict_lru_unpinned(state: &mut State) -> bool {
+/// Evict one least-recently-used unpinned runtime, returning its account id.
+fn evict_lru_unpinned(state: &mut State) -> Option<String> {
     let victim = state
         .order
         .iter()
@@ -356,13 +379,10 @@ fn evict_lru_unpinned(state: &mut State) -> bool {
                 .get(*id)
                 .is_some_and(|entry| entry.pinned == 0)
         })
-        .cloned();
-    let Some(victim) = victim else {
-        return false;
-    };
+        .cloned()?;
     state.entries.remove(&victim);
     state.order.retain(|id| id != &victim);
-    true
+    Some(victim)
 }
 
 /// A typed failure from opening a runtime.
@@ -562,5 +582,55 @@ mod tests {
             assert!(registry.open_count() <= registry.limit());
         }
         assert!(registry.open_count() <= 2);
+    }
+
+    #[tokio::test]
+    async fn h033_registry_close_and_eviction_invalidate_the_node_read_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let control = Arc::new(
+            ControlStore::open_sync(directory.path().join("control.sqlite3"))
+                .expect("the control store opens"),
+        );
+        let cache = Arc::new(crate::blob_ops::cache::BlobReadCache::new(1024));
+        let registry = AccountRegistry::new_with_limit_and_cache(
+            control,
+            directory.path().join("data"),
+            1,
+            cache.clone(),
+        );
+        registry.runtime("tenant-a").await.unwrap();
+        let bytes_a = b"tenant a cached bytes";
+        let sha_a = crate::blob::sha256_hex(bytes_a);
+        assert!(
+            cache
+                .put("tenant-a", &sha_a, bytes::Bytes::from_static(bytes_a))
+                .await
+        );
+        registry.close("tenant-a").await.unwrap();
+        assert!(
+            cache.get("tenant-a", &sha_a).await.is_none(),
+            "closing a runtime must clear that account's cached bytes"
+        );
+
+        registry.runtime("tenant-a").await.unwrap();
+        assert!(
+            cache
+                .put("tenant-a", &sha_a, bytes::Bytes::from_static(bytes_a))
+                .await
+        );
+        registry.runtime("tenant-b").await.unwrap();
+        assert_eq!(registry.open_accounts(), vec!["tenant-b"]);
+        assert!(
+            cache.get("tenant-a", &sha_a).await.is_none(),
+            "evicting a runtime must clear that account's cached bytes"
+        );
+        let bytes_b = b"tenant b cached bytes";
+        let sha_b = crate::blob::sha256_hex(bytes_b);
+        assert!(
+            cache
+                .put("tenant-b", &sha_b, bytes::Bytes::from_static(bytes_b))
+                .await
+        );
+        assert!(cache.get("tenant-b", &sha_b).await.is_some());
     }
 }

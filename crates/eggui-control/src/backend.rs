@@ -1341,6 +1341,48 @@ impl ControlStore {
         Ok(ControlPage { items, next_cursor })
     }
 
+    /// Read one keyset page of ready placements assigned to `node_id`.
+    ///
+    /// The limit is deliberately validated rather than clamped so callers can
+    /// rely on the page bound they requested. The existing node/state index
+    /// supplies the node filter; `account_id` remains the stable page key.
+    pub async fn list_placements_page_for_node(
+        &self,
+        node_id: &str,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<ControlPage<AccountPlacement>, ControlError> {
+        if !(1..=1000).contains(&limit) {
+            return Err(ControlError("invalid_limit".into()));
+        }
+        let after = cursor.map(decode_placement_cursor).transpose()?;
+        record_control_operation(ControlOperation::PlacementRead);
+        let mut items = match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .list_placements_page_for_node(node_id, limit, after)
+                    .await?
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .list_placements_page_for_node(node_id, limit, after)
+                    .await?
+            }
+        };
+        let has_more = items.len() > limit;
+        if has_more {
+            items.truncate(limit);
+        }
+        let next_cursor = if has_more {
+            items
+                .last()
+                .map(|placement| encode_placement_cursor(&placement.account_id))
+        } else {
+            None
+        };
+        Ok(ControlPage { items, next_cursor })
+    }
+
     /// Count placements grouped by node without materializing placement rows.
     pub async fn placement_count_by_node(&self) -> Result<BTreeMap<String, i64>, ControlError> {
         record_control_operation(ControlOperation::PlacementRead);

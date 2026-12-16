@@ -235,6 +235,44 @@ impl AccountContext {
     }
 }
 
+/// The transport-authenticated peer, preferring EggServe's connection
+/// metadata and falling back to axum's framework metadata for direct tests.
+pub(crate) fn transport_peer(extensions: &axum::http::Extensions) -> Option<SocketAddr> {
+    extensions
+        .get::<eggserve_server::interop::ConnectionInfoExt>()
+        .and_then(|info| info.0.remote_addr)
+        .or_else(|| {
+            extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|info| info.0)
+        })
+}
+
+/// Resolve the peer used by both roles. An absent peer becomes one fixed
+/// loopback-ineligible sentinel, never a skipped charge or a header-derived
+/// value.
+pub(crate) fn preferred_peer(
+    transport: Option<SocketAddr>,
+    framework: Option<SocketAddr>,
+) -> SocketAddr {
+    transport
+        .or(framework)
+        .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0))
+}
+
+/// The single request-peer helper shared by the node and router.
+pub(crate) fn request_peer<B>(request: &axum::http::Request<B>) -> SocketAddr {
+    let transport = request
+        .extensions()
+        .get::<eggserve_server::interop::ConnectionInfoExt>()
+        .and_then(|info| info.0.remote_addr);
+    let framework = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0);
+    preferred_peer(transport, framework)
+}
+
 /// The peer address when the listener provides one. Some adapters do not,
 /// so it is optional and never required to answer a request.
 #[derive(Debug, Clone, Copy)]
@@ -258,12 +296,7 @@ where
         parts: &mut axum::http::request::Parts,
         _state: &S,
     ) -> Result<Self, Self::Rejection> {
-        Ok(PeerAddr(
-            parts
-                .extensions
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|info| info.0),
-        ))
+        Ok(PeerAddr(transport_peer(&parts.extensions)))
     }
 }
 
@@ -497,6 +530,7 @@ impl LoginLimiter {
 
     /// The wait before another attempt is allowed, or `None` when the
     /// account is not locked.
+    #[cfg(test)]
     pub fn retry_after(&self, username: &str, source: &str) -> Option<Duration> {
         let key = Self::key(username, source);
         let mut failures = self
@@ -516,21 +550,31 @@ impl LoginLimiter {
         Some(LOGIN_FAILURE_WINDOW.saturating_sub(now.duration_since(oldest)))
     }
 
-    /// Record one failed login.
-    pub fn record_failure(&self, username: &str, source: &str) {
-        let key = Self::key(username, source);
-        let mut failures = self
-            .failures
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let now = Instant::now();
+    fn prune_expired(failures: &mut HashMap<String, Vec<Instant>>, now: Instant) {
         failures.retain(|_, stamps| {
             stamps.retain(|stamp| now.duration_since(*stamp) < LOGIN_FAILURE_WINDOW);
             !stamps.is_empty()
         });
-        if !failures.contains_key(&key) && failures.len() >= MAX_LOGIN_FAILURE_KEYS {
-            // Expired keys were removed above. Reclaim an unlocked key; never
-            // evict an active lockout just to admit a new username.
+    }
+
+    /// Admit one key under the map's existing bound. A locked key is refused
+    /// with its remaining wait; an unseen key is refused when every slot is
+    /// occupied by an active lockout. No locked key is evicted.
+    fn admit_locked(
+        failures: &mut HashMap<String, Vec<Instant>>,
+        key: &str,
+        now: Instant,
+    ) -> Result<(), Duration> {
+        if let Some(stamps) = failures.get(key) {
+            if stamps.len() >= LOGIN_FAILURE_LIMIT {
+                let oldest = stamps.first().copied().unwrap_or(now);
+                return Err(LOGIN_FAILURE_WINDOW.saturating_sub(now.duration_since(oldest)));
+            }
+            return Ok(());
+        }
+        if failures.len() >= MAX_LOGIN_FAILURE_KEYS {
+            // Expired keys were removed by the caller. Reclaim an unlocked key
+            // only when one exists; never evict an active lockout.
             let oldest_unlocked = failures
                 .iter()
                 .filter(|(_, stamps)| stamps.len() < LOGIN_FAILURE_LIMIT)
@@ -540,13 +584,67 @@ impl LoginLimiter {
                 Some(oldest) => {
                     failures.remove(&oldest);
                 }
-                None => return,
+                None => {
+                    let wait = failures
+                        .values()
+                        .filter_map(|stamps| stamps.first().copied())
+                        .map(|oldest| {
+                            LOGIN_FAILURE_WINDOW.saturating_sub(now.duration_since(oldest))
+                        })
+                        .min()
+                        .unwrap_or(LOGIN_FAILURE_WINDOW)
+                        .max(Duration::from_millis(1));
+                    return Err(wait);
+                }
             }
         }
+        failures.insert(key.to_owned(), Vec::new());
+        Ok(())
+    }
+
+    /// Reserve or admit the key before the password hash runs. At capacity an
+    /// unseen key is refused fail-closed, without looking up the username or
+    /// touching Argon2.
+    pub fn begin_attempt(&self, username: &str, source: &str) -> Result<(), Duration> {
+        let key = Self::key(username, source);
+        let mut failures = self
+            .failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        Self::prune_expired(&mut failures, now);
+        Self::admit_locked(&mut failures, &key, now)
+    }
+
+    /// Drop an empty reservation when a login request ends in a control or
+    /// verification error before it records a failure.
+    pub fn release_attempt(&self, username: &str, source: &str) {
+        let key = Self::key(username, source);
+        let mut failures = self
+            .failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if failures.get(&key).is_some_and(Vec::is_empty) {
+            failures.remove(&key);
+        }
+    }
+
+    /// Record one failed login. Returns the bounded retry wait instead of
+    /// dropping the failure when the map is full of active lockouts.
+    pub fn record_failure(&self, username: &str, source: &str) -> Result<(), Duration> {
+        let key = Self::key(username, source);
+        let mut failures = self
+            .failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        Self::prune_expired(&mut failures, now);
+        Self::admit_locked(&mut failures, &key, now)?;
         let stamps = failures.entry(key).or_default();
         if stamps.len() < MAX_LOGIN_FAILURE_TIMESTAMPS {
             stamps.push(now);
         }
+        Ok(())
     }
 
     /// Forget the failures of one key after a successful login.
@@ -716,14 +814,19 @@ pub async fn login(
         .unwrap_or(state.secure_cookies);
     let username = payload.username.trim().to_owned();
     let source = source_for_request(peer, security.as_ref());
-    // The lock is checked before the hash comparison, so a locked account
-    // costs nothing and answers the same way for every caller.
-    if let Some(wait) = state.limiter.retry_after(&username, &source) {
+    // Admission runs before the account lookup and the hash comparison: a
+    // locked key and a full map both refuse with the same bounded response
+    // and cost no Argon2 work. A new key is reserved so concurrent attempts
+    // cannot bypass the bound.
+    if let Err(wait) = state.limiter.begin_attempt(&username, &source) {
         return rate_limited(wait);
     }
     let account = match state.control.account_by_username(&username).await {
         Ok(account) => account,
-        Err(error) => return control_failure(&error),
+        Err(error) => {
+            state.limiter.release_attempt(&username, &source);
+            return control_failure(&error);
+        }
     };
     let verified = match &account {
         Some(account) => {
@@ -731,27 +834,37 @@ pub async fn login(
                 .await
             {
                 Ok(verified) => verified,
-                Err(error) => return control_failure(&error),
+                Err(error) => {
+                    state.limiter.release_attempt(&username, &source);
+                    return control_failure(&error);
+                }
             }
         }
         None => {
             // An unknown username costs the same gated verification as a known one.
             if let Err(error) = crate::password_hash::verify_dummy_password(&payload.password).await
             {
+                state.limiter.release_attempt(&username, &source);
                 return control_failure(&error);
             }
             false
         }
     };
     if !verified {
-        state.limiter.record_failure(&username, &source);
+        if let Err(wait) = state.limiter.record_failure(&username, &source) {
+            return rate_limited(wait);
+        }
         return invalid_credentials();
     }
     let account = match account {
         Some(account) => account,
-        None => return invalid_credentials(),
+        None => {
+            state.limiter.release_attempt(&username, &source);
+            return invalid_credentials();
+        }
     };
     if account.state != "active" {
+        state.limiter.release_attempt(&username, &source);
         return account_disabled("This account is disabled.");
     }
     state.limiter.reset(&username, &source);
@@ -844,7 +957,7 @@ pub async fn change_password(
         Ok(None) => return unauthenticated("A valid session is required."),
         Err(error) => return control_failure(&error),
     };
-    if let Some(wait) = state.limiter.retry_after(&account.username, &source) {
+    if let Err(wait) = state.limiter.begin_attempt(&account.username, &source) {
         return rate_limited(wait);
     }
     let verified = match crate::password_hash::verify_password(
@@ -854,10 +967,15 @@ pub async fn change_password(
     .await
     {
         Ok(verified) => verified,
-        Err(error) => return control_failure(&error),
+        Err(error) => {
+            state.limiter.release_attempt(&account.username, &source);
+            return control_failure(&error);
+        }
     };
     if !verified {
-        state.limiter.record_failure(&account.username, &source);
+        if let Err(wait) = state.limiter.record_failure(&account.username, &source) {
+            return rate_limited(wait);
+        }
         return invalid_credentials();
     }
     let hash = match crate::password_hash::hash_password(&payload.new_password).await {
@@ -877,6 +995,7 @@ pub async fn change_password(
         let session_hash = token::hash_session_token(&raw_token);
         state.sessions.invalidate(&session_hash);
     }
+    state.limiter.reset(&account.username, &source);
     // The change rotates the session token: every session of the account goes.
     let updated = Account {
         must_change_password: false,
@@ -1370,12 +1489,13 @@ mod tests {
         let limiter = LoginLimiter::new();
         for _ in 0..LOGIN_FAILURE_LIMIT {
             assert!(limiter.retry_after("admin", "127.0.0.1").is_none());
-            limiter.record_failure("admin", "127.0.0.1");
+            limiter.record_failure("admin", "127.0.0.1").unwrap();
         }
         let wait = limiter.retry_after("admin", "127.0.0.1").unwrap();
         assert!(wait <= LOGIN_FAILURE_WINDOW);
         assert!(limiter.retry_after("ADMIN", "127.0.0.1").is_some());
         assert!(limiter.retry_after("admin", "127.0.0.2").is_none());
+        assert!(limiter.begin_attempt("admin", "127.0.0.1").is_err());
     }
 
     #[test]
@@ -1397,7 +1517,9 @@ mod tests {
     fn the_login_failure_map_and_each_key_stay_bounded() {
         let limiter = LoginLimiter::new();
         for index in 0..=MAX_LOGIN_FAILURE_KEYS {
-            limiter.record_failure(&format!("user-{index}"), "192.0.2.1");
+            limiter
+                .record_failure(&format!("user-{index}"), "192.0.2.1")
+                .unwrap();
         }
         let failures = limiter
             .failures
@@ -1412,7 +1534,7 @@ mod tests {
     }
 
     #[test]
-    fn a_full_set_of_active_lockouts_is_not_evicted_for_new_usernames() {
+    fn a_full_set_of_active_lockouts_refuses_new_usernames_and_preserves_lockouts() {
         let limiter = LoginLimiter::new();
         let now = Instant::now();
         {
@@ -1427,19 +1549,56 @@ mod tests {
                 );
             }
         }
-        limiter.record_failure("new-user", "192.0.2.1");
+        let before: Vec<String> = limiter.failures.lock().unwrap().keys().cloned().collect();
+        // Every unseen username, whether or not it exists in the account table,
+        // is refused before hashing; the map and all existing lockouts stay.
+        let locked_wait = limiter
+            .begin_attempt("locked-0", "192.0.2.1")
+            .expect_err("an active lockout is refused");
+        let unseen_wait = limiter
+            .begin_attempt("new-user", "192.0.2.1")
+            .expect_err("an unseen username is refused at capacity");
+        assert_eq!(
+            crate::rate_limit::retry_after_seconds(locked_wait),
+            crate::rate_limit::retry_after_seconds(unseen_wait),
+            "existing and unseen usernames must not be distinguishable by the bounded retry"
+        );
+        assert!(
+            locked_wait.abs_diff(unseen_wait) < Duration::from_millis(50),
+            "the refusal wait must not depend on the username"
+        );
+        assert!(unseen_wait >= Duration::from_millis(1));
+        assert!(unseen_wait <= LOGIN_FAILURE_WINDOW);
+        assert!(limiter.record_failure("new-user", "192.0.2.1").is_err());
         assert_eq!(
             limiter.failures.lock().unwrap().len(),
             MAX_LOGIN_FAILURE_KEYS
         );
+        let after: Vec<String> = limiter.failures.lock().unwrap().keys().cloned().collect();
+        assert_eq!(before.len(), after.len());
+        assert!(before.iter().all(|key| after.contains(key)));
         assert!(limiter.retry_after("locked-0", "192.0.2.1").is_some());
         assert_eq!(limiter.failure_count("new-user", "192.0.2.1"), 0);
     }
 
     #[test]
+    fn an_empty_admission_reservation_is_released_on_control_failure() {
+        let limiter = LoginLimiter::new();
+        limiter.begin_attempt("unseen", "192.0.2.1").unwrap();
+        assert_eq!(
+            limiter.failures.lock().unwrap().len(),
+            1,
+            "admission reserves the slot while hashing"
+        );
+        limiter.release_attempt("unseen", "192.0.2.1");
+        assert!(limiter.failures.lock().unwrap().is_empty());
+        assert!(limiter.retry_after("unseen", "192.0.2.1").is_none());
+    }
+
+    #[test]
     fn a_successful_login_clears_the_counter() {
         let limiter = LoginLimiter::new();
-        limiter.record_failure("admin", "127.0.0.1");
+        limiter.record_failure("admin", "127.0.0.1").unwrap();
         limiter.reset("admin", "127.0.0.1");
         assert_eq!(limiter.failure_count("admin", "127.0.0.1"), 0);
         assert!(limiter.retry_after("admin", "127.0.0.1").is_none());

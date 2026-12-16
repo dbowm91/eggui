@@ -1,6 +1,6 @@
 # Hosting H023 — Router front door, trusted client identity, and single-charge rate limits
 
-Status: **conditionally closed** (2026-12-15; [closure record](../../closure/hosting/023-status.md)). Implementation is integrated at `0d4cf2c` plus the static-fallback plugin CSP fix `8c3656b`, and the integrated gates pass; the required baseline negative proofs and browser login smoke remain unverified. No control or content schema change.
+Status: **closed** (reconciled 2026-12-15; [closure record](../../closure/hosting/023-status.md)). Implementation is integrated at `0d4cf2c` plus the static-fallback plugin CSP fix `8c3656b`; the H031 corrective (uncommitted working tree) completed production peer identity, fail-closed login limiting, router/node CSP parity, the clean-`1255777` baseline negative proofs (4/4 failed as expected) and the HTTPS browser login smoke (4/4 passed). The integrated gates and full server suite (1,550 passed) pass. No control or content schema change.
 
 Repository baseline: `1255777` (branch `feat/reconcile-agent-web-memory-20261122`) plus the uncommitted H018–H021 working tree (2026-12-14). The owner's closure screenshot edits under `plans/closure/**` are not part of this line.
 

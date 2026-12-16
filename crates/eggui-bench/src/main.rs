@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 use std::{
     collections::BTreeMap,
     error::Error,
@@ -241,6 +243,109 @@ struct CorpusOpenReport {
     latency_ms: Percentiles,
 }
 
+/// The counted scope of `eggui_control_ops_total`, matching
+/// `eggui_core::metrics::CONTROL_OPS_SCOPE`.
+const CONTROL_OPS_SCOPE: &str = "eight_closed_families";
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct ControlOpsSample {
+    measured: bool,
+    before: Option<u64>,
+    after: Option<u64>,
+}
+
+impl ControlOpsSample {
+    fn measured(before: u64, after: u64) -> Self {
+        Self {
+            measured: true,
+            before: Some(before),
+            after: Some(after),
+        }
+    }
+
+    fn unmeasured() -> Self {
+        Self {
+            measured: false,
+            before: None,
+            after: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct ControlOpsByProcess {
+    content_node: ControlOpsSample,
+    router: ControlOpsSample,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct ControlOpsTotals {
+    measured: bool,
+    before: Option<u64>,
+    after: Option<u64>,
+}
+
+impl ControlOpsTotals {
+    fn measured(before: u64, after: u64) -> Self {
+        Self {
+            measured: true,
+            before: Some(before),
+            after: Some(after),
+        }
+    }
+
+    fn unmeasured() -> Self {
+        Self {
+            measured: false,
+            before: None,
+            after: None,
+        }
+    }
+}
+
+/// Combine the content-node and router-process control counts for a report.
+///
+/// A single-node run has no router process, so only content-node counts are
+/// summed. A router-topology run reports both processes separately and sums
+/// them only when both scrapes were measured and neither sum overflows.
+fn control_ops_by_process(
+    topology: Topology,
+    content_before: u64,
+    content_after: u64,
+    router_before: Option<u64>,
+    router_after: Option<u64>,
+) -> (ControlOpsByProcess, ControlOpsTotals) {
+    let content_node = ControlOpsSample::measured(content_before, content_after);
+    let router = if topology == Topology::Router {
+        match (router_before, router_after) {
+            (Some(before), Some(after)) => ControlOpsSample::measured(before, after),
+            _ => ControlOpsSample::unmeasured(),
+        }
+    } else {
+        ControlOpsSample::unmeasured()
+    };
+    let summed = match topology {
+        Topology::Single => ControlOpsTotals::measured(content_before, content_after),
+        Topology::Router => match (router_before, router_after) {
+            (Some(router_before), Some(router_after)) => match (
+                content_before.checked_add(router_before),
+                content_after.checked_add(router_after),
+            ) {
+                (Some(before), Some(after)) => ControlOpsTotals::measured(before, after),
+                _ => ControlOpsTotals::unmeasured(),
+            },
+            _ => ControlOpsTotals::unmeasured(),
+        },
+    };
+    (
+        ControlOpsByProcess {
+            content_node,
+            router,
+        },
+        summed,
+    )
+}
+
 #[derive(Debug, Serialize)]
 struct Report {
     scenario: Scenario,
@@ -253,6 +358,9 @@ struct Report {
     peak_rss_bytes: Option<u64>,
     metrics_before: String,
     metrics_after: String,
+    control_ops_scope: &'static str,
+    control_ops_by_process: ControlOpsByProcess,
+    control_ops_summed: ControlOpsTotals,
     run_metadata: RunMetadata,
     #[serde(skip_serializing_if = "Option::is_none")]
     probe: Option<ProbeReport>,
@@ -769,6 +877,15 @@ fn report_schema() -> Value {
         },
         "required": ["p50", "p95", "p99"]
     });
+    let control_ops_sample = json!({
+        "type": "object",
+        "required": ["measured", "before", "after"],
+        "properties": {
+            "measured": { "type": "boolean" },
+            "before": { "type": ["integer", "null"], "minimum": 0 },
+            "after": { "type": ["integer", "null"], "minimum": 0 }
+        }
+    });
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -788,6 +905,16 @@ fn report_schema() -> Value {
             "peak_rss_bytes": { "type": ["integer", "null"], "minimum": 0 },
             "metrics_before": { "type": "string" },
             "metrics_after": { "type": "string" },
+            "control_ops_scope": { "enum": [CONTROL_OPS_SCOPE] },
+            "control_ops_by_process": {
+                "type": "object",
+                "required": ["content_node", "router"],
+                "properties": {
+                    "content_node": control_ops_sample.clone(),
+                    "router": control_ops_sample.clone()
+                }
+            },
+            "control_ops_summed": control_ops_sample,
             "run_metadata": {
                 "type": "object",
                 "properties": {
@@ -1254,6 +1381,36 @@ async fn scrape_metrics_once(admin: &ApiClient) -> bool {
         .await,
         Ok(Ok(true))
     )
+}
+
+/// Sum only the eight-family control counter series, ignoring HELP/TYPE.
+fn control_ops_total(metrics: &str) -> u64 {
+    metrics
+        .lines()
+        .filter(|line| {
+            !line.starts_with('#')
+                && (line.starts_with("eggui_control_ops_total{")
+                    || line.starts_with("eggui_control_ops_total "))
+        })
+        .filter_map(|line| {
+            let (_, value) = line.rsplit_once(' ')?;
+            let value = value.parse::<f64>().ok()?;
+            (value.is_finite() && value >= 0.0).then_some(value.round() as u64)
+        })
+        .sum()
+}
+
+/// Scrape the router process's opt-in loopback metrics listener.
+async fn scrape_router_metrics(base: &str) -> Result<String, BenchError> {
+    let client = Client::builder()
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let response = client.get(format!("{base}/metrics")).send().await?;
+    Ok(expect_status(response, StatusCode::OK)
+        .await?
+        .text()
+        .await?)
 }
 
 fn setup_retry_delay(headers: &HeaderMap) -> Duration {
@@ -1833,14 +1990,20 @@ async fn run_benchmark(options: Options) -> Result<(), BenchError> {
     };
     let content_port = free_loopback_port().await?;
     let content_endpoint = format!("http://127.0.0.1:{content_port}");
+    // Both roles read the same widget/preview origin for CSP parity.
+    let widget_port = free_loopback_port().await?;
     let (provisioner, provisioner_base) = start_egg_server(
         &scratch,
         &server_binary,
         &backends,
-        ServerRole::Single,
-        content_port,
-        &scratch.data_dir,
-        Some(&content_endpoint),
+        ServerInstance {
+            role: ServerRole::Single,
+            port: content_port,
+            widget_port,
+            router_metrics_port: None,
+            data_dir: &scratch.data_dir,
+            node_endpoint: Some(&content_endpoint),
+        },
     )
     .await?;
     let mut children = vec![provisioner];
@@ -1942,6 +2105,7 @@ async fn run_benchmark(options: Options) -> Result<(), BenchError> {
     let needs_s3_migration =
         options.attachment_backend == AttachmentBackend::S3 && corpus.is_some();
     let needs_restart = options.topology == Topology::Router || needs_s3_migration;
+    let mut router_metrics_base: Option<String> = None;
     if needs_restart {
         stop_server(&mut children[0]).await;
         if needs_s3_migration {
@@ -1962,10 +2126,14 @@ async fn run_benchmark(options: Options) -> Result<(), BenchError> {
                     &scratch,
                     &server_binary,
                     &backends,
-                    ServerRole::Single,
-                    content_port,
-                    &scratch.data_dir,
-                    Some(&content_endpoint),
+                    ServerInstance {
+                        role: ServerRole::Single,
+                        port: content_port,
+                        widget_port,
+                        router_metrics_port: None,
+                        data_dir: &scratch.data_dir,
+                        node_endpoint: Some(&content_endpoint),
+                    },
                 )
                 .await?;
                 children.push(server);
@@ -1980,10 +2148,14 @@ async fn run_benchmark(options: Options) -> Result<(), BenchError> {
                     &scratch,
                     &server_binary,
                     &backends,
-                    ServerRole::Content,
-                    content_port,
-                    &scratch.data_dir,
-                    Some(&content_endpoint),
+                    ServerInstance {
+                        role: ServerRole::Content,
+                        port: content_port,
+                        widget_port,
+                        router_metrics_port: None,
+                        data_dir: &scratch.data_dir,
+                        node_endpoint: Some(&content_endpoint),
+                    },
                 )
                 .await?;
                 children.push(content);
@@ -1994,16 +2166,22 @@ async fn run_benchmark(options: Options) -> Result<(), BenchError> {
                 let router_data = scratch.root.join("router-data");
                 fs::create_dir(&router_data)?;
                 let router_port = free_loopback_port().await?;
+                let router_metrics_port = free_loopback_port().await?;
                 let (router, router_base) = start_egg_server(
                     &scratch,
                     &server_binary,
                     &backends,
-                    ServerRole::Router,
-                    router_port,
-                    &router_data,
-                    None,
+                    ServerInstance {
+                        role: ServerRole::Router,
+                        port: router_port,
+                        widget_port,
+                        router_metrics_port: Some(router_metrics_port),
+                        data_dir: &router_data,
+                        node_endpoint: None,
+                    },
                 )
                 .await?;
+                router_metrics_base = Some(format!("http://127.0.0.1:{router_metrics_port}"));
                 children.push(router);
                 final_base = router_base.clone();
                 let api = ApiClient::new(router_base)?;
@@ -2029,6 +2207,10 @@ async fn run_benchmark(options: Options) -> Result<(), BenchError> {
     let metrics_before = final_admin
         .text("/api/v1/admin/metrics", StatusCode::OK)
         .await?;
+    let router_metrics_before = match router_metrics_base.as_deref() {
+        Some(base) => Some(scrape_router_metrics(base).await?),
+        None => None,
+    };
     let scenario_started = Instant::now();
     let corpus_open = if matches!(
         options.scenario,
@@ -2063,6 +2245,17 @@ async fn run_benchmark(options: Options) -> Result<(), BenchError> {
     let metrics_after = final_admin
         .text("/api/v1/admin/metrics", StatusCode::OK)
         .await?;
+    let router_metrics_after = match router_metrics_base.as_deref() {
+        Some(base) => Some(scrape_router_metrics(base).await?),
+        None => None,
+    };
+    let (control_ops_by_process, control_ops_summed) = control_ops_by_process(
+        options.topology,
+        control_ops_total(&metrics_before),
+        control_ops_total(&metrics_after),
+        router_metrics_before.as_deref().map(control_ops_total),
+        router_metrics_after.as_deref().map(control_ops_total),
+    );
     let first_events = timings
         .iter()
         .filter_map(|timing| timing.first_event_ms)
@@ -2086,6 +2279,9 @@ async fn run_benchmark(options: Options) -> Result<(), BenchError> {
         peak_rss_bytes: peak_rss_bytes(),
         metrics_before,
         metrics_after,
+        control_ops_scope: CONTROL_OPS_SCOPE,
+        control_ops_by_process,
+        control_ops_summed,
         run_metadata: make_run_metadata(&options, &scratch, setup_ms, corpus.as_ref()),
         probe,
         corpus_open,
@@ -2145,21 +2341,26 @@ async fn free_loopback_port() -> io::Result<u16> {
     Ok(listener.local_addr()?.port())
 }
 
+struct ServerInstance<'a> {
+    role: ServerRole,
+    port: u16,
+    widget_port: u16,
+    router_metrics_port: Option<u16>,
+    data_dir: &'a Path,
+    node_endpoint: Option<&'a str>,
+}
+
 async fn start_egg_server(
     scratch: &Scratch,
     binary: &Path,
     backends: &BackendFiles,
-    role: ServerRole,
-    port: u16,
-    data_dir: &Path,
-    node_endpoint: Option<&str>,
+    instance: ServerInstance<'_>,
 ) -> Result<(Child, String), BenchError> {
     scratch.verify_ownership()?;
-    if !data_dir.starts_with(&scratch.root) {
+    if !instance.data_dir.starts_with(&scratch.root) {
         return Err(invalid_input("server data directory is outside owned scratch").into());
     }
-    let widget_port = free_loopback_port().await?;
-    let bind = format!("127.0.0.1:{port}");
+    let bind = format!("127.0.0.1:{}", instance.port);
     let base = format!("http://{bind}");
     let log_file = OpenOptions::new()
         .create(true)
@@ -2172,13 +2373,13 @@ async fn start_egg_server(
         .arg("--bind")
         .arg(&bind)
         .arg("--widget-port")
-        .arg(widget_port.to_string())
+        .arg(instance.widget_port.to_string())
         .arg("--data-dir")
-        .arg(data_dir)
+        .arg(instance.data_dir)
         .arg("--config-dir")
         .arg(&scratch.config_dir)
         .arg("--role")
-        .arg(role.as_str())
+        .arg(instance.role.as_str())
         .arg("--no-workers")
         .env_clear()
         .env("HOME", &scratch.home_dir)
@@ -2188,15 +2389,21 @@ async fn start_egg_server(
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(log_file))
         .kill_on_drop(true);
-    if let Some(endpoint) = node_endpoint {
+    if let Some(endpoint) = instance.node_endpoint {
         command
             .arg("--node-id")
             .arg(BENCH_NODE_ID)
             .arg("--endpoint")
             .arg(endpoint);
     }
-    if !matches!(role, ServerRole::Single) {
+    if !matches!(instance.role, ServerRole::Single) {
         command.env("EGGUI_PUBLIC_URL", BENCH_PUBLIC_URL);
+    }
+    if let Some(metrics_port) = instance.router_metrics_port {
+        command.env(
+            "EGGUI_ROUTER_METRICS_ADDR",
+            format!("127.0.0.1:{metrics_port}"),
+        );
     }
     backends.apply_server_env(&mut command)?;
     let child = command.spawn()?;
@@ -2839,6 +3046,43 @@ mod tests {
     }
 
     #[test]
+    fn control_ops_sum_only_the_counted_family_series() {
+        let metrics = "# HELP eggui_control_ops_total help\n# TYPE eggui_control_ops_total counter\neggui_control_ops_total{op=\"account_read\"} 2\neggui_control_ops_total{op=\"session_lookup\"} 3\neggui_store_ops_total{op=\"event_append\"} 100\n";
+        assert_eq!(control_ops_total(metrics), 5);
+        assert_eq!(control_ops_total(""), 0);
+    }
+
+    #[test]
+    fn router_topology_report_keeps_processes_separate_and_sums_measured_counts() {
+        let (by_process, summed) =
+            control_ops_by_process(Topology::Router, 10, 16, Some(3), Some(8));
+        assert_eq!(by_process.content_node, ControlOpsSample::measured(10, 16));
+        assert_eq!(by_process.router, ControlOpsSample::measured(3, 8));
+        assert_eq!(summed, ControlOpsTotals::measured(13, 24));
+    }
+
+    #[test]
+    fn router_topology_report_never_invents_an_unmeasured_or_overflowing_total() {
+        let (by_process, summed) = control_ops_by_process(Topology::Router, 10, 16, None, None);
+        assert_eq!(by_process.router, ControlOpsSample::unmeasured());
+        assert_eq!(summed, ControlOpsTotals::unmeasured());
+
+        let (by_process, summed) =
+            control_ops_by_process(Topology::Router, u64::MAX, u64::MAX, Some(1), Some(1));
+        assert_eq!(by_process.router, ControlOpsSample::measured(1, 1));
+        assert_eq!(summed, ControlOpsTotals::unmeasured());
+    }
+
+    #[test]
+    fn single_node_report_does_not_claim_a_router_process() {
+        let (by_process, summed) =
+            control_ops_by_process(Topology::Single, 10, 16, Some(3), Some(8));
+        assert_eq!(by_process.content_node, ControlOpsSample::measured(10, 16));
+        assert_eq!(by_process.router, ControlOpsSample::unmeasured());
+        assert_eq!(summed, ControlOpsTotals::measured(10, 16));
+    }
+
+    #[test]
     fn report_json_has_the_frozen_required_shape() {
         let report = Report {
             scenario: Scenario::Replay,
@@ -2851,6 +3095,12 @@ mod tests {
             peak_rss_bytes: Some(1024),
             metrics_before: "before".into(),
             metrics_after: "after".into(),
+            control_ops_scope: CONTROL_OPS_SCOPE,
+            control_ops_by_process: ControlOpsByProcess {
+                content_node: ControlOpsSample::measured(1, 2),
+                router: ControlOpsSample::unmeasured(),
+            },
+            control_ops_summed: ControlOpsTotals::measured(1, 2),
             run_metadata: RunMetadata {
                 build_profile: "release",
                 target_triple: None,
@@ -2895,6 +3145,10 @@ mod tests {
         assert_eq!(value["first_event_ms"]["p50"], 1.0);
         assert_eq!(value["inter_event_interval_ms"]["p99"], Value::Null);
         assert_eq!(value["metrics_before"], "before");
+        assert_eq!(value["control_ops_scope"], "eight_closed_families");
+        assert_eq!(value["control_ops_by_process"]["content_node"]["before"], 1);
+        assert_eq!(value["control_ops_by_process"]["router"]["measured"], false);
+        assert_eq!(value["control_ops_summed"]["after"], 2);
         assert_eq!(value["run_metadata"]["stored_accounts"], 3);
         assert!(value.get("probe").is_none());
         assert!(value.get("corpus_open").is_none());
@@ -2996,7 +3250,15 @@ mod tests {
         ] {
             assert!(required.iter().any(|value| value == key));
         }
-        for key in ["run_metadata", "probe", "corpus_open", "scrape"] {
+        for key in [
+            "run_metadata",
+            "probe",
+            "corpus_open",
+            "scrape",
+            "control_ops_scope",
+            "control_ops_by_process",
+            "control_ops_summed",
+        ] {
             assert!(
                 schema["properties"].get(key).is_some(),
                 "missing schema property {key}"
@@ -3006,6 +3268,15 @@ mod tests {
                 "new field {key} must remain optional for old reports"
             );
         }
+        assert_eq!(
+            schema["properties"]["control_ops_scope"]["enum"][0],
+            "eight_closed_families"
+        );
+        assert_eq!(
+            schema["properties"]["control_ops_by_process"]["properties"]["content_node"]["properties"]
+                ["before"]["type"][0],
+            "integer"
+        );
         assert_eq!(
             schema["properties"]["probe"]["properties"]["routes"]["type"],
             "array"

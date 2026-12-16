@@ -469,16 +469,17 @@ pub fn schedule_work_item_id(account_id: &str, kind: &str) -> String {
     format!("schedule:{account_id}:{kind}")
 }
 
-/// Project due H009 schedule rows to work items assigned to each account's
-/// current placement. Existing queued, leased, or failed projections are left
-/// intact so re-projection cannot reset retry attempts or backoff.
-pub async fn project_due_schedules(
+async fn project_due_schedules_with_hook<F>(
     control: &ControlStore,
     lease_owner: &str,
     kinds: &[String],
     now_ms: i64,
     limit: usize,
-) -> Result<usize, ControlError> {
+    mut before_stage: F,
+) -> Result<usize, ControlError>
+where
+    F: FnMut(ScheduleProjectionStage) -> Result<(), ControlError>,
+{
     // H016: the queue carries a backup kind that the H009 schedule index
     // does not hold. The index claims only the kinds it keeps, so a kind
     // outside it is never claimed as a schedule row.
@@ -491,6 +492,7 @@ pub async fn project_due_schedules(
         // A worker that claims no schedule kind projects no schedule.
         return Ok(0);
     }
+    before_stage(ScheduleProjectionStage::DueScheduleClaim)?;
     let rows = control
         .claim_due_schedules(
             schedule_kinds,
@@ -501,9 +503,22 @@ pub async fn project_due_schedules(
         )
         .await?;
     let account_ids: Vec<String> = rows.iter().map(|row| row.account_id.clone()).collect();
-    let placements: HashMap<String, _> = control
-        .placements_for_accounts(&account_ids)
-        .await?
+    let placement_rows = if account_ids.is_empty() {
+        Vec::new()
+    } else {
+        if let Err(error) = before_stage(ScheduleProjectionStage::PlacementRead) {
+            release_claimed_schedules(control, &rows, lease_owner, now_ms).await;
+            return Err(error);
+        }
+        match control.placements_for_accounts(&account_ids).await {
+            Ok(placements) => placements,
+            Err(error) => {
+                release_claimed_schedules(control, &rows, lease_owner, now_ms).await;
+                return Err(error);
+            }
+        }
+    };
+    let placements: HashMap<String, _> = placement_rows
         .into_iter()
         .map(|placement| (placement.account_id.clone(), placement))
         .collect();
@@ -511,15 +526,28 @@ pub async fn project_due_schedules(
         .iter()
         .map(|row| schedule_work_item_id(&row.account_id, &row.kind))
         .collect();
-    let existing: HashMap<String, WorkItem> = control
-        .work_items_by_ids(&ids)
-        .await?
+    let existing_rows = if ids.is_empty() {
+        Vec::new()
+    } else {
+        if let Err(error) = before_stage(ScheduleProjectionStage::ExistingWorkRead) {
+            release_claimed_schedules(control, &rows, lease_owner, now_ms).await;
+            return Err(error);
+        }
+        match control.work_items_by_ids(&ids).await {
+            Ok(items) => items,
+            Err(error) => {
+                release_claimed_schedules(control, &rows, lease_owner, now_ms).await;
+                return Err(error);
+            }
+        }
+    };
+    let existing: HashMap<String, WorkItem> = existing_rows
         .into_iter()
         .map(|item| (item.id.clone(), item))
         .collect();
 
     let mut queued = Vec::new();
-    for row in rows {
+    for row in &rows {
         let Some(placement) = placements.get(&row.account_id) else {
             let _ = control
                 .release_schedule(&row.account_id, &row.kind, lease_owner, now_ms)
@@ -540,8 +568,8 @@ pub async fn project_due_schedules(
         }
         queued.push(WorkItem {
             id,
-            kind: row.kind,
-            account_id: row.account_id,
+            kind: row.kind.clone(),
+            account_id: row.account_id.clone(),
             node_id: placement.node_id.clone(),
             due_at_ms: row.next_at_ms,
             state: WorkItemState::Queued,
@@ -557,9 +585,48 @@ pub async fn project_due_schedules(
     }
     let projected = queued.len();
     if !queued.is_empty() {
-        control.enqueue_work_items(&queued).await?;
+        if let Err(error) = before_stage(ScheduleProjectionStage::Enqueue) {
+            release_claimed_schedules(control, &rows, lease_owner, now_ms).await;
+            return Err(error);
+        }
+        if let Err(error) = control.enqueue_work_items(&queued).await {
+            release_claimed_schedules(control, &rows, lease_owner, now_ms).await;
+            return Err(error);
+        }
     }
     Ok(projected)
+}
+
+async fn release_claimed_schedules(
+    control: &ControlStore,
+    rows: &[eggui_control::DueSchedule],
+    lease_owner: &str,
+    now_ms: i64,
+) {
+    for row in rows {
+        if let Err(error) = control
+            .release_schedule(&row.account_id, &row.kind, lease_owner, now_ms)
+            .await
+        {
+            tracing::warn!(
+                account_id = %row.account_id,
+                kind = %row.kind,
+                error = %error,
+                "Could not release schedule claim after projection failure"
+            );
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScheduleProjectionStage {
+    AccountPage,
+    AccountSelection,
+    ScheduleSeed,
+    DueScheduleClaim,
+    PlacementRead,
+    ExistingWorkRead,
+    Enqueue,
 }
 
 /// Seed and project one bounded account page. The cursor is process memory; a
@@ -572,24 +639,51 @@ pub async fn reconcile_due_schedules_page(
     limit: usize,
     cursor: &mut Option<String>,
 ) -> Result<usize, ControlError> {
+    reconcile_due_schedules_page_hook(control, lease_owner, kinds, now_ms, limit, cursor, |_| {
+        Ok(())
+    })
+    .await
+}
+
+async fn reconcile_due_schedules_page_hook<F>(
+    control: &ControlStore,
+    lease_owner: &str,
+    kinds: &[String],
+    now_ms: i64,
+    limit: usize,
+    cursor: &mut Option<String>,
+    mut before_stage: F,
+) -> Result<usize, ControlError>
+where
+    F: FnMut(ScheduleProjectionStage) -> Result<(), ControlError>,
+{
     if limit == 0 {
         return Ok(0);
     }
+    before_stage(ScheduleProjectionStage::AccountPage)?;
     let page = control.list_accounts_page(limit, cursor.as_deref()).await?;
-    *cursor = page.next_cursor;
+    let next_cursor = page.next_cursor;
     let ids: Vec<String> = page
         .items
         .iter()
         .map(|account| account.id.clone())
         .collect();
+    before_stage(ScheduleProjectionStage::AccountSelection)?;
     let serviceable = control.accounts_to_service_among(&ids).await?;
     let serviceable_ids: Vec<String> = serviceable.into_iter().map(|account| account.id).collect();
     if !serviceable_ids.is_empty() {
+        before_stage(ScheduleProjectionStage::ScheduleSeed)?;
         control
             .seed_account_schedules_bulk(&serviceable_ids, now_ms)
             .await?;
     }
-    project_due_schedules(control, lease_owner, kinds, now_ms, limit).await
+    let projected =
+        project_due_schedules_with_hook(control, lease_owner, kinds, now_ms, limit, |stage| {
+            before_stage(stage)
+        })
+        .await?;
+    *cursor = next_cursor;
+    Ok(projected)
 }
 
 /// Reconcile one bounded page (retained for callers without persistent state).

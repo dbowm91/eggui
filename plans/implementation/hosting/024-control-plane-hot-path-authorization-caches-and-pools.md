@@ -1,6 +1,6 @@
 # Hosting H024 — Control-plane hot path, authorization caches, and configurable pools
 
-Status: **closed** (2026-12-15; implementation commit `0cc2542`; [closure record](../../closure/hosting/024-status.md)). The implementation and integrated validation pass; the H022 baseline and integrated post-change probe/crud sample record fewer control operations per request and improved or flat p95 within shared-host noise. The after sample reflects the integrated H023–H027 branch, not isolated H024 attribution. No control or content schema change.
+Status: **closed** (2026-12-15; implementation commit `0cc2542`; [closure record](../../closure/hosting/024-status.md)). The implementation and integrated validation pass; the H022 baseline and integrated post-change probe/crud sample record fewer control operations per request and improved or flat p95 within shared-host noise. The after sample reflects the integrated H023–H027 branch, not isolated H024 attribution. Control-operation figures use H030's eight-family counted scope and are not installation totals; H030's dual-process router-topology rows are separate. No control or content schema change.
 
 Repository baseline: `1255777` (branch `feat/reconcile-agent-web-memory-20261122`) plus the uncommitted H018–H021 working tree (2026-12-14). The owner's closure screenshot edits under `plans/closure/**` are not part of this line.
 

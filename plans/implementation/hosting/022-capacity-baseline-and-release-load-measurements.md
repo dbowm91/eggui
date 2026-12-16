@@ -1,6 +1,6 @@
 # Hosting H022 — Capacity baseline and release load measurements
 
-Status: **conditionally closed** (2026-12-15; [closure record](../../closure/hosting/022-status.md)). The bounded metrics, harness and named-host release matrix are implemented and the research note records exact commands and results. The `stream-100` row is unmeasured because the frozen baseline's shipped HTTP connection cap is 64, and H006's scrape-overhead target was measured and missed; see the closure record for the explicit conditions.
+Status: **conditionally closed** (2026-12-15; [closure record](../../closure/hosting/022-status.md)). The bounded metrics, harness and named-host release matrix are implemented and the research note records exact commands and results. The `stream-100` row is unmeasured because the frozen baseline's shipped HTTP connection cap is 64, and H006's scrape-overhead target was measured and missed; see the closure record for the explicit conditions. H030 closed the metric-scope/process evidence correction: the counted counter covers the eight instrumented families only (not installation totals), and both router-topology rows were re-measured with separate content-node and router-process scrapes.
 
 Repository baseline: `1255777` (branch `feat/reconcile-agent-web-memory-20261122`) plus the uncommitted H018–H021 working tree (2026-12-14). The owner's closure screenshot edits under `plans/closure/**` are not part of this line.
 
