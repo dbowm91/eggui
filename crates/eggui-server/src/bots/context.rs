@@ -7,12 +7,16 @@
 use eggui_core::MessageRecord;
 use eggui_integrations::openai::ChatMessage;
 use eggui_store::{
-    BotRecord, MEMORY_RETRIEVAL_VERSION, MemoryScore, MemoryScoreComponent, MemorySnapshot,
-    MemorySource, MemoryWeights, Store,
+    BotRecord, MEMORY_RETRIEVAL_VERSION, MemoryAwarenessCursorOwner, MemoryAwarenessPolicy,
+    MemoryScore, MemoryScoreComponent, MemorySnapshot, MemorySource, MemorySubject,
+    MemoryUnifiedFilter, MemoryUnifiedRecord, MemoryWeights, Store,
 };
 use serde::Serialize;
 
 use super::brief::is_wake_brief;
+use crate::memory_awareness::{
+    BOT_AWARENESS_BYTES, memory_open_enabled, memory_search_enabled, render_memory_awareness_map,
+};
 use crate::message_text;
 
 /// The wake composition, including headings. The wake brief is bounded to
@@ -239,6 +243,18 @@ pub(crate) async fn bot_memory_policy(
     }
 }
 
+fn select_project_summary_version(nodes: &[eggui_store::AgentMemorySummaryNode]) -> Option<i64> {
+    nodes
+        .iter()
+        .filter(|node| node.scope == "project" && node.level == 2)
+        .max_by(|left, right| {
+            left.updated_at_ms
+                .cmp(&right.updated_at_ms)
+                .then_with(|| left.id.cmp(&right.id))
+        })
+        .map(|node| node.version)
+}
+
 /// Build the bounded context a bot run sees.
 ///
 /// `branch_id` selects the branch whose summary and tail are used; `None` uses
@@ -276,32 +292,31 @@ async fn build_bot_context_with(
     budget_override: Option<usize>,
 ) -> ComposedBotContext {
     let pending_message_id = inputs.pending_message_id;
-    let detail = match branch_id {
+    let requested_branch = match branch_id {
         Some(branch_id) => store
             .get_conversation_branch(conversation_id.to_owned(), branch_id.to_owned())
             .await
             .ok()
-            .flatten(),
-        None => store
-            .get_conversation(conversation_id.to_owned())
-            .await
-            .ok()
-            .flatten(),
+            .flatten()
+            .map(|detail| (detail, branch_id.to_owned())),
+        None => None,
     };
     // A stale branch id in a preview query falls back to the selected branch
     // rather than showing an empty context.
-    let detail = match detail {
-        Some(detail) => Some(detail),
-        None if branch_id.is_some() => store
-            .get_conversation(conversation_id.to_owned())
-            .await
-            .ok()
-            .flatten(),
-        None => None,
+    let (detail, selected_branch_id) = match requested_branch {
+        Some((detail, branch_id)) => (Some(detail), Some(branch_id)),
+        None => {
+            let detail = store
+                .get_conversation(conversation_id.to_owned())
+                .await
+                .ok()
+                .flatten();
+            let selected_branch_id = detail
+                .as_ref()
+                .map(|detail| detail.conversation.selected_branch_id.clone());
+            (detail, selected_branch_id)
+        }
     };
-    let selected_branch_id = detail
-        .as_ref()
-        .map(|detail| detail.conversation.selected_branch_id.clone());
     let messages = detail.map(|detail| detail.messages).unwrap_or_default();
     let summary = match selected_branch_id.as_ref() {
         Some(branch_id) => store
@@ -792,17 +807,17 @@ async fn memory_block(
         );
     }
     let (prompt, recent_turns) = memory_query(bot, continuity, tail, pending_text, recall);
-    let items = match store
-        .retrieve_memories_with_policy_parts(
+    let (items, retrieval_version) = match store
+        .retrieve_memories_with_policy_parts_and_version(
             Some(bot.folder_id.clone()),
             policy.inherit_global,
-            prompt,
+            prompt.clone(),
             recent_turns,
             MEMORY_CANDIDATES,
         )
         .await
     {
-        Ok(items) => items,
+        Ok(result) => result,
         Err(_) => {
             return MemoryComposition::omitted(
                 "unavailable",
@@ -811,20 +826,180 @@ async fn memory_block(
             );
         }
     };
-    if items.is_empty() {
-        return MemoryComposition::omitted(
-            "empty",
-            policy.mode.as_deref(),
-            "No memory items are eligible for this context.",
-        );
+    let root_agent = store
+        .get_agent_for_conversation(conversation_id.to_owned())
+        .await
+        .ok()
+        .flatten()
+        .filter(|agent| agent.kind == "main");
+    let subject = root_agent.as_ref().map(|agent| MemorySubject::Bot {
+        agent_id: agent.id.clone(),
+    });
+    let awareness_allowed =
+        subject.is_some() && memory_search_enabled(store).await && memory_open_enabled(store).await;
+    let bot_policy = subject.clone().map(|subject| MemoryAwarenessPolicy {
+        subject,
+        folder_id: Some(bot.folder_id.clone()),
+        inherit_global: policy.inherit_global,
+        memory_enabled: true,
+        incognito: false,
+        paused: false,
+    });
+    if awareness_allowed && let Some(bot_policy) = bot_policy.as_ref() {
+        let _ = store
+            .reconcile_effective_memory_awareness(bot_policy.clone())
+            .await;
     }
-    let Some(rendered) = render_memory(&items) else {
+    let mut summary_nodes = Vec::new();
+    if awareness_allowed
+        && let Some(bot_policy) = bot_policy.as_ref()
+        && let Ok(page) = store
+            .memory_unified_search(
+                bot_policy.clone(),
+                MemoryUnifiedFilter {
+                    query: None,
+                    object_type: Some("summary".into()),
+                    kind: None,
+                    status: Some("active".into()),
+                    topic: None,
+                    since_ms: None,
+                    limit: 12,
+                    cursor: None,
+                },
+            )
+            .await
+    {
+        for item in page.items {
+            if let Ok(Some(MemoryUnifiedRecord::Summary(node))) =
+                store.memory_unified_open(bot_policy.clone(), item.id).await
+                && node.cold_at_ms.is_none()
+            {
+                summary_nodes.push(node);
+            }
+        }
+    }
+    let summary_reserve: usize = if summary_nodes.is_empty() {
+        0
+    } else {
+        3 * 1024
+    };
+    let awareness_reserve = if awareness_allowed {
+        BOT_AWARENESS_BYTES
+    } else {
+        0
+    };
+    let Some(mut rendered) = render_memory(
+        &items,
+        MEMORY_MAX_BYTES,
+        summary_reserve.saturating_add(awareness_reserve),
+    ) else {
         return MemoryComposition::omitted(
             "empty",
             policy.mode.as_deref(),
             "No memory items are eligible for this context.",
         );
     };
+    let mut summary_used = 0_usize;
+    let project_summary_version = select_project_summary_version(&summary_nodes);
+    let footer = rendered
+        .block
+        .rfind(MEMORY_FOOTER)
+        .unwrap_or(rendered.block.len());
+    let mut summary_text = String::new();
+    for node in &summary_nodes {
+        let content = truncate_with_marker(&sanitize(&node.summary), MEMORY_ITEM_MAX_BYTES);
+        let line = format!(
+            "[summary:{}] level={} version={} | {}: {}
+",
+            node.id,
+            node.level,
+            node.version,
+            truncate_with_marker(&sanitize(&node.title), 200),
+            content
+        );
+        if summary_used.saturating_add(line.len()) > summary_reserve {
+            continue;
+        }
+        summary_used += line.len();
+        summary_text.push_str(&line);
+        rendered.sources.push(MemorySource {
+            id: format!("summary:{}", node.id),
+            title: node.title.clone(),
+            kind: "summary".into(),
+            scope: "project".into(),
+        });
+        rendered.scores.push(0.0);
+        rendered.components.push(MemoryScoreComponent::default());
+    }
+    if !summary_text.is_empty() {
+        rendered.block.insert_str(footer, &summary_text);
+    }
+    let cursor_owner = root_agent.as_ref().map(|_| MemoryAwarenessCursorOwner {
+        owner_kind: "bot".into(),
+        owner_id: bot.id.clone(),
+    });
+    let mut awareness = if awareness_allowed {
+        match (bot_policy.clone(), cursor_owner.as_ref()) {
+            (Some(bot_policy), Some(owner)) => store
+                .memory_awareness_snapshot(
+                    bot_policy,
+                    rendered
+                        .sources
+                        .iter()
+                        .map(|source| source.id.clone())
+                        .collect(),
+                    Some(owner.clone()),
+                )
+                .await
+                .ok()
+                .flatten(),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let awareness_map = awareness
+        .as_ref()
+        .and_then(|value| render_memory_awareness_map(value, BOT_AWARENESS_BYTES));
+    if let Some(map) = awareness_map.as_deref() {
+        if let Some(footer) = rendered.block.rfind(MEMORY_FOOTER) {
+            rendered.block.insert_str(footer, map);
+        }
+    } else if awareness_reserve > 0 {
+        let Some(fallback) = rerender_without_awareness_map(&items, summary_reserve, &summary_text)
+        else {
+            return MemoryComposition::omitted(
+                "empty",
+                policy.mode.as_deref(),
+                "No memory items are eligible for this context.",
+            );
+        };
+        rendered = fallback;
+        awareness = match (bot_policy.clone(), cursor_owner.as_ref()) {
+            (Some(bot_policy), Some(owner)) => store
+                .memory_awareness_snapshot(
+                    bot_policy,
+                    rendered
+                        .sources
+                        .iter()
+                        .map(|source| source.id.clone())
+                        .collect(),
+                    Some(owner.clone()),
+                )
+                .await
+                .ok()
+                .flatten(),
+            _ => None,
+        };
+    }
+    if rendered.sources.is_empty() && awareness.is_none() {
+        return MemoryComposition::omitted(
+            "empty",
+            policy.mode.as_deref(),
+            "No memory items are eligible for this context.",
+        );
+    }
+    debug_assert!(rendered.block.len() <= MEMORY_MAX_BYTES);
     let count = rendered.sources.len();
     let items_text = if count == 1 { "item" } else { "items" };
     let inherited = policy.inherit_global
@@ -837,11 +1012,11 @@ async fn memory_block(
         policy: policy.mode.clone(),
         scope: Some(BOT_MEMORY_SCOPE.into()),
         inherited_global: inherited,
-        retrieval_version: MEMORY_RETRIEVAL_VERSION,
+        retrieval_version,
         item_ids: rendered
             .sources
             .iter()
-            .map(|source| source.id.clone())
+            .map(|item| item.id.clone())
             .collect(),
         items: rendered.sources.clone(),
         scores: rendered.scores,
@@ -850,7 +1025,8 @@ async fn memory_block(
         rendered_bytes: rendered.block.len(),
         rendered: rendered.block.clone(),
         conversation_summary_version: summary_version,
-        project_summary_version: None,
+        project_summary_version,
+        awareness,
     };
     MemoryComposition {
         text: rendered.block,
@@ -927,10 +1103,16 @@ struct RenderedMemory {
     truncated: bool,
 }
 
-fn render_memory(items: &[MemoryScore]) -> Option<RenderedMemory> {
-    if MEMORY_HEADER.len() + MEMORY_FOOTER.len() + 1 > MEMORY_MAX_BYTES {
+fn render_memory(
+    items: &[MemoryScore],
+    max_bytes: usize,
+    awareness_reserved_bytes: usize,
+) -> Option<RenderedMemory> {
+    if MEMORY_HEADER.len() + MEMORY_FOOTER.len() + awareness_reserved_bytes + 1 > max_bytes {
         return None;
     }
+    let content_budget =
+        max_bytes - MEMORY_HEADER.len() - MEMORY_FOOTER.len() - awareness_reserved_bytes;
     let mut block = String::from(MEMORY_HEADER);
     let mut sources = Vec::new();
     let mut scores = Vec::new();
@@ -948,7 +1130,7 @@ fn render_memory(items: &[MemoryScore]) -> Option<RenderedMemory> {
             truncate_with_marker(&sanitized, MEMORY_ITEM_MAX_BYTES)
         );
         if block.len() + line.len() + MEMORY_FOOTER.len() + TRUNCATION_MARKER.len()
-            > MEMORY_MAX_BYTES
+            > MEMORY_HEADER.len() + content_budget
         {
             truncated = true;
             break;
@@ -963,13 +1145,14 @@ fn render_memory(items: &[MemoryScore]) -> Option<RenderedMemory> {
         scores.push(scored.score);
         components.push(scored.components.clone());
     }
-    if sources.is_empty() {
+    if sources.is_empty() && awareness_reserved_bytes == 0 {
         return None;
     }
     if truncated {
         block.push_str(TRUNCATION_MARKER);
     }
     block.push_str(MEMORY_FOOTER);
+    debug_assert!(block.len() <= max_bytes.saturating_sub(awareness_reserved_bytes));
     Some(RenderedMemory {
         block,
         sources,
@@ -977,6 +1160,22 @@ fn render_memory(items: &[MemoryScore]) -> Option<RenderedMemory> {
         components,
         truncated,
     })
+}
+
+fn rerender_without_awareness_map(
+    items: &[MemoryScore],
+    summary_reserve: usize,
+    summary_text: &str,
+) -> Option<RenderedMemory> {
+    let mut fallback = render_memory(items, MEMORY_MAX_BYTES, summary_reserve)?;
+    if !summary_text.is_empty() {
+        let footer = fallback
+            .block
+            .rfind(MEMORY_FOOTER)
+            .unwrap_or(fallback.block.len());
+        fallback.block.insert_str(footer, summary_text);
+    }
+    Some(fallback)
 }
 
 fn sanitize(value: &str) -> String {
@@ -1139,6 +1338,84 @@ mod tests {
         &after[..end]
     }
 
+    fn summary_node(
+        id: &str,
+        scope: &str,
+        level: i64,
+        version: i64,
+        updated_at_ms: i64,
+    ) -> eggui_store::AgentMemorySummaryNode {
+        eggui_store::AgentMemorySummaryNode {
+            id: id.into(),
+            agent_id: "bot-agent".into(),
+            scope: scope.into(),
+            folder_id: Some("bot-folder".into()),
+            parent_id: None,
+            level,
+            title: "Summary".into(),
+            summary: "A summary.".into(),
+            through_message_id: None,
+            version,
+            updated_at_ms,
+            cold_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn project_summary_version_requires_a_level_two_project_node() {
+        assert_eq!(select_project_summary_version(&[]), None);
+        assert_eq!(
+            select_project_summary_version(&[summary_node("level-one", "project", 1, 90, 90)]),
+            None,
+        );
+        assert_eq!(
+            select_project_summary_version(&[summary_node("only", "project", 2, 4, 10)]),
+            Some(4),
+        );
+        let multiple = [
+            summary_node("older-level-two", "project", 2, 3, 10),
+            summary_node("newest-level-two", "project", 2, 7, 20),
+            summary_node("newer-level-one", "project", 1, 99, 100),
+            summary_node("non-project", "global", 2, 88, 200),
+        ];
+        assert_eq!(select_project_summary_version(&multiple), Some(7));
+    }
+
+    #[tokio::test]
+    async fn bot_awareness_reserve_is_released_when_map_is_omitted() {
+        let (_directory, store) = test_store().await;
+        let bot = bot(&store, "Reserve fallback").await;
+        for index in 0..12 {
+            store
+                .create_memory(memory(
+                    "project",
+                    Some(&bot.folder_id),
+                    &format!("Fallback item {index}"),
+                    &"fallback ".repeat(300),
+                ))
+                .await
+                .unwrap();
+        }
+        let items = store
+            .retrieve_memories_with_policy_parts(
+                Some(bot.folder_id.clone()),
+                false,
+                "fallback".into(),
+                Vec::new(),
+                32,
+            )
+            .await
+            .unwrap();
+        let reserved = render_memory(&items, MEMORY_MAX_BYTES, BOT_AWARENESS_BYTES).unwrap();
+        let without_map = rerender_without_awareness_map(&items, 0, "").unwrap();
+        assert!(without_map.sources.len() > reserved.sources.len());
+        assert!(without_map.block.len() <= MEMORY_MAX_BYTES);
+        assert!(
+            !without_map.sources.is_empty(),
+            "ordinary memory items remain when the awareness map is omitted"
+        );
+    }
+
     #[tokio::test]
     async fn sections_appear_in_order_and_each_is_bounded() {
         let (_directory, store) = test_store().await;
@@ -1220,8 +1497,12 @@ mod tests {
         assert_eq!(composed.continuity_version, 1);
         // The bot's onboarding message plus the twelve appended turns.
         assert_eq!(composed.tail_messages, 13);
-        assert_eq!(composed.memory_items.len(), 1);
-        assert_eq!(composed.memory_items[0].title, "MEMORY-MARKER");
+        assert!(
+            composed
+                .memory_items
+                .iter()
+                .any(|item| item.title == "MEMORY-MARKER")
+        );
         assert!(composed.rendered.len() <= BOT_CONTEXT_MAX_BYTES);
     }
 
@@ -1629,10 +1910,10 @@ mod tests {
             ContextInputs::default(),
         )
         .await;
-        assert!(main.rendered.contains("MAIN-SUMMARY"));
-        assert!(!main.rendered.contains("EDITED-SUMMARY"));
-        assert!(switched.rendered.contains("EDITED-SUMMARY"));
-        assert!(!switched.rendered.contains("MAIN-SUMMARY"));
+        assert!(section(&main.rendered, "## Rolling summary").contains("MAIN-SUMMARY"));
+        assert!(!section(&main.rendered, "## Rolling summary").contains("EDITED-SUMMARY"));
+        assert!(section(&switched.rendered, "## Rolling summary").contains("EDITED-SUMMARY"));
+        assert!(!section(&switched.rendered, "## Rolling summary").contains("MAIN-SUMMARY"));
         assert!(selected.rendered.contains("EDITED-SUMMARY"));
         assert_eq!(selected.rendered, switched.rendered);
     }
@@ -2086,6 +2367,42 @@ mod tests {
                 "the numbered line is this item"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_root_bot_composes_its_project_summary_without_crossing_its_folder() {
+        let (_directory, store) = test_store().await;
+        let bot = bot(&store, "Summary root").await;
+        store
+            .apply_project_summary(
+                bot.folder_id.clone(),
+                "ROOT-PROJECT-SUMMARY: retain the deployment decision.".into(),
+                1,
+                6,
+            )
+            .await
+            .unwrap();
+
+        let composed = build_bot_context(
+            &store,
+            &bot,
+            &bot.conversation_id,
+            None,
+            ContextProfile::Chat,
+            ContextInputs::default(),
+        )
+        .await;
+        assert!(composed.rendered.contains("ROOT-PROJECT-SUMMARY"));
+        assert_eq!(composed.memory_snapshot.project_summary_version, Some(1));
+        assert!(
+            composed
+                .memory_snapshot
+                .item_ids
+                .iter()
+                .any(|id| id.starts_with("summary:"))
+        );
+        assert!(composed.rendered.len() <= CHAT_CONTEXT_MAX_BYTES);
+        assert!(composed.memory_snapshot.rendered_bytes <= MEMORY_MAX_BYTES);
     }
 
     #[tokio::test]

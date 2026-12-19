@@ -96,15 +96,44 @@ pub(crate) async fn compact_bot(
         pending,
         summary.as_ref().map(|summary| summary.version),
     );
+    let extraction = state
+        .store
+        .bot_model_binding(bot.id.clone())
+        .await
+        .ok()
+        .flatten();
+    let extraction_job = if let Some(binding) = extraction {
+        state
+            .store
+            .ensure_compaction_extraction(eggui_store::NewMemoryJob {
+                conversation_id: bot.conversation_id.clone(),
+                branch_id: branch_id.clone(),
+                through_message_id: last.id.clone(),
+                run_id: None,
+                model_connection_id: binding.model_connection_id,
+                model_id: binding.model_id,
+            })
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let (extraction_job_id, extraction_state) = match extraction_job {
+        Some(job) if job.state == "done" => (Some(job.id), "done"),
+        Some(job) => (Some(job.id), "queued"),
+        None => (None, "unextractable"),
+    };
     let update = state
         .store
-        .apply_conversation_summary(
+        .apply_compaction_summary(
             bot.conversation_id.clone(),
             branch_id,
-            Some(last.id.clone()),
+            last.id.clone(),
             candidate,
-            0,
-            pending.len(),
+            pending.len() as i64,
+            extraction_job_id,
+            extraction_state.into(),
         )
         .await
         .ok()?;
@@ -132,7 +161,7 @@ fn threshold_crossed(pending: &[MessageRecord]) -> bool {
 /// Deterministic replacement text. It never pretends to be a model summary:
 /// it carries the previous summary and appends bounded recent turns, so the
 /// watermark can advance without inventing a fact.
-fn candidate_summary(
+pub(crate) fn candidate_summary(
     previous: Option<&str>,
     messages: &[MessageRecord],
     version: Option<i64>,

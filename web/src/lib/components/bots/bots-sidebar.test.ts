@@ -83,6 +83,8 @@ beforeEach(() => {
   vi.mocked(api.retireBot).mockResolvedValue(bot({ state: 'retired', retired_at_ms: 5 }));
   vi.mocked(api.wakeBot).mockResolvedValue({
     id: 'w1',
+    attempt: 0,
+    retry_of: null,
     bot_id: 'b1',
     trigger: 'manual',
     reason: 'Owner requested a wake.',

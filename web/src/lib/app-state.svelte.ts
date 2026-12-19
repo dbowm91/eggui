@@ -93,6 +93,7 @@ import {
   type ConversationDetail,
   type Message,
   type QuestionAnswer,
+  type QuestionAnswerResult,
   type QuestionSet,
   type EggsearchStatus,
   type EggsearchProviderStatus,
@@ -134,14 +135,15 @@ import {
   type Run,
   type MemoryInput,
   type MemoryItem,
+  type MemoryPatch,
   type MemoryListEntry,
   type MemoryListQuery,
   type MemoryMaintenanceCounts,
   type MemoryMode,
-  type MemoryPatch,
   type MemoryScope,
   type MemorySourceRef,
   type MemoryStatusOverview,
+  type MemoryStatusTarget,
   type MemorySummariesOverview,
   type PluginAddInput,
   type PluginCallResult,
@@ -571,9 +573,11 @@ class AppState {
   memories = $state<MemoryListEntry[]>([]);
   memoryQuery = $state('');
   memoryScopeFilter = $state<'all' | MemoryScope>('all');
-  memoryStatusFilter = $state<'active' | 'superseded' | 'all'>('active');
+  memoryStatusFilter = $state<'active' | 'superseded' | 'all' | 'cold'>('active');
   memoryLoading = $state(false);
   memoryError = $state('');
+  memoryLifecycleBusy = $state<Record<string, boolean>>({});
+  memoryLifecycleError = $state<Record<string, string>>({});
   memoryRebuilding = $state(false);
   memoryClearTarget = $state('global');
   memoryClearBusy = $state(false);
@@ -598,6 +602,7 @@ class AppState {
 
   /** Questions M001: the pending question sets, keyed by question id. */
   pendingQuestions = $state<Record<string, QuestionSet>>({});
+  questionErrors = $state<Record<string, string>>({});
   /** The question set whose answer is being sent, so the card can lock. */
   questionBusy = $state('');
 
@@ -968,6 +973,10 @@ class AppState {
     return botsState.memoryProposalStatus(id);
   }
 
+  memoryProposalItemErrors(id: string): Record<string, string> {
+    return botsState.memoryProposalItemErrorsFor(id);
+  }
+
   async loadMemoryProposals(
     id: string,
     status: 'pending' | 'applied' | 'rejected' | 'expired' = 'pending'
@@ -985,6 +994,18 @@ class AppState {
 
   async rejectMemoryProposal(id: string, proposalId: string): Promise<boolean> {
     return botsState.rejectMemoryProposal(id, proposalId);
+  }
+
+  async bulkApplyMemoryProposals(
+    id: string,
+    proposalIds: string[],
+    confirmProtected = false
+  ): Promise<boolean> {
+    return botsState.bulkApplyMemoryProposals(id, proposalIds, confirmProtected);
+  }
+
+  async bulkRejectMemoryProposals(id: string, proposalIds: string[]): Promise<boolean> {
+    return botsState.bulkRejectMemoryProposals(id, proposalIds);
   }
 
   /** Bots M010: the server's sentence after a refused model-binding save. */
@@ -1085,6 +1106,13 @@ class AppState {
           : entry.scope === 'project' && entry.folder_id === target
       ) ?? null
     );
+  }
+
+  get memoryHealthScopeLabel(): string {
+    const health = this.memoryStatus?.health;
+    return health?.scope === 'project'
+      ? `Project memory · ${this.memoryFolderName(health.folder_id)}`
+      : 'Global memory';
   }
 
   get modelDisplay(): string {
@@ -1888,12 +1916,21 @@ class AppState {
     }
   }
 
+  async selectMemoryConsolidateTarget(target: string) {
+    this.memoryConsolidateTarget = target;
+    await this.loadMemoryStatus();
+  }
+
   async loadMemoryStatus() {
     const token = ++this.memoryStatusToken;
+    const target = this.memoryConsolidateTarget;
+    const statusTarget: MemoryStatusTarget = target === 'global'
+      ? { scope: 'global' }
+      : { scope: 'project', folder_id: target };
     this.memoryStatusLoading = true;
     this.memoryStatusError = '';
     try {
-      const status = await fetchMemoryStatus();
+      const status = await fetchMemoryStatus(statusTarget);
       if (token === this.memoryStatusToken) this.applyMemoryStatus(status);
     } catch (cause) {
       if (token === this.memoryStatusToken) this.memoryStatusError = this.message(cause);
@@ -2079,6 +2116,23 @@ class AppState {
     this.memories = this.memories.map(item => item.id === updated.id ? updated : item);
     void this.loadMemoryStatus();
     return updated;
+  }
+
+  /** M014: apply cold/warm/restore only after server success; a refusal leaves rows untouched. */
+  async changeMemoryLifecycle(id: string, patch: MemoryPatch): Promise<boolean> {
+    if (this.memoryLifecycleBusy[id]) return false;
+    this.memoryLifecycleBusy = { ...this.memoryLifecycleBusy, [id]: true };
+    this.memoryLifecycleError = { ...this.memoryLifecycleError, [id]: '' };
+    try {
+      await updateMemoryApi(id, patch);
+      await Promise.all([this.loadMemories(), this.loadMemoryStatus()]);
+      return true;
+    } catch (cause) {
+      this.memoryLifecycleError = { ...this.memoryLifecycleError, [id]: this.message(cause) };
+      return false;
+    } finally {
+      this.memoryLifecycleBusy = { ...this.memoryLifecycleBusy, [id]: false };
+    }
   }
 
   async saveMemory() {
@@ -3983,17 +4037,27 @@ class AppState {
    * The answers travel to the run as its tool result, so the transcript keeps
    * only the agent's own messages.
    */
-  async answerQuestion(questionId: string, answers: QuestionAnswer[]): Promise<boolean> {
+  questionErrorFor(questionId: string): string {
+    return this.questionErrors[questionId] ?? '';
+  }
+
+  async answerQuestion(
+    questionId: string,
+    answers: QuestionAnswer[]
+  ): Promise<QuestionAnswerResult | null> {
     this.questionBusy = questionId;
+    this.questionErrors = { ...this.questionErrors, [questionId]: '' };
     try {
-      await answerQuestionApi(questionId, answers);
+      const result = await answerQuestionApi(questionId, answers);
       const next = { ...this.pendingQuestions };
       delete next[questionId];
       this.pendingQuestions = next;
-      return true;
+      return result;
     } catch (cause) {
-      toasts.error(cause instanceof Error ? cause.message : 'The answer could not be sent.');
-      return false;
+      const message = cause instanceof Error ? cause.message : 'The answer could not be sent.';
+      this.questionErrors = { ...this.questionErrors, [questionId]: message };
+      toasts.error(message);
+      return null;
     } finally {
       this.questionBusy = '';
     }

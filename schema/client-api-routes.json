@@ -1033,6 +1033,18 @@
       "response_body": "json"
     },
     {
+      "method": "POST",
+      "path": "/api/v1/bots/{id}/memory-proposals/bulk-apply",
+      "class": "domain",
+      "response_body": "json"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/bots/{id}/memory-proposals/bulk-reject",
+      "class": "domain",
+      "response_body": "json"
+    },
+    {
       "method": "GET",
       "path": "/api/v1/bots/{id}/checks",
       "class": "domain",

@@ -5,8 +5,14 @@
 
 use eggui_core::RunRecord;
 use eggui_store::{
-    MEMORY_RETRIEVAL_VERSION, MemoryScore, MemoryScoreComponent, MemorySnapshot, MemorySource,
+    MEMORY_RETRIEVAL_VERSION, MemoryAwarenessCursorOwner, MemoryAwarenessPolicy, MemoryScore,
+    MemoryScoreComponent, MemorySnapshot, MemorySource, MemorySubject, MemoryUnifiedRecord,
     MemoryWeights, Store,
+};
+
+use crate::memory_awareness::{
+    CONTEXT_AWARENESS_BYTES, memory_open_enabled, memory_search_enabled,
+    render_memory_awareness_map,
 };
 
 pub(crate) const MEMORY_BLOCK_BYTES: usize = 8 * 1024;
@@ -24,6 +30,7 @@ const PROFILE_ITEM_BYTES: usize = 1_024;
 const PROFILE_ITEM_LIMIT: usize = 3;
 const PINNED_ITEM_BYTES: usize = 1_024;
 const PINNED_ITEM_LIMIT: usize = 4;
+const COLD_ITEM_BYTES: usize = 1_024;
 const RETRIEVED_FLOOR_BYTES: usize = 3_500;
 /// An excerpt must leave at least this much of the content body to be useful.
 const EXCERPT_MIN_CONTENT_BYTES: usize = 128;
@@ -165,12 +172,78 @@ fn push_item(
     Some(prefix.len() + excerpt.len() + suffix.len())
 }
 
+/// Append one cold exact-match fact after the warm block and awareness map.
+/// The cold slice is strictly additive: it uses only unused block bytes and
+/// never changes which warm items were selected.
+fn push_cold_item(
+    block: &mut String,
+    item: &eggui_store::MemoryItem,
+    max_bytes: usize,
+    sources: &mut Vec<MemorySource>,
+    scores: &mut Vec<f64>,
+    components: &mut Vec<MemoryScoreComponent>,
+) -> bool {
+    let frame_bytes = BLOCK_HEADER.len() + BLOCK_FOOTER.len();
+    let existing_bytes = if block.is_empty() {
+        frame_bytes
+    } else {
+        block.len()
+    };
+    let remaining = max_bytes
+        .saturating_sub(existing_bytes)
+        .min(COLD_ITEM_BYTES);
+    let position = sources
+        .iter()
+        .filter(|source| source.kind != "summary")
+        .count()
+        + 1;
+    let prefix = format!("\n[cold] [mem:{position}] {}\n", sanitize(&item.title));
+    let content = sanitize(&item.content);
+    let Some(content_budget) = remaining.checked_sub(prefix.len() + 1) else {
+        return false;
+    };
+    let segment = if content.len() <= content_budget {
+        format!("{prefix}{content}\n")
+    } else {
+        let Some(excerpt_budget) = content_budget.checked_sub("…\n".len()) else {
+            return false;
+        };
+        if excerpt_budget == 0 {
+            return false;
+        }
+        format!("{prefix}{}…\n", truncate_bytes(&content, excerpt_budget))
+    };
+    if segment.len() > remaining {
+        return false;
+    }
+    if block.is_empty() {
+        block.push_str(BLOCK_HEADER);
+        block.push_str(&segment);
+        block.push_str(BLOCK_FOOTER);
+    } else if let Some(footer) = block.rfind(BLOCK_FOOTER) {
+        block.insert_str(footer, &segment);
+    } else {
+        return false;
+    }
+    sources.push(MemorySource {
+        id: item.id.clone(),
+        title: item.title.clone(),
+        kind: item.kind.clone(),
+        scope: item.scope.clone(),
+    });
+    scores.push(0.0);
+    components.push(MemoryScoreComponent::default());
+    true
+}
+
 fn render_block(
     items: &[MemoryScore],
     conversation_summary: Option<&str>,
     project_summary: Option<&str>,
     conversation_id: &str,
     project_name: Option<&str>,
+    max_bytes: usize,
+    awareness_reserved_bytes: usize,
 ) -> (
     String,
     Vec<MemorySource>,
@@ -181,10 +254,10 @@ fn render_block(
     let mut sources = Vec::new();
     let mut scores = Vec::new();
     let mut components = Vec::new();
-    if frame_bytes > MEMORY_BLOCK_BYTES {
+    if frame_bytes.saturating_add(awareness_reserved_bytes) > max_bytes {
         return (String::new(), sources, scores, components);
     }
-    let content_budget = MEMORY_BLOCK_BYTES - frame_bytes;
+    let content_budget = max_bytes - frame_bytes - awareness_reserved_bytes;
     let mut block = String::from(BLOCK_HEADER);
     // Summaries, profile and pinned may not consume the retrieved floor.
     let summary_allowance = SUMMARY_TOTAL_BYTES.min(
@@ -316,11 +389,11 @@ fn render_block(
         &mut scores,
         &mut components,
     );
-    if sources.is_empty() {
+    if sources.is_empty() && awareness_reserved_bytes == 0 {
         return (String::new(), sources, scores, components);
     }
     block.push_str(BLOCK_FOOTER);
-    debug_assert!(block.len() <= MEMORY_BLOCK_BYTES);
+    debug_assert!(block.len() <= max_bytes.saturating_sub(awareness_reserved_bytes));
     (block, sources, scores, components)
 }
 
@@ -417,9 +490,9 @@ pub(crate) async fn prepare(
     let inherit_global = folder_id.is_some() && mode == "inherit_global";
     let (prompt, recent_turns) = retrieval_parts(store, run, latest_prompt, folder_name).await;
     let folder = folder_id.map(str::to_owned);
-    let items = match store
-        .retrieve_memories_with_policy_parts(
-            folder,
+    let (items, retrieval_version) = match store
+        .retrieve_memories_with_policy_parts_and_version(
+            folder.clone(),
             inherit_global,
             prompt,
             recent_turns,
@@ -427,7 +500,7 @@ pub(crate) async fn prepare(
         )
         .await
     {
-        Ok(items) => items,
+        Ok(result) => result,
         Err(_) => {
             return PreparedMemory {
                 block: None,
@@ -435,19 +508,20 @@ pub(crate) async fn prepare(
             };
         }
     };
-    if items.is_empty() && conversation_summary.is_none() && project_summary.is_none() {
-        return PreparedMemory {
-            block: None,
-            snapshot: status_snapshot("empty", Some(&mode), Some(scope), false),
-        };
-    }
     if BLOCK_HEADER.len() + BLOCK_FOOTER.len() > MEMORY_BLOCK_BYTES {
         return PreparedMemory {
             block: None,
             snapshot: status_snapshot("unavailable", Some(&mode), Some(scope), false),
         };
     }
-    let (block, sources, scores, components) = render_block(
+    let awareness_allowed =
+        folder.is_some() && memory_search_enabled(store).await && memory_open_enabled(store).await;
+    let awareness_reserved = if awareness_allowed {
+        CONTEXT_AWARENESS_BYTES
+    } else {
+        0
+    };
+    let (mut block, mut sources, mut scores, mut components) = render_block(
         &items,
         conversation_summary
             .as_ref()
@@ -457,20 +531,106 @@ pub(crate) async fn prepare(
             .map(|record| record.summary.as_str()),
         &run.conversation_id,
         folder_name,
+        MEMORY_BLOCK_BYTES,
+        awareness_reserved,
     );
+    let cursor_owner = MemoryAwarenessCursorOwner {
+        owner_kind: "conversation".into(),
+        owner_id: run.conversation_id.clone(),
+    };
+    let awareness_policy = MemoryAwarenessPolicy {
+        subject: MemorySubject::Chat,
+        folder_id: folder.clone(),
+        inherit_global,
+        memory_enabled: true,
+        incognito: false,
+        paused: false,
+    };
+    if awareness_allowed {
+        let _ = store
+            .reconcile_effective_memory_awareness(awareness_policy.clone())
+            .await;
+    }
+    let awareness = if awareness_allowed {
+        store
+            .memory_awareness_snapshot(
+                awareness_policy,
+                sources.iter().map(|source| source.id.clone()).collect(),
+                Some(cursor_owner.clone()),
+            )
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let awareness_map = awareness
+        .as_ref()
+        .and_then(|value| render_memory_awareness_map(value, CONTEXT_AWARENESS_BYTES));
+    if let Some(map) = awareness_map.as_deref() {
+        if let Some(footer) = block.rfind(BLOCK_FOOTER) {
+            block.insert_str(footer, map);
+        }
+    } else if awareness_reserved > 0 {
+        (block, sources, scores, components) = render_block(
+            &items,
+            conversation_summary
+                .as_ref()
+                .map(|record| record.summary.as_str()),
+            project_summary
+                .as_ref()
+                .map(|record| record.summary.as_str()),
+            &run.conversation_id,
+            folder_name,
+            MEMORY_BLOCK_BYTES,
+            0,
+        );
+    }
+    let cold_policy = MemoryAwarenessPolicy {
+        subject: MemorySubject::Chat,
+        folder_id: folder.clone(),
+        inherit_global,
+        memory_enabled: true,
+        incognito: false,
+        paused: false,
+    };
+    if let Ok(Some(MemoryUnifiedRecord::Fact(cold_item))) = store
+        .memory_cold_exact_prompt_match(cold_policy, latest_prompt.to_owned())
+        .await
+    {
+        push_cold_item(
+            &mut block,
+            &cold_item,
+            MEMORY_BLOCK_BYTES,
+            &mut sources,
+            &mut scores,
+            &mut components,
+        );
+    }
+    if items.is_empty()
+        && conversation_summary.is_none()
+        && project_summary.is_none()
+        && awareness_map.is_none()
+        && sources.is_empty()
+    {
+        return PreparedMemory {
+            block: None,
+            snapshot: status_snapshot("empty", Some(&mode), Some(scope), false),
+        };
+    }
     if block.is_empty() {
         return PreparedMemory {
             block: None,
             snapshot: status_snapshot("empty", Some(&mode), Some(scope), false),
         };
     }
-    let inherited = inherit_global && items.iter().any(|item| item.item.scope == "global");
+    let inherited = inherit_global && sources.iter().any(|item| item.scope == "global");
     let snapshot = MemorySnapshot {
         status: "ok".into(),
         policy: Some(mode.clone()),
         scope: Some(scope.into()),
         inherited_global: inherited,
-        retrieval_version: MEMORY_RETRIEVAL_VERSION,
+        retrieval_version,
         item_ids: sources.iter().map(|item| item.id.clone()).collect(),
         items: sources,
         scores,
@@ -480,9 +640,14 @@ pub(crate) async fn prepare(
         rendered: block.clone(),
         conversation_summary_version: conversation_summary.map(|record| record.version),
         project_summary_version: project_summary.map(|record| record.source_version),
+        awareness,
     };
     if store
-        .set_run_memory_snapshot(run.id.clone(), Some(snapshot.clone()))
+        .set_run_memory_snapshot_and_advance_awareness(
+            run.id.clone(),
+            Some(snapshot.clone()),
+            cursor_owner,
+        )
         .await
         .is_err()
     {
@@ -677,13 +842,22 @@ mod tests {
                     use_count: 0,
                     user_edited: false,
                     content_hash: String::new(),
+                    cold: false,
+                    cold_at_ms: None,
                 },
                 score: 100.0,
                 components: MemoryScoreComponent::default(),
             })
             .collect::<Vec<_>>();
-        let (block, sources, scores, components) =
-            render_block(&scores, None, None, "conversation", None);
+        let (block, sources, scores, components) = render_block(
+            &scores,
+            None,
+            None,
+            "conversation",
+            None,
+            MEMORY_BLOCK_BYTES,
+            0,
+        );
         assert!(block.len() <= MEMORY_BLOCK_BYTES);
         assert!(!sources.is_empty());
         assert_eq!(sources.len(), scores.len());
@@ -730,6 +904,8 @@ mod tests {
                 use_count: 0,
                 user_edited: false,
                 content_hash: String::new(),
+                cold: false,
+                cold_at_ms: None,
             },
             score: 100.0 - index as f64,
             components: MemoryScoreComponent::default(),
@@ -769,6 +945,8 @@ mod tests {
             Some(&summary),
             "conversation",
             Some("Portal"),
+            MEMORY_BLOCK_BYTES,
+            0,
         );
         assert!(block.len() <= MEMORY_BLOCK_BYTES);
         let discrete = sources
@@ -814,7 +992,15 @@ mod tests {
                 "retrieved content",
             ));
         }
-        let (block, sources, _, _) = render_block(&items, None, None, "conversation", None);
+        let (block, sources, _, _) = render_block(
+            &items,
+            None,
+            None,
+            "conversation",
+            None,
+            MEMORY_BLOCK_BYTES,
+            0,
+        );
         let profiles = sources
             .iter()
             .filter(|source| source.kind == "profile")
@@ -908,6 +1094,8 @@ mod tests {
                 None,
                 "conversation",
                 Some("Project"),
+                MEMORY_BLOCK_BYTES,
+                0,
             );
             assert!(
                 block.len() <= MEMORY_BLOCK_BYTES,
@@ -959,6 +1147,7 @@ mod tests {
             rendered: "r".repeat(MEMORY_BLOCK_BYTES),
             conversation_summary_version: None,
             project_summary_version: None,
+            awareness: None,
         };
         let encoded = serde_json::to_string(&snapshot).unwrap();
         assert!(
@@ -1116,5 +1305,71 @@ mod tests {
                 == 2,
             "mode changes must not delete memory"
         );
+    }
+
+    #[tokio::test]
+    async fn cold_prompt_injection_is_bounded_additive_and_snapshotted() {
+        let (_directory, store) = test_store().await;
+        let warm = store
+            .create_memory(memory(
+                "global",
+                None,
+                "Acme routing policy",
+                "The Acme platform uses stable routing for production requests.",
+                false,
+            ))
+            .await
+            .unwrap();
+        let cold = store
+            .create_memory(memory(
+                "global",
+                None,
+                "Acme platform",
+                &"cold history ".repeat(300),
+                false,
+            ))
+            .await
+            .unwrap();
+        store
+            .update_memory(
+                cold.id.clone(),
+                eggui_store::MemoryPatch {
+                    cold: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let run = run_for(&store).await;
+        let prepared = prepare(
+            &store,
+            &run,
+            None,
+            None,
+            true,
+            "Please summarize the Acme platform routing policy.",
+        )
+        .await;
+        let block = prepared.block.unwrap();
+        assert!(block.len() <= MEMORY_BLOCK_BYTES);
+        let warm_position = block.find("Acme routing policy").unwrap();
+        let cold_position = block.find("[cold] [mem:2] Acme platform").unwrap();
+        let footer_position = block.find(BLOCK_FOOTER).unwrap();
+        assert!(
+            cold_position > warm_position,
+            "cold content follows the warm item"
+        );
+        assert!(
+            footer_position - cold_position <= COLD_ITEM_BYTES,
+            "cold slice exceeded its 1 KiB allowance"
+        );
+        assert!(block[footer_position..].starts_with(BLOCK_FOOTER));
+        assert_eq!(prepared.snapshot.items.len(), 2);
+        assert_eq!(prepared.snapshot.items[0].id, warm.id);
+        assert_eq!(prepared.snapshot.items[1].id, cold.id);
+        assert_eq!(prepared.snapshot.item_ids, vec![warm.id, cold.id]);
+        assert_eq!(prepared.snapshot.rendered_bytes, block.len());
+        assert_eq!(prepared.snapshot.rendered, block);
     }
 }

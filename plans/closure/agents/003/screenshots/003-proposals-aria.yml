@@ -1,0 +1,42 @@
+- region "Memory proposals for Proposal gate bot 1797639941801":
+  - heading "Memory proposals" [level=5]
+  - text: 3 pending
+  - paragraph: "A dream or a wake can propose a memory change. It never writes one: you apply or reject it here, and applying adds a new row and keeps the old one as superseded."
+  - group "Proposal status":
+    - button "Pending" [pressed]
+    - button "Applied"
+    - button "Rejected"
+    - button "Expired"
+  - checkbox "Select all unexpired pending proposals"
+  - text: Select all 2 eligible proposals 0 selected
+  - button "Apply selected memory proposals" [disabled]: Apply selected (0)
+  - button "Reject selected memory proposals" [disabled]: Reject selected (0)
+  - list:
+    - listitem:
+      - checkbox "Select memory proposal Rollback companion"
+      - text: Select proposal New memory fact Expires in 2h Expiring soon Dec 19, 2026, 12:25 AM
+      - paragraph: Rollback companion
+      - paragraph: This valid proposal must roll back with the stale item in its batch.
+      - blockquote: I'm your new bot
+      - paragraph: Assistant evidence · Agents 003 browser gate seed.
+      - button "Apply memory proposal Rollback companion": Apply
+      - button "Reject memory proposal Rollback companion": Reject
+    - listitem:
+      - checkbox "Select memory proposal Stale target proposal"
+      - text: Select proposal Replace fact Expires in 2h Expiring soon Dec 19, 2026, 12:25 AM
+      - paragraph: Stale target proposal
+      - paragraph: The release train moved to Thursdays after the target changed.
+      - text: Replaces Proposal target fixture
+      - paragraph: The release train leaves on Fridays.
+      - blockquote: I'm your new bot
+      - paragraph: Assistant evidence · Agents 003 browser gate seed.
+      - alert: "proposal_target_changed: The target memory changed after this proposal was created."
+      - button "Apply memory proposal Stale target proposal": Apply
+      - button "Reject memory proposal Stale target proposal": Reject
+    - listitem:
+      - text: New memory fact Expired Dec 19, 2026, 12:22 AM
+      - paragraph: Window elapsed proposal
+      - paragraph: This pending proposal is past its expiry window.
+      - blockquote: I'm your new bot
+      - paragraph: Assistant evidence · Agents 003 browser gate seed.
+      - paragraph: Expired · The proposal window elapsed.

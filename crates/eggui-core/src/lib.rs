@@ -7,6 +7,48 @@ pub mod client_api;
 pub mod client_api_dtos;
 pub mod client_api_inline_dtos;
 
+/// Stable failure codes shared by provider adapters, run events and wake retry
+/// classification. HTTP 5xx upstream failures carry their own retryable code so
+/// downstream layers never infer retryability from message text.
+pub mod provider_failure {
+    pub const UPSTREAM_5XX: &str = "provider_error_5xx";
+    pub const ERROR: &str = "provider_error";
+    pub const TIMEOUT: &str = "provider_timeout";
+    pub const RATE_LIMITED: &str = "provider_rate_limited";
+    pub const UNREACHABLE: &str = "provider_unreachable";
+    pub const UNAUTHORIZED: &str = "provider_unauthorized";
+    pub const FORBIDDEN: &str = "provider_forbidden";
+    pub const RESPONSE_TOO_LARGE: &str = "provider_response_too_large";
+    pub const MALFORMED_RESPONSE: &str = "provider_malformed_response";
+    pub const INVALID_CONNECTION: &str = "invalid_connection";
+    pub const MISSING_SECRET: &str = "missing_secret";
+
+    /// True for an explicit provider/transport/timeout/rate-limit/service code
+    /// that a bounded wake retry may repeat. Policy, cancel, auth, malformed,
+    /// budget, model and missing-connection codes are never transient.
+    pub fn is_transient_code(code: &str) -> bool {
+        let code = code.trim().to_ascii_lowercase();
+        [
+            TIMEOUT,
+            RATE_LIMITED,
+            UNREACHABLE,
+            UPSTREAM_5XX,
+            "timeout",
+            "timed_out",
+            "transport",
+            "connection_reset",
+            "rate_limit",
+            "service_unavailable",
+            "service_error",
+            "http_5xx",
+            "upstream_error",
+            "provider_failed",
+        ]
+        .iter()
+        .any(|value| code == *value)
+    }
+}
+
 pub const API_VERSION: u32 = 1;
 pub const GENERATION_EVENT_VERSION: u32 = 1;
 

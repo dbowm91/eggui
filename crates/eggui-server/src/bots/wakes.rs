@@ -23,9 +23,9 @@ pub(crate) const WAKE_LEASE_TTL_MS: i64 = 5 * 60 * 1000;
 /// while it heartbeats, so one turn can never run unbounded. The watchdog never
 /// fabricates a completion for a wake it had to stop.
 pub(crate) const WAKE_MAX_RUNTIME_MS: i64 = 2 * 60 * 60 * 1000;
-/// At most two bot wakes run at once, so one bot cannot starve another or the
-/// task scheduler.
-pub(crate) const MAX_CONCURRENT_WAKES: i64 = 2;
+/// Store-configured bot wake concurrency is clamped to one through eight;
+/// this is the server's hard maximum.
+pub(crate) const MAX_CONCURRENT_WAKES: i64 = 8;
 /// The tool's interval bounds, in minutes.
 pub(crate) const MIN_WAKE_INTERVAL_MINUTES: i64 = 5;
 pub(crate) const MAX_WAKE_INTERVAL_MINUTES: i64 = 1440;
@@ -66,30 +66,35 @@ pub(crate) async fn enqueue_for_conversation(
     conversation_id: Option<&str>,
     trigger: &str,
     reason: String,
-) {
+) -> bool {
     let Some(conversation_id) = conversation_id.filter(|id| !id.is_empty()) else {
-        return;
+        return false;
     };
     let Ok(Some(bot)) = state
         .store
         .bot_for_conversation(conversation_id.to_owned())
         .await
     else {
-        return;
+        return false;
     };
     if bot.state != "active" {
-        return;
+        return false;
     }
     let reason: String = reason.trim().chars().take(2000).collect();
     if reason.is_empty() {
-        return;
+        return false;
     }
     let (_, start, end) = local_day(state).await;
-    let _ = state
+    if state
         .store
         .enqueue_bot_wake(bot.id, trigger.into(), reason, now_ms(), start, end)
-        .await;
+        .await
+        .is_err()
+    {
+        return false;
+    }
     state.workspace_notify.notify_waiters();
+    true
 }
 
 /// Bots M011: the one wake a matched check enqueues. It uses the existing
@@ -147,6 +152,7 @@ pub(crate) async fn finish_for_run(state: &AppState, run_id: &str, kind: &Genera
             Some("The server stopped before this wake finished.".to_owned()),
         ),
     };
+    let (_, day_start, day_end) = local_day(state).await;
     // Bots M009: a settle is fenced by the lease token this claim holds. A
     // stale token is audited and never applied; the wake belongs to a newer
     // claim (or was already reclaimed by the watchdog).
@@ -159,6 +165,8 @@ pub(crate) async fn finish_for_run(state: &AppState, run_id: &str, kind: &Genera
             Some(run_id.to_owned()),
             code,
             message,
+            day_start,
+            day_end,
         )
         .await;
     match settled {
@@ -194,6 +202,7 @@ pub(crate) async fn finish_for_run(state: &AppState, run_id: &str, kind: &Genera
 /// a running wake from its terminal run. It never starts a new wake.
 pub(crate) async fn reconcile(state: &AppState) {
     let now = now_ms();
+    let (_, day_start, day_end) = local_day(state).await;
     let mut changed = false;
     if let Ok(settled) = state
         .store
@@ -227,6 +236,8 @@ pub(crate) async fn reconcile(state: &AppState) {
                     None,
                     Some("run_missing".into()),
                     Some("The wake has no run to settle.".into()),
+                    day_start,
+                    day_end,
                 )
                 .await;
             if !warn_if_stale(&settlement, &wake_id, "run_missing") {
@@ -247,6 +258,8 @@ pub(crate) async fn reconcile(state: &AppState) {
                     Some(run_id),
                     Some("run_missing".into()),
                     Some("The run for this wake is gone.".into()),
+                    day_start,
+                    day_end,
                 )
                 .await;
             if !warn_if_stale(&settlement, &wake_id, "run_gone") {
@@ -270,6 +283,8 @@ pub(crate) async fn reconcile(state: &AppState) {
                 Some(run_id),
                 code,
                 message,
+                day_start,
+                day_end,
             )
             .await;
         if !warn_if_stale(&settlement, &wake_id, "terminal_run") {
@@ -360,6 +375,7 @@ async fn terminal_outcome(
 /// panel shows verbatim.
 pub(crate) async fn watchdog(state: &AppState) {
     let now = now_ms();
+    let (_, day_start, day_end) = local_day(state).await;
     let Ok(wakes) = state
         .store
         .running_bot_wakes_past_lease(now, WAKE_LEASE_TTL_MS, WAKE_MAX_RUNTIME_MS)
@@ -411,6 +427,8 @@ pub(crate) async fn watchdog(state: &AppState) {
                 wake.run_id.clone(),
                 Some("watchdog".into()),
                 Some(message.into()),
+                day_start,
+                day_end,
             )
             .await;
     }
@@ -487,18 +505,21 @@ pub(crate) async fn start_due(state: &AppState) {
         .store
         .skip_due_bot_wakes_without_budget(today.clone(), now)
         .await;
-    let Ok(Some(wake)) = state
+    let Ok(wakes) = state
         .store
-        .claim_due_bot_wake(now, today, MAX_CONCURRENT_WAKES)
+        .claim_due_bot_wakes(now, today, MAX_CONCURRENT_WAKES, 8)
         .await
     else {
         return;
     };
-    start_wake(state, wake).await;
+    for wake in wakes {
+        start_wake(state, wake).await;
+    }
 }
 
 async fn start_wake(state: &AppState, wake: BotWakeRecord) {
     let now = now_ms();
+    let (_, day_start, day_end) = local_day(state).await;
     let Ok(Some(bot)) = state.store.get_bot(wake.bot_id.clone()).await else {
         let _ = state
             .store
@@ -509,6 +530,8 @@ async fn start_wake(state: &AppState, wake: BotWakeRecord) {
                 None,
                 Some("bot_not_found".into()),
                 Some("The bot for this wake no longer exists.".into()),
+                day_start,
+                day_end,
             )
             .await;
         return;
@@ -523,6 +546,8 @@ async fn start_wake(state: &AppState, wake: BotWakeRecord) {
                 None,
                 Some("bot_inactive".into()),
                 Some("The bot is not active, so this wake was cancelled.".into()),
+                day_start,
+                day_end,
             )
             .await;
         return;
@@ -543,6 +568,8 @@ async fn start_wake(state: &AppState, wake: BotWakeRecord) {
                 None,
                 Some("no_model".into()),
                 Some("This bot has no model binding yet. Send it a message first.".into()),
+                day_start,
+                day_end,
             )
             .await;
         notify_no_model(state, &wake).await;
@@ -561,6 +588,8 @@ async fn start_wake(state: &AppState, wake: BotWakeRecord) {
                 None,
                 Some("bot_not_found".into()),
                 Some("The bot for this wake no longer exists.".into()),
+                day_start,
+                day_end,
             )
             .await;
         return;
@@ -575,6 +604,8 @@ async fn start_wake(state: &AppState, wake: BotWakeRecord) {
                 None,
                 Some("budget".into()),
                 Some("The bot has no token budget left today, so this wake was skipped.".into()),
+                day_start,
+                day_end,
             )
             .await;
         return;
@@ -594,6 +625,8 @@ async fn start_wake(state: &AppState, wake: BotWakeRecord) {
                 None,
                 Some("connection_not_found".into()),
                 Some("The provider connection for this bot's model is unavailable.".into()),
+                day_start,
+                day_end,
             )
             .await;
         return;
@@ -628,7 +661,7 @@ async fn start_wake(state: &AppState, wake: BotWakeRecord) {
             // authoritative memory record, persisted before dispatch so the
             // "Used N memories" disclosure and the use counters describe the
             // prompt that was actually sent.
-            record_wake_memory_snapshot(state, &started.run.id, memory_snapshot).await;
+            stage_wake_memory_snapshot(state, &started.run.id, memory_snapshot).await;
             if state
                 .store
                 .start_bot_wake(wake.id.clone(), started.run.id.clone(), now)
@@ -645,6 +678,8 @@ async fn start_wake(state: &AppState, wake: BotWakeRecord) {
                         Some(started.run.id),
                         Some("wake_link_failed".into()),
                         Some("The wake could not be linked to its run.".into()),
+                        day_start,
+                        day_end,
                     )
                     .await;
                 return;
@@ -669,16 +704,18 @@ async fn start_wake(state: &AppState, wake: BotWakeRecord) {
                     None,
                     Some(code.into()),
                     Some(error.0.chars().take(500).collect()),
+                    day_start,
+                    day_end,
                 )
                 .await;
         }
     }
 }
 
-/// Memory M009: persist the composition's snapshot as the wake run's
-/// authoritative memory record. Fail-open: a write failure leaves the run
-/// without a disclosure and never fails the wake.
-pub(crate) async fn record_wake_memory_snapshot(
+/// Memory M009: stage the composition snapshot for the wake run. The
+/// awareness cursor is advanced later, atomically with the snapshot, only if
+/// dispatch records a completed run.
+pub(crate) async fn stage_wake_memory_snapshot(
     state: &AppState,
     run_id: &str,
     snapshot: MemorySnapshot,
@@ -689,7 +726,7 @@ pub(crate) async fn record_wake_memory_snapshot(
         .await
         .is_err()
     {
-        tracing::warn!(run_id = %run_id, "a bot wake memory snapshot was not persisted");
+        tracing::warn!(run_id = %run_id, "a bot wake memory snapshot was not staged");
     }
 }
 
@@ -1202,6 +1239,8 @@ mod tests {
                 None,
                 Some("stale".into()),
                 Some("The old owner tried to settle.".into()),
+                0,
+                i64::MAX,
             )
             .await
             .unwrap();
@@ -1225,6 +1264,8 @@ mod tests {
                 None,
                 None,
                 None,
+                0,
+                i64::MAX,
             )
             .await
             .unwrap();
@@ -1234,7 +1275,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_restart_keeps_a_heartbeat_extended_wake_and_never_duplicates_it() {
+    async fn a_restart_keeps_a_heartbeat_extended_wake_and_enqueues_one_retry() {
         let (directory, state, connection_id) = test_state().await;
         let bot = bound_bot(&state, "Alpha", &connection_id).await;
         let (wake, run_id) = started_wake(&state, &bot, &connection_id).await;
@@ -1282,11 +1323,21 @@ mod tests {
             .list_bot_wakes(bot.id.clone(), 10)
             .await
             .unwrap();
-        assert_eq!(wakes.len(), 1, "a restart never duplicates the wake");
-        assert_eq!(wakes[0].id, wake.id);
-        assert_eq!(wakes[0].state, "failed");
-        assert_eq!(wakes[0].error_code.as_deref(), Some("interrupted"));
-        assert_eq!(wakes[0].run_id.as_deref(), Some(run_id.as_str()));
+        assert_eq!(wakes.len(), 2, "a restart enqueues one bounded retry");
+        let original = wakes
+            .iter()
+            .find(|row| row.id == wake.id)
+            .expect("the original wake remains in history");
+        assert_eq!(original.state, "failed");
+        assert_eq!(original.error_code.as_deref(), Some("interrupted"));
+        assert_eq!(original.run_id.as_deref(), Some(run_id.as_str()));
+        let retries = wakes
+            .iter()
+            .filter(|row| row.retry_of.as_deref() == Some(wake.id.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(retries.len(), 1);
+        assert_eq!(retries[0].state, "queued");
+        assert_eq!(retries[0].attempt, 1);
     }
 
     #[tokio::test]
@@ -1368,7 +1419,7 @@ mod tests {
             ..Default::default()
         };
         snapshot.rendered_bytes = snapshot.rendered.len();
-        record_wake_memory_snapshot(&state, &started.run.id, snapshot.clone()).await;
+        stage_wake_memory_snapshot(&state, &started.run.id, snapshot.clone()).await;
         let stored = state
             .store
             .memory_snapshot_for_run(started.run.id.clone())
@@ -1377,7 +1428,7 @@ mod tests {
             .expect("the wake snapshot is persisted");
         assert_eq!(stored, snapshot);
         // A retry rewrites the same bytes; it never appends a second record.
-        record_wake_memory_snapshot(&state, &started.run.id, snapshot.clone()).await;
+        stage_wake_memory_snapshot(&state, &started.run.id, snapshot.clone()).await;
         assert_eq!(
             state
                 .store

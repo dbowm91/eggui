@@ -76,7 +76,7 @@ export type MemorySensitivity = "normal" | "sensitive";
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "MemoryStatus".
  */
-export type MemoryStatus = "active" | "superseded";
+export type MemoryStatus = "active" | "superseded" | "quarantined";
 /**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "AttachmentCapabilityValue".
@@ -415,6 +415,11 @@ export type MemoryJobState = "queued" | "running" | "failed" | "done" | "cancell
 export type MemoryListEntrySupersededReason = "contradicted" | "duplicate";
 /**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "MemoryListStatus".
+ */
+export type MemoryListStatus = "active" | "superseded" | "quarantined" | "cold" | "all";
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "MemoryProposalAction".
  */
 export type MemoryProposalAction = "supersede" | "merge" | "promote";
@@ -685,6 +690,11 @@ export interface EggUIClientAPISharedWireTypes {
   memory_clear_result: MemoryClearResult;
   memory_consolidate_result: MemoryConsolidateResult;
   memory_evidence_role: MemoryEvidenceRole;
+  memory_health: MemoryHealth;
+  memory_health_artifact_counts: MemoryHealthArtifactCounts;
+  memory_health_maintenance_run: MemoryHealthMaintenanceRun;
+  memory_health_protected_counts: MemoryHealthProtectedCounts;
+  memory_health_status_counts: MemoryHealthStatusCounts;
   memory_input: MemoryInput;
   memory_item: MemoryItem;
   memory_job_counts: MemoryJobCounts;
@@ -692,6 +702,7 @@ export interface EggUIClientAPISharedWireTypes {
   memory_kind: MemoryKind;
   memory_list_entry: MemoryListEntry;
   memory_list_query: MemoryListQuery;
+  memory_list_status: MemoryListStatus;
   memory_maintenance_counts: MemoryMaintenanceCounts;
   memory_mode: MemoryMode;
   memory_origin: MemoryOrigin;
@@ -1017,6 +1028,8 @@ export interface AgentMemoryEpisode {
  * via the `definition` "MemoryItem".
  */
 export interface MemoryItem {
+  cold: boolean;
+  cold_at_ms: number | null;
   confidence: number;
   content: string;
   created_at_ms: number;
@@ -1741,6 +1754,10 @@ export interface BotUsageDay {
  * via the `definition` "BotWakeRecord".
  */
 export interface BotWakeRecord {
+  /**
+   * Bots M004: zero for the original wake; retries are numbered from one.
+   */
+  attempt: number;
   bot_id: string;
   claimed_at_ms: number | null;
   created_at_ms: number;
@@ -1750,6 +1767,10 @@ export interface BotWakeRecord {
   heartbeat_at_ms?: number | null;
   id: string;
   reason: string;
+  /**
+   * Bots M004: identifies the wake this bounded retry follows.
+   */
+  retry_of: string | null;
   run_id: string | null;
   scheduled_for_ms: number;
   started_at_ms: number | null;
@@ -3431,6 +3452,73 @@ export interface MemoryConsolidateResult {
 }
 /**
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "MemoryHealth".
+ */
+export interface MemoryHealth {
+  artifact_counts: MemoryHealthArtifactCounts;
+  dirty_awareness_scopes: number;
+  folder_id: string | null;
+  last_maintenance_run: {
+    counts: {
+      [k: string]: number;
+    };
+    error: string | null;
+    finished_at_ms: number | null;
+    kind: string;
+    [k: string]: unknown;
+  } | null;
+  oldest_active_at_ms: number | null;
+  protected_counts: MemoryHealthProtectedCounts;
+  scope: MemoryScope;
+  status_counts: MemoryHealthStatusCounts;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "MemoryHealthArtifactCounts".
+ */
+export interface MemoryHealthArtifactCounts {
+  episodes: number;
+  facts: number;
+  summaries: number;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "MemoryHealthProtectedCounts".
+ */
+export interface MemoryHealthProtectedCounts {
+  pinned: number;
+  profile: number;
+  user_edited: number;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "MemoryHealthStatusCounts".
+ */
+export interface MemoryHealthStatusCounts {
+  active: number;
+  cold: number;
+  quarantined: number;
+  superseded: number;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
+ * via the `definition` "MemoryHealthMaintenanceRun".
+ */
+export interface MemoryHealthMaintenanceRun {
+  counts: {
+    [k: string]: number;
+  };
+  error: string | null;
+  finished_at_ms: number | null;
+  kind: string;
+  [k: string]: unknown;
+}
+/**
+ * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "MemoryInput".
  */
 export interface MemoryInput {
@@ -3469,6 +3557,8 @@ export interface MemoryJobCounts {
  * via the `definition` "MemoryListEntry".
  */
 export interface MemoryListEntry {
+  cold: boolean;
+  cold_at_ms: number | null;
   confidence: number;
   content: string;
   created_at_ms: number;
@@ -3505,13 +3595,14 @@ export interface MemoryListEntry {
  * via the `definition` "MemoryListQuery".
  */
 export interface MemoryListQuery {
+  cold?: boolean | null;
   folder_id?: string | null;
   limit?: number | null;
   offset?: number | null;
   pinned?: boolean | null;
   q?: string | null;
   scope?: MemoryScope | null;
-  status?: MemoryStatus | null;
+  status?: MemoryListStatus | null;
   [k: string]: unknown;
 }
 /**
@@ -3533,12 +3624,14 @@ export interface MemoryMaintenanceCounts {
  * via the `definition` "MemoryPatch".
  */
 export interface MemoryPatch {
+  cold?: boolean | null;
   confidence?: number | null;
   content?: string | null;
   entities?: string[] | null;
   importance?: number | null;
   kind?: MemoryKind | null;
   pinned?: boolean | null;
+  restore?: boolean | null;
   retrieval_keys?: string | null;
   sensitivity?: MemorySensitivity | null;
   title?: string | null;
@@ -3610,6 +3703,7 @@ export interface MemorySourceRef {
 export interface MemoryStatusOverview {
   auto_capture: boolean;
   global_items: number;
+  health?: MemoryHealth | null;
   jobs: MemoryJobCounts;
   maintenance: MemoryMaintenanceCounts[];
   memory_enabled: boolean;

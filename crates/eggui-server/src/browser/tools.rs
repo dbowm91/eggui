@@ -13,7 +13,7 @@ use super::snapshot::Snapshot;
 use super::{BrowserError, BrowserRunState, MAX_RUN_MS, MAX_SNAPSHOT_BYTES, deliver};
 use crate::{
     AppState, StoredKind, ToolCallReady, ToolRunState, append_activity, file_tool_error,
-    file_tool_message, now_ms,
+    file_tool_message, now_ms, success_file_tool_message,
 };
 
 /// The closed surface. It is also the dispatch list; nothing outside it is a
@@ -474,6 +474,7 @@ pub(crate) async fn handle_call(
         );
     }
     if *cancel.borrow() {
+        crate::mark_tool_cancelled(tools, call);
         return file_tool_error(
             call,
             "browser_cancelled",
@@ -569,7 +570,11 @@ async fn navigate(
                 &activity_label("Browser page loaded"),
             )
             .await;
-            file_tool_message(call, payload)
+            if navigation.timed_out {
+                file_tool_message(call, payload)
+            } else {
+                success_file_tool_message(tools, call, payload)
+            }
         }
         Err(error) => refusal(call, error, json!({ "url": url })),
     }
@@ -603,7 +608,7 @@ async fn back(
             }
             payload["snapshot"] = snapshot_payload(&snapshot, &mut tools.browser);
             attach_downloads(&mut payload, state, run, tools, false).await;
-            file_tool_message(call, payload)
+            success_file_tool_message(tools, call, payload)
         }
         Err(error) => refusal(call, error, json!({})),
     }
@@ -649,7 +654,7 @@ async fn read_snapshot(
             });
             // A download can finish between actions; every observation scans.
             attach_downloads(&mut payload, state, run, tools, false).await;
-            file_tool_message(call, payload)
+            success_file_tool_message(tools, call, payload)
         }
         Err(error) => refusal(
             call,
@@ -718,7 +723,7 @@ async fn click(
                 "snapshot": snapshot_payload(&snapshot, &mut tools.browser),
             });
             attach_downloads(&mut payload, state, run, tools, may_download).await;
-            file_tool_message(call, payload)
+            success_file_tool_message(tools, call, payload)
         }
         Err(error) => refusal(
             call,
@@ -789,7 +794,7 @@ async fn type_text(
                 "snapshot": snapshot_payload(&snapshot, &mut tools.browser),
             });
             attach_downloads(&mut payload, state, run, tools, submit).await;
-            file_tool_message(call, payload)
+            success_file_tool_message(tools, call, payload)
         }
         Err(error) => refusal(
             call,
@@ -845,7 +850,7 @@ async fn press(
                 "snapshot": snapshot_payload(&snapshot, &mut tools.browser),
             });
             attach_downloads(&mut payload, state, run, tools, false).await;
-            file_tool_message(call, payload)
+            success_file_tool_message(tools, call, payload)
         }
         Err(error) => refusal(call, error, json!({})),
     }
@@ -916,7 +921,7 @@ async fn wait(
                 "snapshot": snapshot_payload(&snapshot, &mut tools.browser),
             });
             attach_downloads(&mut payload, state, run, tools, false).await;
-            file_tool_message(call, payload)
+            success_file_tool_message(tools, call, payload)
         }
         Err(error) => refusal(
             call,
@@ -991,7 +996,8 @@ async fn screenshot(
     )
     .await
     {
-        Ok(file) => file_tool_message(
+        Ok(file) => success_file_tool_message(
+            tools,
             call,
             json!({
                 "untrusted": true,
@@ -1068,17 +1074,21 @@ async fn upload(
     })
     .await;
     match outcome {
-        Ok(snapshot) => file_tool_message(
-            call,
-            json!({
-                "untrusted": true,
-                "tool": call.name,
-                "attachment_id": attachment_id,
-                "name": name,
-                "bytes": bytes.len(),
-                "snapshot": snapshot_payload(&snapshot, &mut tools.browser),
-            }),
-        ),
+        Ok(snapshot) => {
+            let snapshot = snapshot_payload(&snapshot, &mut tools.browser);
+            success_file_tool_message(
+                tools,
+                call,
+                json!({
+                    "untrusted": true,
+                    "tool": call.name,
+                    "attachment_id": attachment_id,
+                    "name": name,
+                    "bytes": bytes.len(),
+                    "snapshot": snapshot,
+                }),
+            )
+        }
         Err(error) => refusal(
             call,
             error,

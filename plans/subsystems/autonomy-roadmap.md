@@ -3,7 +3,7 @@
 Status: **accepted direction**, 2026-11-19, revision 3.
 [ADR-0025](../adrs/ADR-0025-agent-hierarchy-slot-budgets-and-delegated-work.md)
 through [ADR-0028](../adrs/ADR-0028-portable-export-format-8.md) are accepted.
-A001–A008 are implemented and carry their own closure records under `plans/closure/autonomy/`; the autonomy line is implemented end to end. Each closure record states plainly what is proven and what is not — A004 now proves the full model-driven verification cycle in a browser and still leaves the cut flow unproven, A005 defers the dense channel behind the M004 gate, A006/A007 note the live and browser gates they did not run, and A008 descopes three acceptance items because schema 44 cannot persist an ownerless subtree or a conversation-level group link; an imported tree is faithful or refused.
+A001–A008 are implemented and carry their own closure records under `plans/closure/autonomy/`; the autonomy line is implemented end to end. Each closure record states plainly what is proven and what is not — A004 now proves the full model-driven verification cycle in a browser and still leaves the cut flow unproven, A005 defers the dense channel behind the M004 gate, A006/A007 note the live and browser gates they did not run, and A008 descopes three acceptance items because schema 44 cannot persist an ownerless subtree or a conversation-level group link; an imported tree is faithful or refused. The 2026-12-17 [memory and autonomy audit](../research/2026-12-17-memory-and-autonomy-audit.md) adds Agents 003 (autonomous memory write path and learning loop; WP1–WP4 closed, WP5 auto-apply remains ADR-gated) and Agents 004 (long-horizon continuity and wake resilience; closed). The 2026-12-18 corrective pass Agents 005 is closed at [005-status](../closure/agents/005-status.md): real provider failures classify and retry within the daily cap, only successful tool results receive evidence, protected bulk proposals require count-bearing confirmation, span markers follow extraction jobs, and a no-wake answer shows the owner an accessible notice. Agents 003 WP5 remains ADR-gated and deferred. The companion Memory M015 months-scale evaluation is closed at [015-status](../closure/memory/015-status.md); M004 remains unauthorized and v5 is not a default flip.
 
 ## Final line gates
 
@@ -317,6 +317,9 @@ sees itself and the blackboard of its group.
 | A007 Agent tree and owner console | web `#/agents`, messages, notes, board | none | A004 |
 | Agents 001 Un-retire a retired bot or agent, scrollable tab pages | store `restore_agent`, owner lifecycle `restore`, web retired section | 45 | A007 |
 | Agents 002 A main agent that decides for itself | store autonomy and capability denials, server self-resolution, web tabbed console | 46 | A007 |
+| Agents 003 Autonomous memory write path and learning loop | store root folder/evidence/budgets, proposal bulk routes, proposals UI | 51 (delivered) | Agents 002; new ADR for WP5 |
+| Agents 004 Long-horizon continuity and wake resilience | wake retry/fairness, durable questions, compaction spans, owner question routes | 52 (delivered) | Memory M013 |
+| Agents 005 Agents 003/004 audit corrective pass | retry classification/cap, success-only evidence, protected bulk confirmation, span sync, no-wake notice | none | Agents 003/004; no new ADR |
 | A008 Portable export format 8 | agents, groups, messages, memory | none (formats 8–10) | A006 |
 
 ## 8. Dependency graph
@@ -369,19 +372,19 @@ ADR.
 
 ## 11. Milestones
 
-**A001 — Search truthfulness** (implemented; reliability; no schema). [Closure](closure/autonomy/001-status.md).
+**A001 — Search truthfulness** (implemented; reliability; no schema). [Closure](../closure/autonomy/001-status.md).
 
-**A002 — Agents, groups and work items** (implemented; capability; schema 40). [Closure](closure/autonomy/002-status.md). The hierarchy,
+**A002 — Agents, groups and work items** (implemented; capability; schema 40). [Closure](../closure/autonomy/002-status.md). The hierarchy,
 the root backfill, slots, the shared workspace link, groups, items, events,
 hidden conversations and folders, and a first tree.
 
 **A003 — Delegation, subagents and the question bridge** (implemented;
-capability; schema 41). [Closure](closure/autonomy/003-status.md).
+capability; schema 41). [Closure](../closure/autonomy/003-status.md).
 `delegate_agent` at any depth, ephemeral and persistent children, agent runs,
 `ask_parent`/messages, results, wakes, budgets, deadlines and 7-day retention.
 
 **A004 — Lead autonomy, slots, notes, blackboard and lifecycle** (implemented;
-capability; schema 42). [Closure](closure/autonomy/004-status.md). Slot accounting and paused specialists, token budgets, notes, the
+capability; schema 42). [Closure](../closure/autonomy/004-status.md). Slot accounting and paused specialists, token budgets, notes, the
 group blackboard, move/transplant, pause/archive/delete/repurpose/supersede,
 verification, the cut protocol and the root rollup. The browser now proves the
 full verification cycle — root delegates a lead, the lead delegates a producer,
@@ -390,23 +393,23 @@ waives the review row — and a server test proves the team section names the on
 thing needing the owner. The cut protocol remains unproven.
 
 **A005 — Memory for persistent agents** (implemented; quality;
-schema 43). [Closure](closure/autonomy/005-status.md). Agent-scoped
+schema 43). [Closure](../closure/autonomy/005-status.md). Agent-scoped
 memory, episodes and a summary tree, hybrid retrieval behind the gate, and
 memory that travels with a moved agent. Ephemeral agents have none.
 
 **A006 — Permissive access and MCP trust** (implemented; capability;
-schema 44). [Closure](closure/autonomy/006-status.md). Attenuated
+schema 44). [Closure](../closure/autonomy/006-status.md). Attenuated
 grants, root designation, server-side auth, audit, kill switch, and quarantined
 memory writes. The browser now proves the agent MCP path against a real MCP
 server process: register, approve, grant, call, audit, no per-call owner prompt.
 
 **A007 — Agent tree and owner console** (implemented; UI; no
-schema). [Closure](closure/autonomy/007-status.md). The tree, slots,
+schema). [Closure](../closure/autonomy/007-status.md). The tree, slots,
 paused specialists, messages, notes, blackboard, budgets, lifecycle controls,
 group board and owner queue.
 
 **Agents 001 — Un-retire and scrollable tabs** (implemented; UI and
-capability; schema 45). [Closure](closure/agents/001-status.md). A retired bot
+capability; schema 45). [Closure](../closure/agents/001-status.md). A retired bot
 or an archived agent can be brought back from the agents tab: the store
 restores the agent and the agents archived with it, and a retired bot is
 re-enlisted through the bot path. The tab pages (agents, owner queue, library,
@@ -414,7 +417,7 @@ scheduled, group board) own their scrolling instead of running past the
 bottom of the window.
 
 **Agents 002 — A main agent that decides for itself** (implemented; capability
-and UI; schema 46). [Closure](closure/agents/002-status.md). A bot is autonomous
+and UI; schema 46). [Closure](../closure/agents/002-status.md). A bot is autonomous
 by default: its main agent answers its own capability requests and its own
 escalations instead of putting them in the owner queue, holds the MCP servers
 the owner installed, and decides what the agents under it may use. A new main
@@ -423,8 +426,14 @@ the last word by withdrawing one tool or plugin per bot. The agents tab is
 tabbed into Teams, Agents, Memory and Activity, and a group leader hangs under
 the main bot it works for.
 
+**Agents 003 — Autonomous memory write path and learning loop** (WP1–WP4 closed; WP5 remains ADR-gated). [Plan](../implementation/agents/003-autonomous-memory-write-path-and-learning-loop.md); [closure record](../closure/agents/003-status.md); corrective evidence [Agents 005](../closure/agents/005-status.md). Resolves the root bot's memory folder, adds bounded durable tool-result evidence and verbatim `memory_remember` writes, keeps ADR-0027 quarantine tiers with root auto-promotion only for task-result evidence, and adds one-transaction bulk proposal apply/reject with expiry awareness. No proposal auto-applies; WP5 auto-apply needs a new ADR. The corrective pass makes tool evidence success-only, requires count-bearing owner confirmation for protected bulk proposals and keeps span markers synchronized with extraction jobs.
+
+**Agents 004 — Long-horizon continuity and wake resilience** (closed). [Plan](../implementation/agents/004-long-horizon-continuity-and-wake-resilience.md); [closure record](../closure/agents/004-status.md); corrective evidence [Agents 005](../closure/agents/005-status.md). Bounded retry with backoff for transient wake failures, fair scheduling and configurable concurrency (default 2), durable non-blocking bot questions with owner answers and a notification wake, extraction-before-compaction markers and no-overwrite per-span level-1 summary nodes. The corrective pass classifies real provider failure codes, enforces the daily wake cap before retry insertion, synchronizes span done/failed markers with extraction jobs and shows an accessible notice when an answer scheduled no wake.
+
+**Agents 005 — Agents 003/004 audit corrective pass** (closed). [Plan](../implementation/agents/005-agents-003-004-audit-corrective.md); [closure record](../closure/agents/005-status.md). Corrects the 2026-12-18 audit defects without a migration or schema change; WP5 auto-apply remains deferred and no new ADR is introduced.
+
 **A008 — Portable export format 8** (implemented; portability; no SQL
-schema). [Closure](closure/autonomy/008-status.md). Agents at any
+schema). [Closure](../closure/autonomy/008-status.md). Agents at any
 depth, groups, items, events, messages, notes, blackboard and memory travel;
 imported agents restore paused; grants and usage stay local.
 

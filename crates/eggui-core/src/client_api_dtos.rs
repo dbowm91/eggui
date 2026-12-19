@@ -1565,6 +1565,12 @@ pub struct BotWakeRecord {
     #[schemars(required)]
     pub error_message: Option<String>,
     pub created_at_ms: f64,
+    /// Bots M004: identifies the wake this bounded retry follows.
+    #[serde(default)]
+    pub retry_of: Option<String>,
+    /// Bots M004: zero for the original wake; retries are numbered from one.
+    #[serde(default)]
+    pub attempt: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
@@ -3055,6 +3061,22 @@ pub enum MemoryStatus {
     Active,
     #[serde(rename = "superseded")]
     Superseded,
+    #[serde(rename = "quarantined")]
+    Quarantined,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+pub enum MemoryListStatus {
+    #[serde(rename = "active")]
+    Active,
+    #[serde(rename = "superseded")]
+    Superseded,
+    #[serde(rename = "quarantined")]
+    Quarantined,
+    #[serde(rename = "cold")]
+    Cold,
+    #[serde(rename = "all")]
+    All,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
@@ -3110,6 +3132,58 @@ pub struct MemoryMaintenanceCounts {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MemoryHealthStatusCounts {
+    pub active: f64,
+    pub cold: f64,
+    pub superseded: f64,
+    pub quarantined: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MemoryHealthArtifactCounts {
+    pub facts: f64,
+    pub episodes: f64,
+    pub summaries: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MemoryHealthProtectedCounts {
+    pub pinned: f64,
+    pub profile: f64,
+    pub user_edited: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MemoryHealthMaintenanceRun {
+    pub kind: String,
+    #[serde(default)]
+    #[schemars(required)]
+    pub finished_at_ms: Option<f64>,
+    pub counts: std::collections::BTreeMap<String, f64>,
+    #[serde(default)]
+    #[schemars(required)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MemoryHealth {
+    pub scope: MemoryScope,
+    #[serde(default)]
+    #[schemars(required)]
+    pub folder_id: Option<String>,
+    pub status_counts: MemoryHealthStatusCounts,
+    pub artifact_counts: MemoryHealthArtifactCounts,
+    pub protected_counts: MemoryHealthProtectedCounts,
+    #[serde(default)]
+    #[schemars(required)]
+    pub oldest_active_at_ms: Option<f64>,
+    pub dirty_awareness_scopes: f64,
+    #[serde(default)]
+    #[schemars(required)]
+    pub last_maintenance_run: Option<MemoryHealthMaintenanceRun>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct MemoryStatusOverview {
     pub memory_enabled: bool,
     pub auto_capture: bool,
@@ -3118,6 +3192,8 @@ pub struct MemoryStatusOverview {
     pub project_items: f64,
     pub jobs: MemoryJobCounts,
     pub maintenance: Vec<MemoryMaintenanceCounts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<MemoryHealth>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -3137,6 +3213,10 @@ pub struct MemoryItem {
     pub pinned: bool,
     pub origin: MemoryOrigin,
     pub status: MemoryStatus,
+    pub cold: bool,
+    #[serde(default)]
+    #[schemars(required)]
+    pub cold_at_ms: Option<f64>,
     pub valid_from_ms: f64,
     #[serde(default)]
     #[schemars(required)]
@@ -3195,6 +3275,10 @@ pub struct MemoryListEntry {
     pub pinned: bool,
     pub origin: MemoryOrigin,
     pub status: MemoryStatus,
+    pub cold: bool,
+    #[serde(default)]
+    #[schemars(required)]
+    pub cold_at_ms: Option<f64>,
     pub valid_from_ms: f64,
     #[serde(default)]
     #[schemars(required)]
@@ -3371,6 +3455,10 @@ pub struct MemoryPatch {
     pub pinned: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entities: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cold: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -3382,9 +3470,11 @@ pub struct MemoryListQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<MemoryStatus>,
+    pub status: Option<MemoryListStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cold: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

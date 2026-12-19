@@ -1,0 +1,11 @@
+- region "The agent asked you a question":
+  - strong: The agent asked a question
+  - paragraph: Which deployment window should I use?
+  - group "Choose an answer":
+    - button "Early window"
+    - button "Late window"
+  - text: Or answer in your own words
+  - textbox "Or answer in your own words":
+    - /placeholder: Type your answer…
+  - button "Skip this question": Skip
+  - button "Send answer"

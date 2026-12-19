@@ -7,7 +7,9 @@ vi.mock('../../api', async importOriginal => {
     ...actual,
     botMemoryProposals: vi.fn(),
     applyMemoryProposal: vi.fn(),
-    rejectMemoryProposal: vi.fn()
+    rejectMemoryProposal: vi.fn(),
+    bulkApplyMemoryProposals: vi.fn(),
+    bulkRejectMemoryProposals: vi.fn()
   };
 });
 
@@ -16,7 +18,7 @@ import * as api from '../../api';
 import { app } from '../../app-state.svelte';
 import { botsState } from '../../bots-state.svelte';
 import { confirmDialog } from '../../confirm.svelte';
-import type { BotRecord, MemoryProposal } from '../../api';
+import { ApiRequestError, type BotRecord, type MemoryProposalWithExpiry } from '../../api';
 
 function bot(overrides: Partial<BotRecord> = {}): BotRecord {
   return {
@@ -39,7 +41,7 @@ function bot(overrides: Partial<BotRecord> = {}): BotRecord {
   };
 }
 
-function proposal(overrides: Partial<MemoryProposal> = {}): MemoryProposal {
+function proposal(overrides: Partial<MemoryProposalWithExpiry> = {}): MemoryProposalWithExpiry {
   return {
     id: 'p1',
     bot_id: 'b1',
@@ -69,7 +71,7 @@ function proposal(overrides: Partial<MemoryProposal> = {}): MemoryProposal {
   };
 }
 
-function seed(proposals: MemoryProposal[], pending = proposals.length) {
+function seed(proposals: MemoryProposalWithExpiry[], pending = proposals.length) {
   botsState.proposalsByBot = { b1: { pending, proposals } };
   botsState.proposalStatusByBot = { b1: 'pending' };
   botsState.proposalsLoading = {};
@@ -80,10 +82,14 @@ beforeEach(() => {
   vi.mocked(api.botMemoryProposals).mockResolvedValue({ pending: 0, proposals: [] });
   vi.mocked(api.applyMemoryProposal).mockResolvedValue({ status: 'applied', memory_id: 'm2' });
   vi.mocked(api.rejectMemoryProposal).mockResolvedValue({ status: 'rejected' });
+  vi.mocked(api.bulkApplyMemoryProposals).mockResolvedValue({ applied: 1 });
+  vi.mocked(api.bulkRejectMemoryProposals).mockResolvedValue({ rejected: 1 });
   botsState.proposalsByBot = {};
   botsState.proposalStatusByBot = {};
   botsState.proposalsLoading = {};
   botsState.proposalsError = {};
+  botsState.proposalItemErrors = {};
+  botsState.actionBusy = '';
 });
 
 afterEach(() => {
@@ -93,6 +99,8 @@ afterEach(() => {
   botsState.proposalStatusByBot = {};
   botsState.proposalsLoading = {};
   botsState.proposalsError = {};
+  botsState.proposalItemErrors = {};
+  botsState.actionBusy = '';
 });
 
 describe('Memory proposals panel', () => {
@@ -207,6 +215,110 @@ describe('Memory proposals panel', () => {
     expect(within(panel).getByRole('alert').textContent).toContain(
       'The memory proposals could not be loaded.'
     );
+  });
+
+  it('selects all eligible proposals and confirms the selected count before bulk apply', async () => {
+    seed([proposal(), proposal({ id: 'p2', title: 'Quarterly plan moved' })]);
+    const ask = vi.spyOn(confirmDialog, 'ask').mockResolvedValue(true);
+    render(BotMemoryProposals, { props: { bot: bot() } });
+
+    const panel = screen.getByRole('region', { name: 'Memory proposals for Ada' });
+    await fireEvent.click(within(panel).getByRole('checkbox', { name: 'Select all unexpired pending proposals' }));
+    expect(within(panel).getByText('2 selected')).toBeTruthy();
+    await fireEvent.click(within(panel).getByRole('button', { name: 'Apply selected memory proposals' }));
+
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(ask.mock.calls[0][0].title).toContain('2 memory proposals');
+    await vi.waitFor(() => expect(api.bulkApplyMemoryProposals).toHaveBeenCalledWith('b1', ['p1', 'p2']));
+  });
+
+  it('requires a protected-count owner confirmation before sending a mixed bulk apply', async () => {
+    seed([
+      proposal({ requires_owner: true }),
+      proposal({ id: 'p2', title: 'Quarterly plan moved' })
+    ]);
+    const ask = vi.spyOn(confirmDialog, 'ask')
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true);
+    render(BotMemoryProposals, { props: { bot: bot() } });
+
+    const panel = screen.getByRole('region', { name: 'Memory proposals for Ada' });
+    await fireEvent.click(within(panel).getByRole('checkbox', { name: 'Select memory proposal Portal migration moved' }));
+    await fireEvent.click(within(panel).getByRole('checkbox', { name: 'Select memory proposal Quarterly plan moved' }));
+    await fireEvent.click(within(panel).getByRole('button', { name: 'Apply selected memory proposals' }));
+
+    expect(ask.mock.calls[0][0].message).toContain('1 protected proposal');
+    expect(ask.mock.calls[0][0].message).toContain('As the owner, explicitly confirm');
+    expect(ask.mock.calls[0][0].confirmLabel).toBe('Confirm and apply 2 proposals');
+    expect(api.bulkApplyMemoryProposals).not.toHaveBeenCalled();
+
+    await fireEvent.click(within(panel).getByRole('button', { name: 'Apply selected memory proposals' }));
+    await vi.waitFor(() => expect(api.bulkApplyMemoryProposals).toHaveBeenCalledWith('b1', ['p1', 'p2'], true));
+  });
+
+  it('bulk rejects a selected proposal after a count-confirmation', async () => {
+    seed([proposal()]);
+    const ask = vi.spyOn(confirmDialog, 'ask').mockResolvedValue(true);
+    render(BotMemoryProposals, { props: { bot: bot() } });
+
+    const panel = screen.getByRole('region', { name: 'Memory proposals for Ada' });
+    await fireEvent.click(within(panel).getByRole('checkbox', { name: 'Select memory proposal Portal migration moved' }));
+    await fireEvent.click(within(panel).getByRole('button', { name: 'Reject selected memory proposals' }));
+
+    expect(ask.mock.calls[0][0].title).toContain('1 memory proposal');
+    await vi.waitFor(() => expect(api.bulkRejectMemoryProposals).toHaveBeenCalledWith('b1', ['p1']));
+  });
+
+  it('shows a relative expiry countdown and expiring-soon label', () => {
+    seed([proposal({ expires_at_ms: Date.now() + 60 * 60 * 1000 })]);
+    render(BotMemoryProposals, { props: { bot: bot() } });
+
+    const item = screen.getByRole('region', { name: 'Memory proposals for Ada' })
+      .querySelector('[data-proposal-id="p1"]') as HTMLElement;
+    expect(item.querySelector('[data-proposal-expiry]')?.textContent).toContain('Expires in 1h');
+    expect(item.querySelector('[data-proposal-expiring-soon]')?.textContent).toBe('Expiring soon');
+  });
+
+  it('shows stale reason and removes apply for an expired proposal', () => {
+    seed([proposal({ status: 'expired', expires_at_ms: Date.now() - 1, stale_reason: 'target_missing' })], 0);
+    botsState.proposalStatusByBot = { b1: 'expired' };
+    render(BotMemoryProposals, { props: { bot: bot() } });
+
+    const item = screen.getByRole('region', { name: 'Memory proposals for Ada' })
+      .querySelector('[data-proposal-id="p1"]') as HTMLElement;
+    expect(item.querySelector('[data-proposal-stale-reason]')?.textContent).toBe('target_missing');
+    expect(within(item).queryByRole('button', { name: 'Apply memory proposal Portal migration moved' })).toBeNull();
+  });
+
+  it('shows per-item apply errors after an all-or-nothing rollback', async () => {
+    seed([proposal()]);
+    vi.mocked(api.botMemoryProposals).mockResolvedValue({ pending: 1, proposals: [proposal()] });
+    vi.mocked(api.bulkApplyMemoryProposals).mockRejectedValue(new ApiRequestError(
+      409,
+      'proposal_conflict',
+      'The selected proposals could not be applied.',
+      undefined,
+      { errors: [{ id: 'p1', code: 'target_changed', message: 'The target changed.' }] }
+    ));
+    vi.spyOn(confirmDialog, 'ask').mockResolvedValue(true);
+    render(BotMemoryProposals, { props: { bot: bot() } });
+
+    const panel = screen.getByRole('region', { name: 'Memory proposals for Ada' });
+    await fireEvent.click(within(panel).getByRole('checkbox', { name: 'Select memory proposal Portal migration moved' }));
+    await fireEvent.click(within(panel).getByRole('button', { name: 'Apply selected memory proposals' }));
+
+    expect(await screen.findByText('target_changed: The target changed.')).toBeTruthy();
+  });
+
+  it('disables selection and actions while the bot is busy', () => {
+    seed([proposal()]);
+    botsState.actionBusy = 'b1';
+    render(BotMemoryProposals, { props: { bot: bot() } });
+
+    const panel = screen.getByRole('region', { name: 'Memory proposals for Ada' });
+    expect((within(panel).getByRole('checkbox', { name: 'Select memory proposal Portal migration moved' }) as HTMLInputElement).disabled).toBe(true);
+    expect((within(panel).getByRole('button', { name: 'Apply selected memory proposals' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((within(panel).getByRole('button', { name: 'Apply memory proposal Portal migration moved' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it('switches the status filter through the loader', async () => {

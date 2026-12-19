@@ -39,7 +39,7 @@ const DREAM_MAX_BYTES: usize = 4_000;
 const OPEN_LOOPS_MAX_BYTES: usize = 1_200;
 /// The longest reason one outcome line carries.
 const OUTCOME_REASON_CHARS: usize = 120;
-const CLOSING_RULE: &str = "Do only what is due now. Then call bot_schedule_wake to schedule the next wake, or stop if there is nothing left to do. If this wake learned a durable fact, propose it with memory_propose; do not assume it is stored.";
+const CLOSING_RULE: &str = "Do only what is due now. Then call bot_schedule_wake to schedule the next wake, or stop if there is nothing left to do. If this wake learned a durable fact, record it with memory_remember using a stored result id (item_id or evidence_id) and the exact quote; otherwise propose it with memory_propose and do not assume it is stored.";
 const DREAM_INSTRUCTIONS: &str = "This is a dream cycle: reconcile your own memory, then refresh your continuity note. Work only from stored memory and this conversation — never invent a fact.
 - Consolidate duplicate facts. Deterministic consolidation also runs after this cycle, so do not create a second row for a fact you already hold. If two rows say the same thing, propose a merge with memory_propose.
 - When a newer fact contradicts an older one, propose the supersession with memory_propose and the exact quote from the conversation. The owner applies or rejects it. Do not claim you changed memory, and never overwrite or delete the older fact.
@@ -186,6 +186,9 @@ pub(crate) async fn outcome_lines(state: &AppState, recent_wakes: &[BotWakeRecor
                 wake.error_code.as_deref().unwrap_or("ok"),
                 truncate_chars(&single_line(&wake.reason), OUTCOME_REASON_CHARS),
             );
+            if wake.attempt > 0 {
+                line.push_str(&format!(" · retry attempt {}", wake.attempt));
+            }
             if let Some(labels) = wake
                 .run_id
                 .as_deref()
@@ -366,6 +369,8 @@ mod tests {
             created_at_ms: 1,
             lease_token: 0,
             productive: false,
+            retry_of: None,
+            attempt: 0,
         }
     }
 
@@ -435,8 +440,10 @@ mod tests {
         assert!(!brief.contains("record the contradiction as a supersession"));
         assert!(brief.contains("set_bot_continuity"));
         assert!(brief.contains("Do not duplicate"));
-        // The wake closing rule names the tool too, bounded to one sentence.
-        assert!(brief.contains("propose it with memory_propose"));
+        // The wake closing rule names both paths, bounded to one sentence.
+        assert!(brief.contains("record it with memory_remember"));
+        assert!(brief.contains("using a stored result id (item_id or evidence_id)"));
+        assert!(brief.contains("otherwise propose it with memory_propose"));
     }
 
     #[tokio::test]
@@ -598,6 +605,16 @@ mod tests {
         assert!(!failed.contains('\n'), "{failed}");
         let skipped = line("skipped");
         assert!(!skipped.contains("tools:"), "{skipped}");
+        // A transient retry exposes its sequence number to the next wake.
+        let mut retry = wake("retry", "failed", "timer", "provider timed out");
+        retry.retry_of = Some("original".into());
+        retry.attempt = 1;
+        let retry_lines = outcome_lines(&state, &[retry]).await;
+        assert!(
+            retry_lines[0].contains("retry attempt 1"),
+            "{:?}",
+            retry_lines
+        );
         // The brief composes the same lines into its context section.
         let context = brief_context(
             &state,

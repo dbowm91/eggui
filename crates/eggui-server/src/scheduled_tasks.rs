@@ -102,7 +102,7 @@ pub(crate) async fn tick(
         *last_bot_maintenance = now_ms();
     }
     start_due(state).await;
-    // At most one bot wake per tick, after every due task had its chance.
+    // Claim and dispatch the available configured wake batch after every due task had its chance.
     crate::bots::wakes::start_due(state).await;
     crate::agents::start_due(state).await;
     Ok(())

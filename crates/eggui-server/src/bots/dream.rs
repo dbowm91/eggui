@@ -207,6 +207,24 @@ pub(crate) async fn on_wake_settled(state: &AppState, wake: &BotWakeRecord) {
             elapsed_ms = outcome.elapsed_ms,
             "bot dream consolidation finished"
         );
+        match state
+            .store
+            .mark_cold_candidates(now_ms(), MEMORY_MAINTENANCE_MAX_SCAN)
+            .await
+        {
+            Ok(cold) => tracing::info!(
+                bot_id = %bot.id,
+                scanned = cold.scanned,
+                cold_marked = cold.cold_marked,
+                elapsed_ms = cold.elapsed_ms,
+                "bot dream cold maintenance finished"
+            ),
+            Err(error) => tracing::warn!(
+                bot_id = %bot.id,
+                error = %error.0,
+                "bot dream cold maintenance failed"
+            ),
+        }
     }
     state.workspace_notify.notify_waiters();
 }
@@ -530,6 +548,8 @@ mod tests {
                 None,
                 None,
                 None,
+                0,
+                i64::MAX,
             )
             .await
             .unwrap()
@@ -576,6 +596,8 @@ mod tests {
                 None,
                 None,
                 None,
+                0,
+                i64::MAX,
             )
             .await
             .unwrap()
@@ -638,6 +660,8 @@ mod tests {
                 None,
                 None,
                 None,
+                0,
+                i64::MAX,
             )
             .await
             .unwrap();
@@ -749,6 +773,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_completed_dream_runs_cold_maintenance_after_consolidation() {
+        let (_directory, state) = test_state().await;
+        let bot = scheduled_bot(&state, "Ada").await;
+        state.store.set_memory_cold_after_days(1).await.unwrap();
+        let stale = state
+            .store
+            .create_memory(memory(
+                "global",
+                None,
+                "Aged maintenance candidate",
+                "This unedited fact is old enough for cold maintenance.",
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+        let connection = rusqlite::Connection::open(state.store.path()).unwrap();
+        connection
+            .execute(
+                "UPDATE memories SET updated_at_ms=1,last_cited_at_ms=NULL,status='active',cold_at_ms=NULL,pinned=0,kind='fact',sensitivity='normal',user_edited=0 WHERE id=?1",
+                [&stale.id],
+            )
+            .unwrap();
+        drop(connection);
+
+        let wake = enqueue_dream(&state, &bot).await;
+        let claimed = claim(&state, now_ms()).await;
+        let completed = state
+            .store
+            .finish_bot_wake(
+                wake.id.clone(),
+                claimed.lease_token,
+                "completed".into(),
+                None,
+                None,
+                None,
+                0,
+                i64::MAX,
+            )
+            .await
+            .unwrap()
+            .wake
+            .unwrap();
+        on_wake_settled(&state, &completed).await;
+
+        let refreshed = state.store.memory_item(stale.id).await.unwrap().unwrap();
+        assert!(refreshed.cold_at_ms.is_some());
+        assert_eq!(
+            state
+                .store
+                .memory_health("global".into(), None)
+                .await
+                .unwrap()
+                .last_maintenance
+                .unwrap()
+                .kind,
+            "cold"
+        );
+    }
+
+    #[tokio::test]
     async fn a_failed_dream_leaves_the_clock_and_continuity_untouched() {
         let (_directory, state) = test_state().await;
         let bot = state.store.create_bot(Some("Ada".into())).await.unwrap();
@@ -774,6 +858,8 @@ mod tests {
                 None,
                 Some("provider_failed".into()),
                 Some("The provider refused.".into()),
+                0,
+                i64::MAX,
             )
             .await
             .unwrap()

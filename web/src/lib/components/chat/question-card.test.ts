@@ -10,9 +10,11 @@ vi.mock('../../api', async importOriginal => {
 });
 
 import QuestionCard from './QuestionCard.svelte';
+import ToastRegion from '../ui/ToastRegion.svelte';
 import * as api from '../../api';
 import { app } from '../../app-state.svelte';
-import type { QuestionSet } from '../../api';
+import { toasts } from '../../toasts.svelte';
+import { ApiRequestError, type QuestionSet } from '../../api';
 
 function set(overrides: Partial<QuestionSet> = {}): QuestionSet {
   return {
@@ -38,13 +40,16 @@ function set(overrides: Partial<QuestionSet> = {}): QuestionSet {
 
 describe('question card', () => {
   beforeEach(() => {
-    vi.mocked(api.answerQuestion).mockResolvedValue(undefined);
+    toasts.clear();
+    vi.mocked(api.answerQuestion).mockResolvedValue({ answered: true });
     app.pendingQuestions = {};
+    app.questionErrors = {};
     app.questionBusy = '';
   });
 
   afterEach(() => {
     cleanup();
+    toasts.clear();
   });
 
   it('shows the question and its options', () => {
@@ -92,6 +97,43 @@ describe('question card', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Skip this question' }));
     expect(screen.getByText('Second?')).toBeTruthy();
     expect(api.answerQuestion).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['question_not_pending', 'This question was already answered.'],
+    ['question_expired', 'This question has expired.']
+  ])('announces %s answer errors accessibly', async (code, message) => {
+    vi.mocked(api.answerQuestion).mockRejectedValueOnce(new ApiRequestError(409, code, message));
+    renderQuestionCard(set());
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Send answer' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain(message);
+    expect(alert.getAttribute('data-question-answer-error')).not.toBeNull();
+  });
+
+  it.each([
+    { label: 'true', result: { answered: true, wake_scheduled: true }, showNotice: false },
+    { label: 'false', result: { answered: true, wake_scheduled: false }, showNotice: true },
+    { label: 'absent', result: { answered: true }, showNotice: false }
+  ])('announces a saved answer only when wake_scheduled is $label', async ({ result, showNotice }) => {
+    const notice = 'Your answer was saved. No wake was scheduled because the bot is paused, retired, or unavailable.';
+    vi.mocked(api.answerQuestion).mockResolvedValueOnce(result);
+    render(ToastRegion);
+    const onanswered = vi.fn();
+    render(QuestionCard, { props: { set: set(), onanswered } });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Send answer' }));
+    await vi.waitFor(() => expect(onanswered).toHaveBeenCalledWith([
+      { question_id: 'q1', option_id: null, text: null, skipped: true }
+    ]));
+    if (showNotice) {
+      const status = await screen.findByRole('status');
+      expect(status.textContent).toContain(notice);
+    } else {
+      expect(screen.queryByText(notice)).toBeNull();
+    }
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it('works through several questions and can skip them all', async () => {

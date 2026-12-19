@@ -4299,6 +4299,12 @@
     },
     "BotWakeRecord": {
       "properties": {
+        "attempt": {
+          "default": 0.0,
+          "description": "Bots M004: zero for the original wake; retries are numbered from one.",
+          "format": "double",
+          "type": "number"
+        },
         "bot_id": {
           "type": "string"
         },
@@ -4349,6 +4355,14 @@
         "reason": {
           "type": "string"
         },
+        "retry_of": {
+          "default": null,
+          "description": "Bots M004: identifies the wake this bounded retry follows.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "run_id": {
           "default": null,
           "type": [
@@ -4388,7 +4402,9 @@
         "run_id",
         "error_code",
         "error_message",
-        "created_at_ms"
+        "created_at_ms",
+        "retry_of",
+        "attempt"
       ],
       "type": "object"
     },
@@ -7702,6 +7718,199 @@
       ],
       "type": "string"
     },
+    "MemoryHealth": {
+      "properties": {
+        "artifact_counts": {
+          "$ref": "#/$defs/MemoryHealthArtifactCounts"
+        },
+        "dirty_awareness_scopes": {
+          "format": "double",
+          "type": "number"
+        },
+        "folder_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_maintenance_run": {
+          "default": null,
+          "properties": {
+            "counts": {
+              "additionalProperties": {
+                "format": "double",
+                "type": "number"
+              },
+              "type": "object"
+            },
+            "error": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "finished_at_ms": {
+              "default": null,
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "finished_at_ms",
+            "counts",
+            "error"
+          ],
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "oldest_active_at_ms": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "protected_counts": {
+          "$ref": "#/$defs/MemoryHealthProtectedCounts"
+        },
+        "scope": {
+          "$ref": "#/$defs/MemoryScope"
+        },
+        "status_counts": {
+          "$ref": "#/$defs/MemoryHealthStatusCounts"
+        }
+      },
+      "required": [
+        "scope",
+        "folder_id",
+        "status_counts",
+        "artifact_counts",
+        "protected_counts",
+        "oldest_active_at_ms",
+        "dirty_awareness_scopes",
+        "last_maintenance_run"
+      ],
+      "type": "object"
+    },
+    "MemoryHealthArtifactCounts": {
+      "properties": {
+        "episodes": {
+          "format": "double",
+          "type": "number"
+        },
+        "facts": {
+          "format": "double",
+          "type": "number"
+        },
+        "summaries": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "facts",
+        "episodes",
+        "summaries"
+      ],
+      "type": "object"
+    },
+    "MemoryHealthMaintenanceRun": {
+      "properties": {
+        "counts": {
+          "additionalProperties": {
+            "format": "double",
+            "type": "number"
+          },
+          "type": "object"
+        },
+        "error": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "finished_at_ms": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "kind": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "finished_at_ms",
+        "counts",
+        "error"
+      ],
+      "type": "object"
+    },
+    "MemoryHealthProtectedCounts": {
+      "properties": {
+        "pinned": {
+          "format": "double",
+          "type": "number"
+        },
+        "profile": {
+          "format": "double",
+          "type": "number"
+        },
+        "user_edited": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "pinned",
+        "profile",
+        "user_edited"
+      ],
+      "type": "object"
+    },
+    "MemoryHealthStatusCounts": {
+      "properties": {
+        "active": {
+          "format": "double",
+          "type": "number"
+        },
+        "cold": {
+          "format": "double",
+          "type": "number"
+        },
+        "quarantined": {
+          "format": "double",
+          "type": "number"
+        },
+        "superseded": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "active",
+        "cold",
+        "superseded",
+        "quarantined"
+      ],
+      "type": "object"
+    },
     "MemoryInput": {
       "properties": {
         "confidence": {
@@ -7818,6 +8027,17 @@
     },
     "MemoryItem": {
       "properties": {
+        "cold": {
+          "type": "boolean"
+        },
+        "cold_at_ms": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "confidence": {
           "format": "double",
           "type": "number"
@@ -7964,6 +8184,8 @@
         "pinned",
         "origin",
         "status",
+        "cold",
+        "cold_at_ms",
         "valid_from_ms",
         "valid_to_ms",
         "superseded_by",
@@ -8033,6 +8255,17 @@
     },
     "MemoryListEntry": {
       "properties": {
+        "cold": {
+          "type": "boolean"
+        },
+        "cold_at_ms": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "confidence": {
           "format": "double",
           "type": "number"
@@ -8189,6 +8422,8 @@
         "pinned",
         "origin",
         "status",
+        "cold",
+        "cold_at_ms",
         "valid_from_ms",
         "valid_to_ms",
         "superseded_by",
@@ -8216,6 +8451,12 @@
     },
     "MemoryListQuery": {
       "properties": {
+        "cold": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "folder_id": {
           "type": [
             "string",
@@ -8261,7 +8502,7 @@
         "status": {
           "anyOf": [
             {
-              "$ref": "#/$defs/MemoryStatus"
+              "$ref": "#/$defs/MemoryListStatus"
             },
             {
               "type": "null"
@@ -8270,6 +8511,16 @@
         }
       },
       "type": "object"
+    },
+    "MemoryListStatus": {
+      "enum": [
+        "active",
+        "superseded",
+        "quarantined",
+        "cold",
+        "all"
+      ],
+      "type": "string"
     },
     "MemoryMaintenanceCounts": {
       "properties": {
@@ -8338,6 +8589,12 @@
     },
     "MemoryPatch": {
       "properties": {
+        "cold": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "confidence": {
           "format": "double",
           "type": [
@@ -8378,6 +8635,12 @@
           ]
         },
         "pinned": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "restore": {
           "type": [
             "boolean",
             "null"
@@ -8699,7 +8962,8 @@
     "MemoryStatus": {
       "enum": [
         "active",
-        "superseded"
+        "superseded",
+        "quarantined"
       ],
       "type": "string"
     },
@@ -8711,6 +8975,16 @@
         "global_items": {
           "format": "double",
           "type": "number"
+        },
+        "health": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryHealth"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "jobs": {
           "$ref": "#/$defs/MemoryJobCounts"
@@ -12717,6 +12991,21 @@
     "memory_evidence_role": {
       "$ref": "#/$defs/MemoryEvidenceRole"
     },
+    "memory_health": {
+      "$ref": "#/$defs/MemoryHealth"
+    },
+    "memory_health_artifact_counts": {
+      "$ref": "#/$defs/MemoryHealthArtifactCounts"
+    },
+    "memory_health_maintenance_run": {
+      "$ref": "#/$defs/MemoryHealthMaintenanceRun"
+    },
+    "memory_health_protected_counts": {
+      "$ref": "#/$defs/MemoryHealthProtectedCounts"
+    },
+    "memory_health_status_counts": {
+      "$ref": "#/$defs/MemoryHealthStatusCounts"
+    },
     "memory_input": {
       "$ref": "#/$defs/MemoryInput"
     },
@@ -12737,6 +13026,9 @@
     },
     "memory_list_query": {
       "$ref": "#/$defs/MemoryListQuery"
+    },
+    "memory_list_status": {
+      "$ref": "#/$defs/MemoryListStatus"
     },
     "memory_maintenance_counts": {
       "$ref": "#/$defs/MemoryMaintenanceCounts"
@@ -13175,11 +13467,17 @@
     "memory_sensitivity",
     "memory_origin",
     "memory_status",
+    "memory_list_status",
     "memory_superseded_reason",
     "memory_evidence_role",
     "memory_job_state",
     "memory_job_counts",
     "memory_maintenance_counts",
+    "memory_health_status_counts",
+    "memory_health_artifact_counts",
+    "memory_health_protected_counts",
+    "memory_health_maintenance_run",
+    "memory_health",
     "memory_status_overview",
     "memory_item",
     "memory_list_entry",
