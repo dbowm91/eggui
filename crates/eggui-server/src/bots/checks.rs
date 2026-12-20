@@ -1198,7 +1198,7 @@ pub(crate) async fn tool_action(
     state: &AppState,
     bot: &BotRecord,
     arguments: &serde_json::Value,
-) -> String {
+) -> Result<String, String> {
     let action = arguments
         .get("action")
         .and_then(serde_json::Value::as_str)
@@ -1207,35 +1207,35 @@ pub(crate) async fn tool_action(
     match action {
         "create" => {
             let Some(name) = arguments.get("name").and_then(serde_json::Value::as_str) else {
-                return "bot_check create requires a name.".to_owned();
+                return Err("bot_check create requires a name.".to_owned());
             };
             let Some(script) = arguments.get("script").and_then(serde_json::Value::as_str) else {
-                return "bot_check create requires a script.".to_owned();
+                return Err("bot_check create requires a script.".to_owned());
             };
             let Some(interval_seconds) = arguments
                 .get("interval_seconds")
                 .and_then(serde_json::Value::as_i64)
             else {
-                return "bot_check create requires interval_seconds.".to_owned();
+                return Err("bot_check create requires interval_seconds.".to_owned());
             };
             let Some(condition) = arguments
                 .get("condition")
                 .and_then(serde_json::Value::as_str)
             else {
-                return "bot_check create requires a condition.".to_owned();
+                return Err("bot_check create requires a condition.".to_owned());
             };
             let language = match arguments.get("language") {
                 None => CheckLanguage::Python,
                 Some(value) => match value.as_str().and_then(CheckLanguage::parse) {
                     Some(language) => language,
-                    None => return "bot_check language must be sh or python.".to_owned(),
+                    None => return Err("bot_check language must be sh or python.".to_owned()),
                 },
             };
             let network = match arguments.get("network") {
                 None => NetworkMode::Nat,
                 Some(value) => match value.as_str().and_then(parse_network_mode) {
                     Some(network) => network,
-                    None => return "bot_check network must be nat or none.".to_owned(),
+                    None => return Err("bot_check network must be nat or none.".to_owned()),
                 },
             };
             match create_check_with_modes(
@@ -1249,8 +1249,8 @@ pub(crate) async fn tool_action(
             )
             .await
             {
-                Ok(view) => compact_check(state, &view).await,
-                Err(error) => error.sentence(),
+                Ok(view) => Ok(compact_check(state, &view).await),
+                Err(error) => Err(error.sentence()),
             }
         }
         "update" => {
@@ -1258,7 +1258,7 @@ pub(crate) async fn tool_action(
                 .get("check_id")
                 .and_then(serde_json::Value::as_str)
             else {
-                return "bot_check update requires check_id.".to_owned();
+                return Err("bot_check update requires check_id.".to_owned());
             };
             let patch = CheckPatchRequest {
                 name: string_field(arguments, "name"),
@@ -1272,23 +1272,23 @@ pub(crate) async fn tool_action(
                 network: string_field(arguments, "network"),
             };
             match update_check(state, bot, check_id, &patch).await {
-                Ok(view) => compact_check(state, &view).await,
-                Err(error) => error.sentence(),
+                Ok(view) => Ok(compact_check(state, &view).await),
+                Err(error) => Err(error.sentence()),
             }
         }
         "list" => match list_checks(state, bot).await {
             Ok(views) => {
                 let checks: Vec<serde_json::Value> = views.iter().map(check_summary).collect();
-                serde_json::json!({ "checks": checks }).to_string()
+                Ok(serde_json::json!({ "checks": checks }).to_string())
             }
-            Err(error) => error.sentence(),
+            Err(error) => Err(error.sentence()),
         },
         "pause" | "resume" => {
             let Some(check_id) = arguments
                 .get("check_id")
                 .and_then(serde_json::Value::as_str)
             else {
-                return format!("bot_check {action} requires check_id.");
+                return Err(format!("bot_check {action} requires check_id."));
             };
             let patch = CheckPatchRequest {
                 state: Some(if action == "pause" {
@@ -1299,8 +1299,8 @@ pub(crate) async fn tool_action(
                 ..Default::default()
             };
             match update_check(state, bot, check_id, &patch).await {
-                Ok(view) => compact_check(state, &view).await,
-                Err(error) => error.sentence(),
+                Ok(view) => Ok(compact_check(state, &view).await),
+                Err(error) => Err(error.sentence()),
             }
         }
         "delete" => {
@@ -1308,11 +1308,11 @@ pub(crate) async fn tool_action(
                 .get("check_id")
                 .and_then(serde_json::Value::as_str)
             else {
-                return "bot_check delete requires check_id.".to_owned();
+                return Err("bot_check delete requires check_id.".to_owned());
             };
             match delete_check(state, bot, check_id).await {
-                Ok(()) => serde_json::json!({ "deleted": true, "id": check_id }).to_string(),
-                Err(error) => error.sentence(),
+                Ok(()) => Ok(serde_json::json!({ "deleted": true, "id": check_id }).to_string()),
+                Err(error) => Err(error.sentence()),
             }
         }
         "run_now" => {
@@ -1320,23 +1320,23 @@ pub(crate) async fn tool_action(
                 .get("check_id")
                 .and_then(serde_json::Value::as_str)
             else {
-                return "bot_check run_now requires check_id.".to_owned();
+                return Err("bot_check run_now requires check_id.".to_owned());
             };
             match run_now(state, bot, check_id).await {
                 Ok(()) => match find_check(state, bot, check_id).await {
                     Ok(check) => {
                         let view = build_view(state, bot, check).await;
-                        compact_check(state, &view).await
+                        Ok(compact_check(state, &view).await)
                     }
-                    Err(error) => error.sentence(),
+                    Err(error) => Err(error.sentence()),
                 },
-                Err(error) => error.sentence(),
+                Err(error) => Err(error.sentence()),
             }
         }
-        _ => {
+        _ => Err(
             "bot_check requires an action: create, update, list, pause, resume, delete or run_now."
-                .to_owned()
-        }
+                .to_owned(),
+        ),
     }
 }
 
@@ -2633,6 +2633,7 @@ mod tests {
         assert!(
             tool_action(&state, &bot, &invalid_language)
                 .await
+                .unwrap_err()
                 .contains("language must be sh or python")
         );
         let mut invalid_network = base.clone();
@@ -2640,6 +2641,7 @@ mod tests {
         assert!(
             tool_action(&state, &bot, &invalid_network)
                 .await
+                .unwrap_err()
                 .contains("network must be nat or none")
         );
         assert!(
@@ -2655,7 +2657,7 @@ mod tests {
         explicit["language"] = serde_json::json!("sh");
         explicit["network"] = serde_json::json!("none");
         let created: serde_json::Value =
-            serde_json::from_str(&tool_action(&state, &bot, &explicit).await).unwrap();
+            serde_json::from_str(&tool_action(&state, &bot, &explicit).await.unwrap()).unwrap();
         assert_eq!(created["language"], "sh");
         assert_eq!(created["network"], "none");
     }
@@ -2677,7 +2679,8 @@ mod tests {
                 "condition": "always"
             }),
         )
-        .await;
+        .await
+        .expect("create succeeds");
         let created: serde_json::Value = serde_json::from_str(&created).unwrap();
         let check_id = created["id"].as_str().unwrap().to_owned();
         assert_eq!(created["state"], "active");
@@ -2688,59 +2691,59 @@ mod tests {
         assert!(created["next_run_at_ms"].is_i64());
         assert_eq!(created["runs"].as_array().unwrap().len(), 0);
 
-        let listed: serde_json::Value = serde_json::from_str(
-            &tool_action(&state, &bot, &serde_json::json!({"action": "list"})).await,
-        )
-        .unwrap();
+        let listed_text = tool_action(&state, &bot, &serde_json::json!({"action": "list"}))
+            .await
+            .expect("list succeeds");
+        let listed: serde_json::Value = serde_json::from_str(&listed_text).unwrap();
         assert_eq!(listed["checks"].as_array().unwrap().len(), 1);
 
-        let paused: serde_json::Value = serde_json::from_str(
-            &tool_action(
-                &state,
-                &bot,
-                &serde_json::json!({"action": "pause", "check_id": check_id}),
-            )
-            .await,
+        let paused_text = tool_action(
+            &state,
+            &bot,
+            &serde_json::json!({"action": "pause", "check_id": check_id}),
         )
-        .unwrap();
+        .await
+        .expect("pause succeeds");
+        let paused: serde_json::Value = serde_json::from_str(&paused_text).unwrap();
         assert_eq!(paused["state"], "paused");
-        let resumed: serde_json::Value = serde_json::from_str(
-            &tool_action(
-                &state,
-                &bot,
-                &serde_json::json!({"action": "resume", "check_id": check_id}),
-            )
-            .await,
+        let resumed_text = tool_action(
+            &state,
+            &bot,
+            &serde_json::json!({"action": "resume", "check_id": check_id}),
         )
-        .unwrap();
+        .await
+        .expect("resume succeeds");
+        let resumed: serde_json::Value = serde_json::from_str(&resumed_text).unwrap();
         assert_eq!(resumed["state"], "active");
 
-        let ran: serde_json::Value = serde_json::from_str(
-            &tool_action(
-                &state,
-                &bot,
-                &serde_json::json!({"action": "run_now", "check_id": check_id}),
-            )
-            .await,
+        let ran_text = tool_action(
+            &state,
+            &bot,
+            &serde_json::json!({"action": "run_now", "check_id": check_id}),
         )
-        .unwrap();
+        .await
+        .expect("run succeeds");
+        let ran: serde_json::Value = serde_json::from_str(&ran_text).unwrap();
         assert_eq!(ran["runs"][0]["outcome"], "matched");
         assert!(ran["last_output_digest"].is_string());
 
-        let deleted: serde_json::Value = serde_json::from_str(
-            &tool_action(
-                &state,
-                &bot,
-                &serde_json::json!({"action": "delete", "check_id": check_id}),
-            )
-            .await,
+        let deleted_text = tool_action(
+            &state,
+            &bot,
+            &serde_json::json!({"action": "delete", "check_id": check_id}),
         )
-        .unwrap();
+        .await
+        .expect("delete succeeds");
+        let deleted: serde_json::Value = serde_json::from_str(&deleted_text).unwrap();
         assert_eq!(deleted["deleted"], true);
 
-        let error = tool_action(&state, &bot, &serde_json::json!({"action": "nope"})).await;
+        let error = tool_action(&state, &bot, &serde_json::json!({"action": "nope"}))
+            .await
+            .unwrap_err();
         assert!(error.contains("requires an action"));
-        let missing = tool_action(&state, &bot, &serde_json::json!({"action": "update"})).await;
+        let missing = tool_action(&state, &bot, &serde_json::json!({"action": "update"}))
+            .await
+            .unwrap_err();
         assert!(missing.contains("requires check_id"));
     }
 

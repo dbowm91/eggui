@@ -1,10 +1,29 @@
 # Scoped memory
 
+> **Reconciliation note (2026-12-20).** Two memory milestone series used the
+> same numbers M011–M017. This document keeps both: the Space/bot-memory line
+> (M011 ranked persistent-agent reads, M012 time-scoped retrieval, M013
+> active-set eligibility, M014 embedding handoff, M015 owner context, M016 bot
+> wake episodes and retention, M017 long-horizon evaluation) and the parallel
+> memory-audit line (M011 awareness map, M012 retrieval v5, M013 unified agent
+> memory, M014 lifecycle, M015 months scale, M016 audit corrective, M017
+> evaluation-integrity corrective). The audit line's migrations were merged
+> after Space migration 0071 and renumbered: `0047`→`0072`, `0048`→`0073`,
+> `0049`→`0074`, `0050`→`0075`, `0051`→`0076`, `0052`→`0077`,
+> `0053`→`0078`; the merged schema is 78. Schema, migration and format numbers inside
+> each historical section refer to the tree it was written on unless marked
+> merged.
+
 Memory M001 adds durable, owner-controlled reference notes with two scopes:
 **global** and **project**; M002 adds asynchronous extraction, derived summaries,
 project memory modes and a read-only memory-search tool; M003 adds the
 per-conversation incognito switch, which turns memory off for a saved chat;
 M005 adds weighted retrieval ranking and segmented prompt-budget allocation.
+The parallel memory-audit line adds M011 awareness map and drill-down tools,
+M012 citation and injection accounting with a default-off retrieval v5 candidate,
+M013 one unified lexical index over facts, episodes and summary nodes and
+query-conditioned agent context, and M014 a lifecycle, cold tier and health
+view. `MEMORY_RETRIEVAL_VERSION` stays 4 on the default path.
 Global memory has no folder and is visible only to global chats. Project memory
 belongs to one project (stored as a `folder`) and is visible only to chats in
 that project. A project chat never reads global memory in M001, and no chat can
@@ -181,6 +200,192 @@ and caps attempts at four per run. Credentials are rejected, and a deterministic
 sensitivity check requires the owner's sensitive-memory opt-in. Memory tools are
 absent when memory is paused, the conversation is in incognito (memory off), or
 the project mode is `off`.
+
+## Audit line — Awareness map (Memory M011)
+
+Every memory-bearing context can carry a bounded **awareness map** derived from
+the memory tables, never from the prompt: exact totals and status counts for
+facts, episodes and summary nodes; in-context, hidden, cold and quarantined
+counts; the top twelve topics and entities; whether the derived scope is
+updating; and how many items changed since this owner's previous context.
+`memory_awareness_scopes`, `memory_awareness_facets`,
+`memory_awareness_cursors` and `memory_awareness_state` (merged migration 0072) are
+derived; triggers keep the scope counts exact and mark facets dirty; a folder
+cascade removes its rows. Topics and entities are bounded to 64 bytes and
+rendered as quoted single-line data.
+
+- **Effective scope.** Counts use the same effective policy as retrieval: a
+  project chat with `inherit_global` counts injected global items as
+  in-context, while a project chat without inheritance stays project-only, a
+  global chat stays global-only and an agent or bot folder stays folder-only.
+- **Gates.** The map appears only when the memory policy is on and the run
+  holds `memory_search`. Memory off, incognito, a paused setting, a missing
+  policy, an agent without a folder or a disabled tool renders no map and
+  performs no cursor write. A composing chat, bot or agent reconciles a dirty
+  effective scope before computing the map; preview and oversight use
+  `memory_awareness_snapshot`, which is side-effect free and may report a
+  scope as `stale`.
+- **Cursors.** A composing bot, chat or persistent agent run advances the
+  cursor for its effective scopes in the same transaction as the snapshot
+  through `set_run_memory_snapshot_and_advance_awareness`. For an agent the
+  owner kind is `agent`; for a bot wake it is the bot owner. The cursor is
+  monotonic (`(last_seen_at_ms, last_seen_id)` never moves backwards) and is
+  scoped to its owner, so two concurrent owners do not hide each other's
+  changes. The first composition has no change line; a failed or cancelled
+  composition does not advance it.
+- **Bounds.** The rendered map fits 1.5 KiB for a bot and 1 KiB for a chat or
+  agent inside the existing 12 KiB / 8 KiB block caps. Optional change and
+  facet lines are dropped before any required total, state or tool sentence is
+  cut. Quarantined content never contributes a facet, title, id or text; only
+  its count appears. The map never grows the profile, pinned or `[unverified]`
+  reserves. Snapshot bounds use indexed `LIMIT 1` and `COUNT(*)` queries and
+  never materialize every row in a scope; dirty-scope reconciliation has one
+  10,000-row budget across facts, episodes and summaries for a scope, and a
+  capped scope stays dirty and is reported as updating. When the map is
+  omitted from a bot block, the ordinary memory block is re-rendered without
+  the awareness reserve, matching the chat path.
+- **Drill-down.** `memory_search` accepts an optional query plus
+  `object_type`, `status`, `kind`, `topic` and `since_ms` filters, returns
+  exact totals and stable opaque cursors bound to the filter and scope, caps
+  its result at 8 KiB and keeps the 4-call budget. `memory_open` resolves a
+  single-prefixed `mem:`, `episode:` or `summary:` id only in the same scope,
+  returns the full item and provenance within 4 KiB, keeps its 8-call budget
+  and refuses unknown, foreign-scope and quarantined ids with the same
+  `not_found` answer.
+
+## Audit line — Retrieval v5 candidate (Memory M012)
+
+Migration 0073 adds local accounting columns `injection_count`,
+`citation_count` and `last_cited_at_ms` to `memories` and an isolated
+`memory_fts_v5` table whose rows carry a scope token, so a query is
+partitioned by scope at the FTS level. `memory_retrieval_v5` defaults to off;
+v4 results, weights and candidate caps are unchanged and
+`MEMORY_RETRIEVAL_VERSION` stays 4 unless a v5 run actually executes.
+
+- **Accounting.** Every injected item increments `injection_count`. When the
+  final assistant text cites `[mem:n]`, only the cited items increment
+  `citation_count` and set `last_cited_at_ms`; a citation that selects a cold
+  item also clears `cold_at_ms` in the same transaction (M014). When nothing
+  is cited, the fallback increments `use_count`/injection only; it never counts
+  as a citation, and injection exposure without a citation never refreshes
+  `last_cited_at_ms`.
+- **Channels.** With v5 on, retrieval collects bounded channels: the
+  scope-partitioned FTS (24-64 candidates), exact title or entity matches (16),
+  pinned/profile items (8) and recent active items (16). One optional
+  entity-bridged second pass over the top five items runs only when v5 and
+  `memory_second_pass_enabled` are both on and adds at most 24 more. The union
+  is capped at 128 candidates; cold rows are excluded. No dense channel or
+  embedding is read.
+- **Scores.** Relevance uses the fixed monotonic transform `x/(x+12)` with
+  `K = 12`. `x` is a candidate-local BM25 sum over the same weighted fields
+  (title 3.0, content 1.0, retrieval keys 2.0, entities 1.5) with saturated
+  term frequency (`k1 = 1.2`) and no corpus IDF or average-length statistic,
+  so one strong outlier cannot change any other item's relevance. FTS5's own
+  `bm25()` only orders the bounded FTS channel; it is never the relevance
+  input. Non-FTS candidates have relevance 0. Recency uses
+  `last_cited_at_ms`, falling back to `updated_at_ms`. Scores stay in
+  `[0, 1]`, and ties break by update time then id. The setting is read once
+  at the start of retrieval, so a concurrent toggle cannot mix v4 and v5 in
+  one result.
+- **Compatibility.** v5 keeps v4's scope policy, status rules, fail-open
+  behavior and 4-call tool budget. A scope or status change between candidate
+  collection and scoring is re-checked before scoring. Export format 10 omits
+  the counters and the v5 FTS; import resets them and rebuilds the index.
+
+## Audit line — Unified agent memory (Memory M013)
+
+The subject of a memory read is a chat, an agent or the root bot. A root bot
+resolves its hidden folder; a chat resolves global memory or its project plus
+inherited global items. One derived index, `memory_unified_index` (merged migration
+0074), maps facts, episodes and summary nodes to the same subject and scope
+keys; `memory_unified_fts` is the Porter FTS over it. `memory_search` and
+`memory_open` use this index: `object_type` accepts `any`, `fact`,
+`episode` and `summary`; `status` accepts `active`, `superseded` and `any`;
+`kind`, `topic` and `since_ms` filter further. Paging is opaque and bound to
+the filter and scope, totals are exact, each search result is capped at 8 KiB
+and the 4-call budget holds. Search and open share one effective-scope
+predicate for chats, bots with `inherit_global` and agents, so a global fact
+admitted by search is admitted by `memory_open`; a policy that excludes global
+facts excludes them from both. Opening an id checks the same subject: an
+unknown, foreign or quarantined id answers `not_found` identically. A
+quarantined fact is never indexed; folder and agent cascades remove rows;
+`rebuild_memory_unified_index` reproduces the index from source.
+
+- **Agent context.** `agent_memory_context` selects an agent's own facts plus
+  its own episodes and summary nodes by task goal, acceptance and recent terms
+  instead of the fixed newest-100 bundle. With no terms the bounded
+  deterministic fallback applies. The block fits 8 KiB with the awareness
+  slice included and never returns a wake-brief token. A root bot run gets its
+  own folder summary nodes and a populated `project_summary_version` inside
+  12 KiB; that version comes from the current level-2 project summary node
+  (highest level, newest update), never from a level-1 node, and is `None`
+  when there is no project summary. No descendant memory enters the root
+  prompt. Rendered ids carry exactly one prefix (`mem:`, `episode:` or
+  `summary:`) and every rendered id round-trips through `memory_open` under
+  the same policy.
+- **Child tools.** A persistent child inherits `memory_search` and
+  `memory_open` only when its parent holds them; an ephemeral child is
+  stripped; memory-off, incognito and paused gates deny both. A child never
+  sees a parent's, sibling's or descendant's subject, and a global chat sees no
+  episodes or summary nodes.
+
+## Audit line — Lifecycle, cold tier and health (Memory M014)
+
+Migration 0075 adds `cold_at_ms` to `memories`, `memory_episodes` and
+`memory_summary_nodes`, `cold_count` to `memory_awareness_scopes`, and the
+`memory_maintenance_runs` audit table. Cold state is local and derived: export
+format 10 does not carry it, and import recomputes every row warm.
+
+- **Eligibility and protection.** `mark_cold_candidates` (setting
+  `memory_cold_after_days`, default 180) selects active rows whose
+  `COALESCE(last_cited_at_ms, updated_at_ms)` is older than the threshold,
+  bounded in rows and wall time, and writes one maintenance-run row with
+  scanned, changed, cold-marked and warmed counts; that audit row is
+  `scope_key='global', folder_id=NULL`. Level-1 summary nodes are eligible in
+  every applicable scope, including a project folder; level-2/project summary
+  nodes are excluded. Pinned, profile, user-edited, sensitive and quarantined
+  rows never move; injection exposure never counts as a citation. The pass
+  never deletes.
+- **Warming and owner actions.** A parsed citation of a cold source (a
+  pre-numbered `mem:n` fact or a prefixed `mem:`, `episode:` or `summary:`
+  source) clears `cold_at_ms` in the same transaction. Existing
+  `PATCH /api/v1/memories/{id}` accepts `cold: true|false` (no content change
+  and no `user_edited` flag) for prefixed `mem:`, `episode:` and `summary:`
+  records, and `restore: true` on a superseded fact. Fact restore reactivates
+  the row when its active successor is absent, archived or superseded; an
+  unprotected active successor is superseded in the same transaction, while a
+  pinned, profile or user-edited successor is refused with
+  `409 successor_protected` and nothing changes. A successful restore marks
+  the row `user_edited=1`, protecting it from automatic cold.
+- **Search and cold injection.** `GET /api/v1/memories` adds a `cold` filter
+  and accepts `status=cold` for active cold facts; `MemoryQuery.cold` filters
+  the same way. Unified search and open label cold facts, episodes and
+  summary nodes and include `cold_at_ms`; ordinary retrieval excludes all of
+  them. Only an exact normalized title or entity phrase may add one cold fact,
+  after warm items and the awareness slice, in a `[cold]` segment of at most
+  1 KiB, never displacing warm items, the map, profile, pinned or summary
+  segments; cold episodes and summaries are reachable through their warm
+  actions and unified open, not exact prompt injection.
+- **Entity-blocked consolidation.** `consolidate_memories` compares candidate
+  pairs blocked by shared normalized entities instead of only the first 500
+  rows, keeps the 0.85 token-set threshold, skips protected and quarantined
+  rows, applies at most 25 ADD-only supersessions in a 60-second pass, writes
+  a maintenance-run row, and never deletes.
+- **Health and UI.** `GET /api/v1/memories/status?scope=...` adds a `health`
+  object scoped to global or one project folder: status counts (active
+  including cold, cold, superseded, quarantined), artifact counts, protected
+  counts, oldest active time, dirty awareness scopes and the last maintenance
+  run for that exact scope. The maintenance lookup matches
+  `(scope_key, folder_id)` exactly, so a global run (`scope_key='global',
+  folder_id=NULL`) appears only in the global view and never under a project.
+  It is owner-only and contains no title, content or id. The Memory settings
+  page shows the health panel with refresh/empty/error states, a Cold filter and a
+  Cold badge on rows, `Move to cold`, `Warm` and `Restore` actions (disabled
+  while busy) and shows the server error for a protected-successor conflict.
+  The awareness map carries the cold count within its existing 1.5 KiB / 1 KiB
+  slices. `POST /api/v1/memories/rebuild` rebuilds `memory_fts` and
+  `memory_fts_v5` in the same immediate transaction; a failure rolls back
+  both and leaves the previous indexes usable.
 
 ## Transparency
 
@@ -399,11 +604,11 @@ remains active, listed and exportable.
 - `GET /api/v1/memories` with bounded `q`, `scope`, `folder_id`, `status`,
   `pinned`, `limit` and `offset`.
 - `POST /api/v1/memories` for manual or explicit creation.
-- `PATCH /api/v1/memories/{id}` for owner edits.
+- `PATCH /api/v1/memories/{id}` for owner edits; a prefixed `mem:`, `episode:` or `summary:` id accepts cold-state changes only.
 - `DELETE /api/v1/memories/{id}`.
 - `POST /api/v1/memories/clear` with an explicit `scope` and, for projects, a
   `folder_id`.
-- `POST /api/v1/memories/rebuild` to rebuild the derived index.
+- `POST /api/v1/memories/rebuild` to rebuild both derived lexical indexes in one transaction.
 - `POST /api/v1/memories/consolidate` with an explicit `scope` and, for
   projects, a `folder_id`; it enqueues one bounded maintenance job and returns
   its id. It is refused while memory is globally paused, and a live job for the
@@ -419,6 +624,8 @@ remains active, listed and exportable.
 - `GET/PATCH /api/v1/settings` includes `memory_enabled`,
   `memory_auto_capture` and `memory_sensitive_auto_capture`.
 - Conversation deletion accepts `delete_derived_memories`.
+- The awareness map and unified `memory_search`/`memory_open` are model tools,
+  not owner HTTP routes; M011-M013 add no owner route.
 
 Credential-like content (key prefixes, bearer tokens, private-key blocks, and
 secret/password assignments with a value) is refused. Sensitive items are stored
@@ -435,7 +642,10 @@ Replace import clears all memory, including global items with no folder foreign
 key; merge import remaps memory, folder, source and supersession identifiers and
 rebuilds memory FTS. Unresolved provenance becomes null while its label is
 retained. Memory never leaves the machine except in the bounded provider prompt
-or an owner-initiated export/backup.
+or an owner-initiated export/backup. M011's awareness tables, M012's citation
+counters and v5 index, and M013's unified index are derived and omitted from
+export format 10; import rebuilds the indexes, resets the counters and marks
+imported scopes dirty for reconciliation.
 
 M002 has no embeddings, vector store, graph memory, external memory service,
 memory in deep research, or model-writable memory.
@@ -461,12 +671,13 @@ M004 semantic retrieval is not authorized.
 ## Evaluation
 
 `cargo test -p eggui-server --locked memory_eval -- --nocapture` builds a
-deterministic corpus from a fixed seed and no provider access. Two scales exist:
+deterministic corpus from a fixed seed and no provider access. Three scales exist:
 
 | Scale | Scenarios | Distractors per focus scope | When |
 |---|---|---|---|
 | `Standard` | 163 | 216 | the CI gate, about 10 s |
 | `Large` | 317 | 2,000 | opt-in (`#[ignore]`), about 32 s |
+| `Months` | 2,011 | 7,000 per focus scope plus 8 extra project scopes of 6,500 | opt-in (`#[ignore]` with `EGGUI_MEMORY_EVAL_MONTHS=1`), about 15 min |
 
 `Standard` slices: the retained 33-scenario M002 regression set, 20
 information-extraction, 15 multi-session, 15 knowledge-update, 12 temporal, 15
@@ -474,8 +685,11 @@ abstention, 15 ranking-stress, a 22-probe paraphrase gate, a 12-probe adversaria
 diagnostic set and a 4-probe **bot** slice. `Large` repeats the four ability
 slices and ranking three times (each copy carries a `cycleN` marker so titles stay
 unique) and seeds 2,000 distractors into both the global and the project store,
-for 4,436 stored items. The gate slices are never repeated, so their numbers stay
-comparable across scales.
+for 4,436 stored items. `Months` repeats the generated ability slices 25 times,
+seeds 7,000 distractors into each focus scope, adds eight extra project scopes of
+6,500 older facts, and spreads timestamps over 180 simulated days; the variant
+holds 2,011 scenarios and 69,252 items (9,309 global, 59,943 project). The gate
+slices are never repeated, so their numbers stay comparable across scales.
 
 The bot slice is the Bots M012 contract measured directly: three probes query with
 the composition's `<trigger>: <reason>` hint and must retrieve the item the reason
@@ -675,6 +889,43 @@ fixture. It is not production failure-log evidence and is not a full M017
 long-horizon replay; its report does not establish production retrieval quality
 or M017 baseline parity. The harness applies only profile configuration and
 does not insert, edit or delete memory rows.
+
+## Audit line — Months scale, v5 comparison and latency (Memory M015)
+
+The opt-in Months run closes M015. At v4 it measured `recall@5 = 0.983`,
+`recall@10 = 0.986` and `mrr@10 = 0.913` (n=1,987), `paraphrase_recall@5 =
+0.909` and `paraphrase_miss_rate = 0.045` (n=22), with zero scope leaks and
+zero stale-current hits (n=2,011). The M004 gate still says **M004 remains
+unauthorized**. The retained opt-in v5 comparison measured `paraphrase_recall@5 = 0.000`
+and `paraphrase_miss_rate = 1.000` (n=22) against v4 `0.909` / `0.045`
+(n=22), so `default_flip = not_authorized`. An earlier v5 FTS row-count and
+top-ten diagnostic was not retained as a test or artifact and is not claimed
+here.
+
+The awareness slice uses hidden-only denominators over 6 hidden targets
+(injected 6, hidden 6): coverage 1.000 and map-then-search recall@5 1.000
+(n=6), no-map ablation 0.000 (n=6) and hidden-answer rate 1.000 (n=6). The
+agent slice measured goal recall 1.000 (n=3), summary recall 1.000 (n=1),
+unified newest-100 baseline across facts, episodes and summary nodes (top-5
+cutoff) 0.667 (n=3), root summary visible, and descendant leaks 0 (n=2). The lifecycle slice measured cold search, warm-on-citation, restore,
+protected-not-cold and duplicate supersession all at 1.000 (protected n=4),
+with ordinary-context cold rows 0 (n=1). Replay ran 60 compactions, 500 wakes
+and 60 immutable span nodes with a 2,632-byte maximum rolling summary; the
+30/90/180-day checkpoints all retained the durable fact, kept the unextracted
+fact absent and stayed within the context bound.
+
+The latency matrix measures 1,000, 10,000, 50,000 and 100,000 items with 8
+queries, 5 warm-ups and 40 samples per operation. After Memory M016's
+covering-index migration and split global/project lookups, the 50k awareness
+snapshot meets its 15 ms reference target at p95 3.815 ms. The 50k fact v4
+p95 183.452 ms (target 75 ms) and unified search p95 302.100 ms (target
+100 ms) remain missed; they block any default retrieval flip. Awareness is
+stale above the 10,000-row bounded reconciliation cap at 50k and 100k. The
+full p50/p95/p99 matrix, host, seed, commands and the M015 evidence tables
+are in
+[`plans/closure/memory/015-status.md`](../plans/closure/memory/015-status.md);
+the post-M016 rerun and M017 evidence are in
+[`plans/closure/memory/017-status.md`](../plans/closure/memory/017-status.md).
 
 ## Agent memory (A005)
 

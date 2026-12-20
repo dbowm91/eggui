@@ -52,13 +52,13 @@ const BASE_RULE: &str = "Do only what is due now. Then call bot_schedule_wake to
 fn closing_rule(mode: MemoryWriteMode) -> String {
     match mode {
         MemoryWriteMode::Active => format!(
-            "{BASE_RULE} If this wake learned a durable fact, use memory_remember; it is stored active in your own memory without owner review."
+            "{BASE_RULE} If this wake learned a durable fact, record it with memory_remember using a stored result id (item_id or evidence_id) and the exact quote; it is stored active in your own memory without owner review."
         ),
         MemoryWriteMode::Proposal => format!(
-            "{BASE_RULE} If this wake learned a durable fact, use memory_propose; it is queued for owner review and is not stored until applied."
+            "{BASE_RULE} If this wake learned a durable fact, use memory_propose; it is queued for owner review and is not stored until applied. Do not assume it is stored."
         ),
         MemoryWriteMode::Quarantine => format!(
-            "{BASE_RULE} If this wake learned a durable fact, use memory_remember; it is stored in quarantine for owner review."
+            "{BASE_RULE} If this wake learned a durable fact, record it with memory_remember using a stored result id (item_id or evidence_id) and the exact quote; it is stored in quarantine for owner review."
         ),
         MemoryWriteMode::None => format!(
             "{BASE_RULE} This run has no memory-write tool; do not claim a memory was stored."
@@ -234,6 +234,9 @@ pub(crate) async fn outcome_lines(state: &AppState, recent_wakes: &[BotWakeRecor
                 wake.error_code.as_deref().unwrap_or("ok"),
                 truncate_chars(&single_line(&wake.reason), OUTCOME_REASON_CHARS),
             );
+            if wake.attempt > 0 {
+                line.push_str(&format!(" · retry attempt {}", wake.attempt));
+            }
             if let Some(labels) = wake
                 .run_id
                 .as_deref()
@@ -430,6 +433,8 @@ mod tests {
             created_at_ms: 1,
             lease_token: 0,
             productive: false,
+            retry_of: None,
+            attempt: 0,
         }
     }
 
@@ -552,16 +557,21 @@ mod tests {
         let active = with_memory_write_mode(&provisional, MemoryWriteMode::Active);
         assert!(active.contains("memory_remember"));
         assert!(active.contains("stored active in your own memory"));
+        assert!(active.contains("stored result id (item_id or evidence_id)"));
+        assert!(active.contains("exact quote"));
         assert!(!active.contains("memory_propose"));
 
         let reviewed = with_memory_write_mode(&provisional, MemoryWriteMode::Proposal);
         assert!(reviewed.contains("memory_propose"));
         assert!(reviewed.contains("queued for owner review"));
+        assert!(reviewed.contains("Do not assume it is stored"));
         assert!(!reviewed.contains("memory_remember"));
 
         let quarantined = with_memory_write_mode(&provisional, MemoryWriteMode::Quarantine);
         assert!(quarantined.contains("memory_remember"));
         assert!(quarantined.contains("stored in quarantine"));
+        assert!(quarantined.contains("stored result id (item_id or evidence_id)"));
+        assert!(quarantined.contains("exact quote"));
         assert!(!quarantined.contains("memory_propose"));
 
         let no_write = with_memory_write_mode(&active, MemoryWriteMode::None);
@@ -599,6 +609,7 @@ mod tests {
         // it once the final tool set is known.
         assert!(!brief.contains("no memory-write tool"));
         assert!(!brief.contains("memory_remember"));
+        assert!(!brief.contains("memory_propose"));
     }
 
     #[tokio::test]
@@ -762,6 +773,16 @@ mod tests {
         assert!(!failed.contains('\n'), "{failed}");
         let skipped = line("skipped");
         assert!(!skipped.contains("tools:"), "{skipped}");
+        // A transient retry exposes its sequence number to the next wake.
+        let mut retry = wake("retry", "failed", "timer", "provider timed out");
+        retry.retry_of = Some("original".into());
+        retry.attempt = 1;
+        let retry_lines = outcome_lines(&state, &[retry]).await;
+        assert!(
+            retry_lines[0].contains("retry attempt 1"),
+            "{:?}",
+            retry_lines
+        );
         // The brief composes the same lines into its context section.
         let context = brief_context(
             &state,

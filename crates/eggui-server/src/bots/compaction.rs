@@ -304,6 +304,48 @@ async fn reread_branch(
     Some((detail, summary))
 }
 
+/// Write one summary candidate. A selected bot records the immutable
+/// compaction span and extraction coverage; other branches only archive.
+#[allow(clippy::too_many_arguments)]
+async fn apply_summary_candidate(
+    state: &AppState,
+    conversation_id: &str,
+    branch_id: &str,
+    through_message_id: String,
+    summary: String,
+    message_count: usize,
+    bot_path: bool,
+    extraction_job_id: Option<String>,
+    extraction_state: &'static str,
+) -> Result<SummaryUpdate<ConversationSummaryRecord>, eggui_store::StoreError> {
+    if bot_path {
+        state
+            .store
+            .apply_compaction_summary(
+                conversation_id.to_owned(),
+                branch_id.to_owned(),
+                through_message_id,
+                summary,
+                message_count as i64,
+                extraction_job_id,
+                extraction_state.to_owned(),
+            )
+            .await
+    } else {
+        state
+            .store
+            .apply_conversation_summary_archiving(
+                conversation_id.to_owned(),
+                branch_id.to_owned(),
+                through_message_id,
+                summary,
+                0,
+                message_count,
+            )
+            .await
+    }
+}
+
 /// The selected bot branch is the only compaction path that may call a model.
 /// Ordinary conversations, agent branches and background branches stay on the
 /// deterministic candidate.
@@ -358,46 +400,81 @@ async fn compact_branch_inner(
     };
     let used_model = model_candidate.is_some();
     let candidate = model_candidate.unwrap_or_else(|| deterministic.clone());
-    let first_update = state
-        .store
-        .apply_conversation_summary_archiving(
-            conversation_id.to_owned(),
-            branch_id.to_owned(),
-            last.id.clone(),
-            candidate,
-            0,
-            closed.len(),
-        )
-        .await;
+    let bot_path = bot.is_some();
+    let extraction_job = if let Some(bot) = bot {
+        let binding = state
+            .store
+            .bot_model_binding(bot.id.clone())
+            .await
+            .ok()
+            .flatten();
+        match binding {
+            Some(binding) => state
+                .store
+                .ensure_compaction_extraction(eggui_store::NewMemoryJob {
+                    conversation_id: conversation_id.to_owned(),
+                    branch_id: branch_id.to_owned(),
+                    through_message_id: last.id.clone(),
+                    run_id: None,
+                    model_connection_id: binding.model_connection_id,
+                    model_id: binding.model_id,
+                })
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let (extraction_job_id, extraction_state) = match extraction_job {
+        Some(job) if job.state == "done" => (Some(job.id), "done"),
+        Some(job) => (Some(job.id), "queued"),
+        None => (None, "unextractable"),
+    };
+    let first_update = apply_summary_candidate(
+        state,
+        conversation_id,
+        branch_id,
+        last.id.clone(),
+        candidate,
+        closed.len(),
+        bot_path,
+        extraction_job_id.clone(),
+        extraction_state,
+    )
+    .await;
     // The store repeats the canonical drift guard in its archive transaction.
     // A concurrent memory change may invalidate the preflight; retry once with
     // the deterministic candidate rather than losing compaction progress.
     let update = match first_update {
         Ok(update) if used_model && matches!(&update, SummaryUpdate::Rejected { .. }) => {
-            state
-                .store
-                .apply_conversation_summary_archiving(
-                    conversation_id.to_owned(),
-                    branch_id.to_owned(),
-                    last.id.clone(),
-                    deterministic,
-                    0,
-                    closed.len(),
-                )
-                .await
+            apply_summary_candidate(
+                state,
+                conversation_id,
+                branch_id,
+                last.id.clone(),
+                deterministic,
+                closed.len(),
+                bot_path,
+                extraction_job_id,
+                extraction_state,
+            )
+            .await
         }
         Err(_) if used_model => {
-            state
-                .store
-                .apply_conversation_summary_archiving(
-                    conversation_id.to_owned(),
-                    branch_id.to_owned(),
-                    last.id.clone(),
-                    deterministic,
-                    0,
-                    closed.len(),
-                )
-                .await
+            apply_summary_candidate(
+                state,
+                conversation_id,
+                branch_id,
+                last.id.clone(),
+                deterministic,
+                closed.len(),
+                bot_path,
+                extraction_job_id,
+                extraction_state,
+            )
+            .await
         }
         result => result,
     }
@@ -699,7 +776,7 @@ fn threshold_crossed(pending: &[MessageRecord]) -> bool {
 /// decision, an open commitment or an unresolved question, then appends a
 /// bounded line digest. It remains the reproducible, unmetered fallback when a
 /// bot summary call is unavailable, refused, or cannot be safely installed.
-fn candidate_summary(
+pub(crate) fn candidate_summary(
     previous: Option<&str>,
     messages: &[MessageRecord],
     version: Option<i64>,

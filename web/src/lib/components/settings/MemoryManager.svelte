@@ -31,6 +31,7 @@
 
   const counts = $derived(app.memoryCounts);
   const jobSummary = $derived(summarizeMemoryJobs(app.memoryStatus?.jobs));
+  const memoryHealth = $derived(app.memoryStatus?.health);
   const projectCounts = $derived(new Map(app.folders.map(folder => [folder.id, app.projectMemoryCount(folder.id)])));
   const filtering = $derived(
     Boolean(app.memoryQuery.trim()) || app.memoryScopeFilter !== 'all' || app.memoryStatusFilter !== 'active'
@@ -107,7 +108,7 @@
   }
 
   function changeMaintenanceTarget(event: Event) {
-    app.memoryConsolidateTarget = (event.currentTarget as HTMLSelectElement).value;
+    void app.selectMemoryConsolidateTarget((event.currentTarget as HTMLSelectElement).value);
     void app.loadMemorySummaries();
   }
 
@@ -126,6 +127,26 @@
     if (!maintenance) return 0;
     if (state === 'cancelled') return 0;
     return maintenance[state];
+  }
+
+  function moveToCold(id: string) {
+    void app.changeMemoryLifecycle(id, { cold: true });
+  }
+
+  function warmMemory(id: string) {
+    void app.changeMemoryLifecycle(id, { cold: false });
+  }
+
+  function restoreMemory(id: string) {
+    void app.changeMemoryLifecycle(id, { restore: true });
+  }
+
+  function healthTimestamp(ms: number | null | undefined): string {
+    return typeof ms === 'number' && ms > 0 ? formatAbsoluteTimestamp(ms) : 'None';
+  }
+
+  function maintenanceRunCounts(counts: Record<string, number>): string {
+    return Object.entries(counts).map(([key, value]) => `${key.replace(/_/g, ' ')} ${value}`).join(' · ') || 'No count details.';
   }
 </script>
 
@@ -296,6 +317,63 @@
       <p class="hint" role="status">Loading extraction status…</p>
     {:else}
       <p class="hint">Extraction status has not loaded yet. Use “Refresh status” to try again.</p>
+    {/if}
+  </div>
+
+  <div class="settings-subsection memory-health-panel" aria-labelledby="memory-health-heading">
+    <div class="settings-row">
+      <div class="settings-row-label">
+        <h3 id="memory-health-heading">Memory health</h3>
+        <p>Health counts are labeled with the returned scope; unfiltered legacy responses are shown as global.</p>
+      </div>
+      <Button
+        variant="secondary"
+        size="sm"
+        disabled={app.memoryStatusLoading}
+        onclick={() => void app.loadMemoryStatus()}
+      >
+        <RefreshCw class="icon-sm {app.memoryStatusLoading ? 'memory-spin' : ''}" aria-hidden="true" />
+        {app.memoryStatusLoading ? 'Refreshing…' : 'Refresh health'}
+      </Button>
+    </div>
+
+    {#if app.memoryStatusLoading}
+      <p class="hint" role="status">Loading Memory health…</p>
+    {:else if app.memoryStatusError}
+      <p class="alert alert--error" role="alert">{app.memoryStatusError}</p>
+    {:else if memoryHealth}
+      <p class="hint">Scope: {app.memoryHealthScopeLabel}</p>
+      <div class="memory-health-counts" role="list" aria-label="Memory health counts">
+        <span class="badge" role="listitem">Active {memoryHealth.status_counts?.active ?? 0}</span>
+        <span class="badge" role="listitem">Cold {memoryHealth.status_counts?.cold ?? 0}</span>
+        <span class="badge" role="listitem">Superseded {memoryHealth.status_counts?.superseded ?? 0}</span>
+        <span class="badge" role="listitem">Quarantined {memoryHealth.status_counts?.quarantined ?? 0}</span>
+      </div>
+      <p class="hint">
+        Artifacts: {memoryHealth.artifact_counts?.facts ?? 0} facts · {memoryHealth.artifact_counts?.episodes ?? 0} episodes · {memoryHealth.artifact_counts?.summaries ?? 0} summaries.
+      </p>
+      <p class="hint">
+        Protected: {memoryHealth.protected_counts?.pinned ?? 0} pinned · {memoryHealth.protected_counts?.profile ?? 0} profile · {memoryHealth.protected_counts?.user_edited ?? 0} owner-edited.
+      </p>
+      <p class="hint">Oldest active: {healthTimestamp(memoryHealth.oldest_active_at_ms)} · Dirty awareness scopes: {memoryHealth.dirty_awareness_scopes ?? 0}.</p>
+      <div class="memory-health-maintenance">
+        <h4>Last maintenance run</h4>
+        {#if memoryHealth.last_maintenance_run}
+          <p class="hint">
+            {memoryHealth.last_maintenance_run.kind} · finished {healthTimestamp(memoryHealth.last_maintenance_run.finished_at_ms)}
+          </p>
+          <p class="hint">Counts: {maintenanceRunCounts(memoryHealth.last_maintenance_run.counts)}</p>
+          {#if memoryHealth.last_maintenance_run.error}
+            <p class="alert alert--error" role="alert">{memoryHealth.last_maintenance_run.error}</p>
+          {:else}
+            <p class="hint">No error recorded.</p>
+          {/if}
+        {:else}
+          <p class="hint">No maintenance run has completed yet.</p>
+        {/if}
+      </div>
+    {:else}
+      <p class="hint">Memory health is not available yet. Refresh to try again.</p>
     {/if}
   </div>
 
@@ -581,8 +659,9 @@
     </label>
     <label class="field">
       <span>Status</span>
-      <select class="select" value={app.memoryStatusFilter} onchange={(event) => { app.memoryStatusFilter = (event.currentTarget as HTMLSelectElement).value as 'active' | 'superseded' | 'all'; void app.loadMemories(); }}>
+      <select class="select" value={app.memoryStatusFilter} onchange={(event) => { app.memoryStatusFilter = (event.currentTarget as HTMLSelectElement).value as 'active' | 'superseded' | 'all' | 'cold'; void app.loadMemories(); }}>
         <option value="active">Active</option>
+        <option value="cold">Cold</option>
         <option value="superseded">Superseded</option>
         <option value="all">All statuses</option>
       </select>
@@ -659,6 +738,43 @@
               <Button variant="ghost" size="sm" onclick={() => void app.deleteMemory(item.id, item.title)}>
                 <Trash2 class="icon-sm" aria-hidden="true" /> Delete
               </Button>
+              {#if item.status === 'active' && item.cold === true}
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  label={app.memoryLifecycleBusy[item.id]
+                    ? `Warming…: ${item.title}`
+                    : `Warm memory ${item.title}`}
+                  disabled={app.memoryLifecycleBusy[item.id] === true}
+                  onclick={() => warmMemory(item.id)}
+                >
+                  {app.memoryLifecycleBusy[item.id] ? 'Warming…' : 'Warm'}
+                </Button>
+              {:else if item.status === 'active'}
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  label={app.memoryLifecycleBusy[item.id]
+                    ? `Moving…: ${item.title}`
+                    : `Move to cold: ${item.title}`}
+                  disabled={app.memoryLifecycleBusy[item.id] === true}
+                  onclick={() => moveToCold(item.id)}
+                >
+                  {app.memoryLifecycleBusy[item.id] ? 'Moving…' : 'Move to cold'}
+                </Button>
+              {:else if item.status === 'superseded'}
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  label={app.memoryLifecycleBusy[item.id]
+                    ? `Restoring…: ${item.title}`
+                    : `Restore memory ${item.title}`}
+                  disabled={app.memoryLifecycleBusy[item.id] === true}
+                  onclick={() => restoreMemory(item.id)}
+                >
+                  {app.memoryLifecycleBusy[item.id] ? 'Restoring…' : 'Restore'}
+                </Button>
+              {/if}
             </div>
           </div>
 
@@ -674,6 +790,7 @@
               </span>
             {/if}
             {#if item.pinned}<span class="badge badge--accent">Pinned</span>{/if}
+            {#if item.cold === true}<span class="badge badge--warning">Cold</span>{/if}
             {#if item.sensitivity === 'sensitive'}<span class="badge badge--danger">Sensitive</span>{/if}
             {#if item.status === 'superseded'}
               <span class:badge--accent={item.superseded_reason === 'duplicate'} class:badge--warning={item.superseded_reason === 'contradicted'} class="badge">
@@ -682,6 +799,9 @@
             {/if}
           </div>
 
+          {#if app.memoryLifecycleError[item.id]}
+            <p class="alert alert--error" role="alert">{app.memoryLifecycleError[item.id]}</p>
+          {/if}
           <p class="memory-item-content">{item.content}</p>
 
           <div class="memory-meta">

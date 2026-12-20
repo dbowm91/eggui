@@ -2,6 +2,7 @@
   import { CircleHelp, SkipForward } from '@lucide/svelte';
   import type { QuestionAnswer, QuestionSet } from '../../api';
   import { app } from '../../app-state.svelte';
+  import { toasts } from '../../toasts.svelte';
   import Button from '../ui/Button.svelte';
 
   type Props = {
@@ -17,6 +18,7 @@
   const questions = $derived(set.questions);
   const total = $derived(questions.length);
   const busy = $derived(app.questionBusy === set.id);
+  const answerError = $derived(app.questionErrorFor(set.id));
 
   let index = $state(0);
   let drafts = $state<Record<string, Draft>>({});
@@ -81,8 +83,14 @@
 
   async function send(answers: QuestionAnswer[]): Promise<void> {
     if (busy) return;
-    const sent = await app.answerQuestion(set.id, answers);
-    if (sent) onanswered?.(answers);
+    const result = await app.answerQuestion(set.id, answers);
+    if (!result?.answered) return;
+    if (result.wake_scheduled === false) {
+      toasts.info(
+        'Your answer was saved. No wake was scheduled because the bot is paused, retired, or unavailable.'
+      );
+    }
+    onanswered?.(answers);
   }
 
   function sendCurrent(): void {
@@ -115,6 +123,10 @@
       {/if}
     </div>
   </header>
+
+  {#if answerError}
+    <p class="alert alert--error" role="alert" data-question-answer-error>{answerError}</p>
+  {/if}
 
   {#if current}
     <div class="question-body">

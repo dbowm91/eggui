@@ -1587,6 +1587,7 @@ body.sidebar-resizing::after {
 /* Primary destinations sit under New chat/Search, above the chat sections. */
 .sidebar-nav {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1px;
   margin-bottom: 10px;
   padding-bottom: 8px;
@@ -1623,6 +1624,7 @@ body.sidebar-resizing::after {
   /* Anchor the static dropdown: without this the menu resolves against the
      sidebar and renders below the viewport. */
   position: relative;
+  min-width: 0;
   gap: 2px;
   padding-right: 3px;
 }

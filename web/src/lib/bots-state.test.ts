@@ -96,6 +96,8 @@ function continuity(overrides: Partial<BotContinuity> = {}): BotContinuity {
 function wake(overrides: Partial<BotWakeRecord> = {}): BotWakeRecord {
   return {
     id: 'w1',
+    attempt: 0,
+    retry_of: null,
     bot_id: 'b1',
     trigger: 'manual',
     reason: 'Owner requested a wake.',

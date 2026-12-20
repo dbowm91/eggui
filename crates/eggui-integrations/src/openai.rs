@@ -1,7 +1,9 @@
 use std::{collections::BTreeMap, env, time::Duration};
 
 use eggfetch_core::{Client, Timeout};
-use eggui_core::{GENERATION_EVENT_VERSION, GenerationEvent, GenerationEventKind, ToolCallReady};
+use eggui_core::{
+    GENERATION_EVENT_VERSION, GenerationEvent, GenerationEventKind, ToolCallReady, provider_failure,
+};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -196,22 +198,34 @@ pub enum ProviderError {
 impl ProviderError {
     pub fn code(&self) -> &'static str {
         match self {
-            Self::InvalidProfile => "invalid_connection",
+            Self::InvalidProfile => provider_failure::INVALID_CONNECTION,
             Self::InvalidModel => "invalid_model",
             Self::InvalidMessages => "invalid_messages",
             Self::InvalidToolDefinition { .. } => "invalid_tool_definition",
             Self::ToolSurfaceTooLarge { .. } => "tool_surface_too_large",
             Self::RequestTooLarge { .. } => "request_too_large",
             Self::InvalidRequestOptions { .. } => "invalid_request_options",
-            Self::MissingSecret => "missing_secret",
-            Self::Unauthorized => "provider_unauthorized",
-            Self::Forbidden => "provider_forbidden",
-            Self::RateLimited => "provider_rate_limited",
-            Self::Upstream { .. } => "provider_error",
-            Self::Timeout => "provider_timeout",
-            Self::Transport => "provider_unreachable",
-            Self::ResponseTooLarge => "provider_response_too_large",
-            Self::MalformedResponse => "provider_malformed_response",
+            Self::MissingSecret => provider_failure::MISSING_SECRET,
+            Self::Unauthorized => provider_failure::UNAUTHORIZED,
+            Self::Forbidden => provider_failure::FORBIDDEN,
+            Self::RateLimited => provider_failure::RATE_LIMITED,
+            Self::Upstream { status } if *status >= 500 => provider_failure::UPSTREAM_5XX,
+            Self::Upstream { .. } => provider_failure::ERROR,
+            Self::Timeout => provider_failure::TIMEOUT,
+            Self::Transport => provider_failure::UNREACHABLE,
+            Self::ResponseTooLarge => provider_failure::RESPONSE_TOO_LARGE,
+            Self::MalformedResponse => provider_failure::MALFORMED_RESPONSE,
+        }
+    }
+
+    /// True when retrying the provider request could succeed. Transport,
+    /// timeout, rate limiting and HTTP 5xx upstream failures are transient;
+    /// configuration, auth, malformed and oversized failures are permanent.
+    pub fn retryable(&self) -> bool {
+        match self {
+            Self::Transport | Self::Timeout | Self::RateLimited => true,
+            Self::Upstream { status } => *status >= 500,
+            _ => false,
         }
     }
 
@@ -585,7 +599,7 @@ async fn stream_chat_task(
             Err(error) => {
                 if !request.retry_transient_failures
                     || attempt >= PROVIDER_RETRY_ATTEMPTS
-                    || !is_retryable(&error)
+                    || !error.retryable()
                 {
                     send_terminal(&sender, &run_id, 1, failed(error)).await;
                     return;
@@ -1005,20 +1019,6 @@ const PROVIDER_RETRY_ATTEMPTS: u32 = 3;
 const PROVIDER_RETRY_BASE_DELAY: Duration = Duration::from_millis(750);
 /// The ceiling on one backoff wait.
 const PROVIDER_RETRY_MAX_DELAY: Duration = Duration::from_secs(8);
-
-/// True when a failed provider request is worth trying again.
-///
-/// A transport failure, a timeout, a rate limit and a server error are all
-/// transient: the provider is busy, not refusing. A rejected key, a forbidden
-/// key and a malformed response are not, and retrying them only delays the
-/// news the owner needs.
-fn is_retryable(error: &ProviderError) -> bool {
-    match error {
-        ProviderError::Transport | ProviderError::Timeout | ProviderError::RateLimited => true,
-        ProviderError::Upstream { status } => *status >= 500,
-        _ => false,
-    }
-}
 
 /// One provider request: build it, send it, and check the status.
 ///
@@ -1568,6 +1568,9 @@ mod tests {
         if model == "upstream-error" {
             return Response::builder().status(503).body(Body::empty()).unwrap();
         }
+        if model == "bad-request" {
+            return Response::builder().status(400).body(Body::empty()).unwrap();
+        }
         if model == "timeout" {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
@@ -1860,7 +1863,8 @@ mod tests {
         for (model, expected_code) in [
             ("unauthorized", "provider_unauthorized"),
             ("forbidden", "provider_forbidden"),
-            ("upstream-error", "provider_error"),
+            ("bad-request", "provider_error"),
+            ("upstream-error", "provider_error_5xx"),
         ] {
             let mut failed = provider
                 .stream_chat(

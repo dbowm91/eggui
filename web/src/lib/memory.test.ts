@@ -46,6 +46,8 @@ function memoryItem(overrides: Partial<MemoryItem> = {}): MemoryItem {
     pinned: false,
     origin: 'manual',
     status: 'active',
+    cold: false,
+    cold_at_ms: null,
     valid_from_ms: 1,
     valid_to_ms: null,
     superseded_by: null,
@@ -77,6 +79,7 @@ describe('sqlite-backed memory labels', () => {
       'Replaced (reason not recorded)'
     );
     expect(memorySupersededLabel({ status: 'active' })).toBe('Active');
+    expect(memorySupersededLabel({ status: 'quarantined' })).toBe('Quarantined');
   });
 });
 

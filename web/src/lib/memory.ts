@@ -195,7 +195,8 @@ export function countProjectMemories(items: MemoryItem[], folderId: string): Pro
 
 export const memoryStatusLabels: Record<MemoryStatus, string> = {
   active: 'Active',
-  superseded: 'Superseded'
+  superseded: 'Superseded',
+  quarantined: 'Quarantined'
 };
 
 export type ArchivedMemory = Pick<MemoryItem, 'status'> & {
@@ -208,7 +209,7 @@ export type ArchivedMemory = Pick<MemoryItem, 'status'> & {
  * guessing why they were replaced.
  */
 export function memorySupersededLabel(item: ArchivedMemory): string {
-  if (item.status !== 'superseded') return memoryStatusLabels.active;
+  if (item.status !== 'superseded') return memoryStatusLabels[item.status];
   if (item.superseded_reason === 'duplicate') return 'Archived as duplicate';
   if (item.superseded_reason === 'contradicted') return 'Replaced by a newer memory';
   return 'Replaced (reason not recorded)';

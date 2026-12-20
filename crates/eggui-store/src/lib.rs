@@ -29,11 +29,13 @@ mod bot_mcp;
 mod bot_memory_canary;
 mod bot_memory_maintenance;
 mod bot_wake_retry;
+mod continuity;
 mod memory_harness;
 pub mod memory_harness_config;
 mod memory_harness_development;
 mod memory_playbooks;
 mod portable;
+mod proposal_batch;
 mod work_items;
 pub use agent_delegation_events::AgentDelegationRefusal;
 pub use agent_grants::{
@@ -42,7 +44,11 @@ pub use agent_grants::{
     QuarantinedMemory,
 };
 pub use agent_memory::{
-    AgentMemoryBundle, AgentMemoryEpisode, AgentMemorySummaryNode, EpisodeScope, EpisodeScore,
+    AgentMemoryBundle, AgentMemoryContext, AgentMemoryContextItem, AgentMemoryEpisode,
+    AgentMemorySummaryNode, EpisodeScope, EpisodeScore, MemoryAwareness, MemoryAwarenessCount,
+    MemoryAwarenessCursorOwner, MemoryAwarenessFacet, MemoryAwarenessPolicy,
+    MemoryAwarenessUpperBound, MemorySubject, MemoryUnifiedFilter, MemoryUnifiedItem,
+    MemoryUnifiedPage, MemoryUnifiedRecord,
 };
 pub use agents::{
     AGENT_BUDGET_RAISE_REFUSED, AGENT_CYCLE, AGENT_INVALID, AGENT_LIMIT_REACHED,
@@ -66,6 +72,11 @@ pub use bot_memory_maintenance::{
     BotMemoryEpisodeRecord, BotMemoryMaintenanceOutcome, EPISODE_ROLLUP_THRESHOLD,
 };
 pub use bot_wake_retry::{BOT_WAKE_MAX_AUTOMATIC_RETRIES, retryable_wake_error};
+pub use continuity::{
+    BOT_WAKE_MAX_RETRIES, BOT_WAKE_RETRY_BACKOFF_MS, BotQuestionAnswerOutcome, BotQuestionRecord,
+    NewBotQuestion, NewRunToolEvidence, RunToolEvidenceRecord, is_transient_wake_failure,
+    retry_delay_ms, retry_reason,
+};
 pub use memory_harness::{BotMemoryHarness, MemoryHarnessProfile, MemoryHarnessRun};
 pub use memory_harness_config::{ConfigError, MemoryHarnessConfig};
 pub use memory_harness_development::{MemoryHarnessCandidate, MemoryHarnessEdit};
@@ -79,9 +90,10 @@ pub use portable::{
     PortableMemorySummaryNode, PortablePage, PortableTaskEvent, PortableTaskGroup,
     PortableTaskGroupCost, PortableTaskItem, TaskGroupArchive,
 };
+pub use proposal_batch::{MemoryProposalBatchItemError, MemoryProposalBatchOutcome};
 pub use work_items::OwnerWorkItemRow;
 
-pub const SCHEMA_VERSION: i64 = 71;
+pub const SCHEMA_VERSION: i64 = 78;
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -1597,6 +1609,10 @@ pub struct BotWakeRecord {
     /// backoff already used it to decide whether a wake did any work.
     #[serde(default)]
     pub productive: bool,
+    #[serde(default)]
+    pub retry_of: Option<String>,
+    #[serde(default)]
+    pub attempt: i64,
 }
 
 /// Bots M009: the outcome of a fenced settle. `stale` is true only when the
@@ -2013,7 +2029,7 @@ pub const MEMORY_KINDS: [&str; 8] = [
     "other",
 ];
 pub const MEMORY_SENSITIVITIES: [&str; 2] = ["normal", "sensitive"];
-pub const MEMORY_STATUSES: [&str; 3] = ["active", "superseded", "quarantined"];
+pub const MEMORY_STATUSES: [&str; 5] = ["active", "superseded", "quarantined", "cold", "all"];
 /// Reasons a row can be archived. Historical rows predate the column and stay
 /// null; pruning would need a third value and a separate plan.
 pub const MEMORY_SUPERSEDED_REASONS: [&str; 2] = ["contradicted", "duplicate"];
@@ -2056,6 +2072,8 @@ pub struct MemoryItem {
     pub pinned: bool,
     pub origin: String,
     pub status: String,
+    pub cold: bool,
+    pub cold_at_ms: Option<i64>,
     pub valid_from_ms: i64,
     pub valid_to_ms: Option<i64>,
     pub superseded_by: Option<String>,
@@ -2154,6 +2172,10 @@ pub struct MemoryPatch {
     pub source_label: Option<String>,
     #[serde(skip_deserializing)]
     pub source_excerpt: Option<String>,
+    #[serde(default)]
+    pub cold: Option<bool>,
+    #[serde(default)]
+    pub restore: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -2168,6 +2190,8 @@ pub struct MemoryQuery {
     pub status: Option<String>,
     #[serde(default)]
     pub pinned: Option<bool>,
+    #[serde(default)]
+    pub cold: Option<bool>,
     #[serde(default)]
     pub limit: Option<usize>,
     #[serde(default)]
@@ -2288,6 +2312,8 @@ pub struct MemorySnapshot {
     pub inherited_global: bool,
     #[serde(default)]
     pub retrieval_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awareness: Option<MemoryAwareness>,
     #[serde(default)]
     pub item_ids: Vec<String>,
     #[serde(default)]
@@ -2336,6 +2362,21 @@ pub struct MemorySnapshot {
     /// treats an unknown cut as a clean one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncated: Option<bool>,
+}
+
+impl MemoryUnifiedRecord {
+    /// Cold availability for every unified open record type.
+    pub fn cold_at_ms(&self) -> Option<i64> {
+        match self {
+            Self::Fact(item) => item.cold_at_ms,
+            Self::Episode(item) => item.cold_at_ms,
+            Self::Summary(item) => item.cold_at_ms,
+        }
+    }
+
+    pub fn cold(&self) -> bool {
+        self.cold_at_ms().is_some()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -2462,6 +2503,75 @@ pub struct MemoryMaintenanceCounts {
     pub done: i64,
     pub failed: i64,
     pub last_completed_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemoryMaintenanceRun {
+    pub id: String,
+    pub kind: String,
+    pub scope_key: Option<String>,
+    pub folder_id: Option<String>,
+    pub started_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+    pub scanned: i64,
+    pub changed: i64,
+    pub cold_marked: i64,
+    pub warmed: i64,
+    pub error: Option<String>,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ColdMaintenanceOutcome {
+    pub run_id: String,
+    pub scanned: usize,
+    pub cold_marked: usize,
+    pub elapsed_ms: u128,
+}
+
+/// Status breakdown used by the owner-facing memory health response.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemoryHealthStatusCounts {
+    pub active: i64,
+    pub cold: i64,
+    pub superseded: i64,
+    pub quarantined: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemoryHealthArtifactCounts {
+    pub facts: i64,
+    pub episodes: i64,
+    pub summaries: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemoryHealthProtectedCounts {
+    pub pinned: i64,
+    pub profile: i64,
+    pub user_edited: i64,
+}
+
+/// Indexed owner-health aggregate for one memory scope.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemoryHealth {
+    pub scope: String,
+    pub folder_id: Option<String>,
+    pub fact_items: i64,
+    pub episode_items: i64,
+    pub summary_items: i64,
+    pub active_items: i64,
+    pub superseded_items: i64,
+    pub quarantined_items: i64,
+    pub protected_items: i64,
+    pub cold_items: i64,
+    pub oldest_at_ms: Option<i64>,
+    pub last_maintenance: Option<MemoryMaintenanceRun>,
+    pub status_counts: MemoryHealthStatusCounts,
+    pub artifact_counts: MemoryHealthArtifactCounts,
+    pub protected_counts: MemoryHealthProtectedCounts,
+    pub oldest_active_at_ms: Option<i64>,
+    pub dirty_awareness_scopes: i64,
 }
 
 /// One consolidation pass over one scope. `scanned` is the candidate window
@@ -4195,6 +4305,237 @@ impl Store {
         .await
     }
 
+    pub async fn memory_cold_after_days(&self) -> Result<i64, StoreError> {
+        self.call(|connection| {
+            let stored: Option<String> = connection
+                .query_row(
+                    "SELECT value FROM app_settings WHERE key='memory_cold_after_days'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(stored
+                .and_then(|value| value.parse::<i64>().ok())
+                .filter(|days| (1..=36_500).contains(days))
+                .unwrap_or(180))
+        })
+        .await
+    }
+
+    pub async fn set_memory_cold_after_days(&self, days: i64) -> Result<(), StoreError> {
+        if !(1..=36_500).contains(&days) {
+            return Err(StoreError(
+                "Memory cold age must be between 1 and 36500 days.".into(),
+            ));
+        }
+        self.call(move |connection| {
+            connection.execute(
+                "INSERT INTO app_settings(key,value) VALUES('memory_cold_after_days',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [days.to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Marks one bounded batch of stale, unprotected rows cold. Each pass has
+    /// an audit row; all candidate writes commit or roll back together.
+    pub async fn mark_cold_candidates(
+        &self,
+        now: i64,
+        limit: usize,
+    ) -> Result<ColdMaintenanceOutcome, StoreError> {
+        let limit = limit.clamp(1, MEMORY_MAINTENANCE_MAX_SCAN);
+        self.call(move |connection| {
+            let run_id = Uuid::new_v4().to_string();
+            let started_at_ms = now_ms();
+            connection.execute(
+                "INSERT INTO memory_maintenance_runs(id,kind,scope_key,folder_id,started_at_ms,created_at_ms) VALUES(?1,'cold','global',NULL,?2,?2)",
+                params![run_id, started_at_ms],
+            )?;
+            let started = Instant::now();
+            let mut outcome = ColdMaintenanceOutcome {
+                run_id: run_id.clone(),
+                ..Default::default()
+            };
+            let result = (|| -> Result<(), StoreError> {
+                let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let stored: Option<String> = transaction
+                    .query_row(
+                        "SELECT value FROM app_settings WHERE key='memory_cold_after_days'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let days = stored
+                    .and_then(|value| value.parse::<i64>().ok())
+                    .filter(|days| (1..=36_500).contains(days))
+                    .unwrap_or(180);
+                let cutoff = now.saturating_sub(days.saturating_mul(86_400_000));
+                let scan_limit = limit as i64;
+                let mut candidates: Vec<(i64, u8, String)> = Vec::new();
+                {
+                    let mut statement = transaction.prepare(
+                        "SELECT m.id,COALESCE(m.last_cited_at_ms,m.updated_at_ms) FROM memories m
+                         WHERE m.status='active' AND m.cold_at_ms IS NULL AND m.pinned=0 AND m.kind!='profile'
+                           AND m.user_edited=0 AND m.sensitivity='normal'
+                           AND (m.last_cited_at_ms<?1 OR (m.last_cited_at_ms IS NULL AND m.updated_at_ms<?1))
+                           AND NOT EXISTS(SELECT 1 FROM memories predecessor WHERE predecessor.superseded_by=m.id AND predecessor.status='superseded')
+                         ORDER BY COALESCE(m.last_cited_at_ms,m.updated_at_ms),m.id LIMIT ?2",
+                    )?;
+                    candidates.extend(statement.query_map(params![cutoff,scan_limit],|row|Ok((row.get(1)?,0,row.get(0)?)))?.collect::<Result<Vec<_>,_>>()?);
+                }
+                {
+                    let mut statement = transaction.prepare(
+                        "SELECT id,ended_at_ms FROM memory_episodes WHERE cold_at_ms IS NULL AND ended_at_ms<?1 ORDER BY ended_at_ms,id LIMIT ?2",
+                    )?;
+                    candidates.extend(statement.query_map(params![cutoff,scan_limit],|row|Ok((row.get(1)?,1,row.get(0)?)))?.collect::<Result<Vec<_>,_>>()?);
+                }
+                {
+                    let mut statement = transaction.prepare(
+                        "SELECT id,updated_at_ms FROM memory_summary_nodes WHERE level=1 AND cold_at_ms IS NULL AND updated_at_ms<?1 ORDER BY updated_at_ms,id LIMIT ?2",
+                    )?;
+                    candidates.extend(statement.query_map(params![cutoff,scan_limit],|row|Ok((row.get(1)?,2,row.get(0)?)))?.collect::<Result<Vec<_>,_>>()?);
+                }
+                candidates.sort_by(|left,right|left.0.cmp(&right.0).then_with(||left.1.cmp(&right.1)).then_with(||left.2.cmp(&right.2)));
+                outcome.scanned = candidates.len();
+                let mut marked = 0;
+                for (_, kind, id) in candidates.into_iter().take(limit) {
+                    if started.elapsed() >= MEMORY_MAINTENANCE_TIMEOUT {
+                        break;
+                    }
+                    let changed = match kind {
+                        0 => transaction.execute(
+                            "UPDATE memories SET cold_at_ms=?2 WHERE id=?1 AND status='active' AND cold_at_ms IS NULL AND pinned=0 AND kind!='profile' AND user_edited=0 AND sensitivity='normal' AND (last_cited_at_ms<?3 OR (last_cited_at_ms IS NULL AND updated_at_ms<?3)) AND NOT EXISTS(SELECT 1 FROM memories predecessor WHERE predecessor.superseded_by=memories.id AND predecessor.status='superseded')",
+                            params![id,now,cutoff],
+                        )?,
+                        1 => transaction.execute(
+                            "UPDATE memory_episodes SET cold_at_ms=?2 WHERE id=?1 AND cold_at_ms IS NULL AND ended_at_ms<?3",
+                            params![id,now,cutoff],
+                        )?,
+                        _ => transaction.execute(
+                            "UPDATE memory_summary_nodes SET cold_at_ms=?2 WHERE id=?1 AND level=1 AND cold_at_ms IS NULL AND updated_at_ms<?3",
+                            params![id,now,cutoff],
+                        )?,
+                    };
+                    marked += changed;
+                }
+                transaction.commit()?;
+                outcome.cold_marked = marked;
+                Ok(())
+            })();
+            if result.is_err() {
+                outcome.cold_marked = 0;
+            }
+            outcome.elapsed_ms = started.elapsed().as_millis();
+            let error = result.as_ref().err().map(|error| error.0.chars().take(300).collect::<String>());
+            connection.execute(
+                "UPDATE memory_maintenance_runs SET finished_at_ms=?2,scanned=?3,changed=?4,cold_marked=?4,error=?5 WHERE id=?1",
+                params![run_id,now_ms(),outcome.scanned as i64,outcome.cold_marked as i64,error],
+            )?;
+            result?;
+            Ok(outcome)
+        })
+        .await
+    }
+
+    /// Returns indexed health totals for one owner-selected global or project scope.
+    pub async fn memory_health(
+        &self,
+        scope: String,
+        folder_id: Option<String>,
+    ) -> Result<MemoryHealth, StoreError> {
+        match scope.as_str() {
+            "global" if folder_id.is_none() => {}
+            "project"
+                if folder_id
+                    .as_deref()
+                    .is_some_and(|folder| !folder.is_empty()) => {}
+            _ => return Err(StoreError("Invalid memory health scope.".into())),
+        }
+        self.call(move |connection| {
+            if scope == "project" {
+                let exists: bool = connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM folders WHERE id=?1)",
+                    params![folder_id],
+                    |row| row.get(0),
+                )?;
+                if !exists {
+                    return Err(StoreError(PROJECT_DELETED.into()));
+                }
+            }
+            let (fact_items, fact_active, superseded_items, quarantined_items, fact_cold, fact_protected, fact_oldest): (i64,i64,i64,i64,i64,i64,Option<i64>) = connection.query_row(
+                "SELECT count(*),COALESCE(sum(status='active'),0),COALESCE(sum(status='superseded'),0),COALESCE(sum(status='quarantined'),0),COALESCE(sum(status='active' AND cold_at_ms IS NOT NULL),0),COALESCE(sum(status='active' AND (pinned=1 OR kind='profile' OR user_edited=1 OR sensitivity='sensitive')),0),min(COALESCE(last_cited_at_ms,updated_at_ms)) FROM memories WHERE scope=?1 AND folder_id IS ?2",
+                params![scope,folder_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?)),
+            )?;
+            let (episode_items, episode_cold, episode_oldest): (i64,i64,Option<i64>) = connection.query_row(
+                "SELECT count(*),COALESCE(sum(cold_at_ms IS NOT NULL),0),min(ended_at_ms) FROM memory_episodes WHERE scope=?1 AND folder_id IS ?2",
+                params![scope,folder_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+            )?;
+            let (summary_items, summary_cold, summary_protected, summary_oldest): (i64,i64,i64,Option<i64>) = connection.query_row(
+                "SELECT count(*),COALESCE(sum(cold_at_ms IS NOT NULL),0),COALESCE(sum(scope='project' OR level!=1),0),min(updated_at_ms) FROM memory_summary_nodes WHERE scope=?1 AND folder_id IS ?2",
+                params![scope,folder_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+            )?;
+            let protected_counts = connection.query_row(
+                "SELECT COALESCE(sum(pinned=1),0),COALESCE(sum(kind='profile'),0),COALESCE(sum(user_edited=1),0) FROM memories WHERE scope=?1 AND folder_id IS ?2",
+                params![&scope, &folder_id],
+                |row| Ok(MemoryHealthProtectedCounts {
+                    pinned: row.get(0)?,
+                    profile: row.get(1)?,
+                    user_edited: row.get(2)?,
+                }),
+            )?;
+            let oldest_active_fact: Option<i64> = connection.query_row(
+                "SELECT min(COALESCE(last_cited_at_ms,updated_at_ms)) FROM memories WHERE scope=?1 AND folder_id IS ?2 AND status='active'",
+                params![&scope, &folder_id],
+                |row| row.get(0),
+            )?;
+            let oldest_active_at_ms = [oldest_active_fact, episode_oldest, summary_oldest]
+                .into_iter()
+                .flatten()
+                .min();
+            let scope_key = if scope == "global" { "global".to_owned() } else { format!("project:{}",folder_id.as_deref().unwrap_or_default()) };
+            let dirty_awareness_scopes: i64 = connection.query_row(
+                "SELECT count(*) FROM memory_awareness_state WHERE scope_key=?1 AND facets_dirty=1",
+                [&scope_key],
+                |row| row.get(0),
+            )?;
+            let last_maintenance = connection.query_row(
+                "SELECT id,kind,scope_key,folder_id,started_at_ms,finished_at_ms,scanned,changed,cold_marked,warmed,error,created_at_ms FROM memory_maintenance_runs WHERE (scope_key=?1 AND folder_id IS ?2) ORDER BY started_at_ms DESC,id LIMIT 1",
+                params![scope_key,folder_id],|row|Ok(MemoryMaintenanceRun{id:row.get(0)?,kind:row.get(1)?,scope_key:row.get(2)?,folder_id:row.get(3)?,started_at_ms:row.get(4)?,finished_at_ms:row.get(5)?,scanned:row.get(6)?,changed:row.get(7)?,cold_marked:row.get(8)?,warmed:row.get(9)?,error:row.get(10)?,created_at_ms:row.get(11)?}),
+            ).optional()?;
+            let oldest_at_ms = [fact_oldest,episode_oldest,summary_oldest].into_iter().flatten().min();
+            Ok(MemoryHealth {
+                scope,
+                folder_id,
+                fact_items,
+                episode_items,
+                summary_items,
+                active_items: fact_active + episode_items + summary_items,
+                superseded_items,
+                quarantined_items,
+                protected_items: fact_protected + summary_protected,
+                cold_items: fact_cold + episode_cold + summary_cold,
+                oldest_at_ms,
+                last_maintenance,
+                status_counts: MemoryHealthStatusCounts {
+                    active: fact_active + episode_items + summary_items,
+                    cold: fact_cold + episode_cold + summary_cold,
+                    superseded: superseded_items,
+                    quarantined: quarantined_items,
+                },
+                artifact_counts: MemoryHealthArtifactCounts {
+                    facts: fact_items,
+                    episodes: episode_items,
+                    summaries: summary_items,
+                },
+                protected_counts,
+                oldest_active_at_ms,
+                dirty_awareness_scopes,
+            })
+        }).await
+    }
+
     pub async fn list_memories(&self, query: MemoryQuery) -> Result<Vec<MemoryItem>, StoreError> {
         if query.q.as_ref().is_some_and(|value| value.len() > 512) {
             return Err(StoreError("Memory query must be at most 512 bytes.".into()));
@@ -4222,19 +4563,20 @@ impl Store {
         let folder_id = query.folder_id;
         let status = query.status;
         let pinned = query.pinned.map(i64::from);
+        let cold = query.cold.map(i64::from);
         self.call(move |connection| {
             let ids = if let Some(fts) = fts {
-                let mut statement = connection.prepare("SELECT m.id FROM memory_fts f JOIN memories m ON m.id=f.memory_id WHERE memory_fts MATCH ?1 AND (?2 IS NULL OR m.scope=?2) AND (?3 IS NULL OR m.folder_id=?3) AND (?4 IS NULL OR m.status=?4) AND (?5 IS NULL OR m.pinned=?5) ORDER BY m.pinned DESC, m.importance DESC, bm25(memory_fts), m.updated_at_ms DESC LIMIT ?6 OFFSET ?7")?;
+                let mut statement = connection.prepare("SELECT m.id FROM memory_fts f JOIN memories m ON m.id=f.memory_id WHERE memory_fts MATCH ?1 AND (?2 IS NULL OR m.scope=?2) AND (?3 IS NULL OR m.folder_id=?3) AND (?4 IS NULL OR ?4='all' OR (?4='cold' AND m.status='active' AND m.cold_at_ms IS NOT NULL) OR (?4!='cold' AND ?4!='all' AND m.status=?4)) AND (?5 IS NULL OR m.pinned=?5) AND (?8 IS NULL OR (?8=1 AND m.cold_at_ms IS NOT NULL) OR (?8=0 AND m.cold_at_ms IS NULL)) ORDER BY m.pinned DESC, m.importance DESC, bm25(memory_fts), m.updated_at_ms DESC LIMIT ?6 OFFSET ?7")?;
                 statement
                     .query_map(
-                        params![fts, scope, folder_id, status, pinned, limit, offset],
+                        params![fts, scope, folder_id, status, pinned, limit, offset, cold],
                         |row| row.get::<_, String>(0),
                     )?
                     .collect::<Result<Vec<_>, _>>()?
             } else {
-                let mut statement = connection.prepare("SELECT m.id FROM memories m WHERE (?1 IS NULL OR m.scope=?1) AND (?2 IS NULL OR m.folder_id=?2) AND (?3 IS NULL OR m.status=?3) AND (?4 IS NULL OR m.pinned=?4) ORDER BY m.pinned DESC, m.importance DESC, m.updated_at_ms DESC, m.id LIMIT ?5 OFFSET ?6")?;
+                let mut statement = connection.prepare("SELECT m.id FROM memories m WHERE (?1 IS NULL OR m.scope=?1) AND (?2 IS NULL OR m.folder_id=?2) AND (?3 IS NULL OR ?3='all' OR (?3='cold' AND m.status='active' AND m.cold_at_ms IS NOT NULL) OR (?3!='cold' AND ?3!='all' AND m.status=?3)) AND (?4 IS NULL OR m.pinned=?4) AND (?7 IS NULL OR (?7=1 AND m.cold_at_ms IS NOT NULL) OR (?7=0 AND m.cold_at_ms IS NULL)) ORDER BY m.pinned DESC, m.importance DESC, m.updated_at_ms DESC, m.id LIMIT ?5 OFFSET ?6")?;
                 statement
-                    .query_map(params![scope, folder_id, status, pinned, limit, offset], |row| {
+                    .query_map(params![scope, folder_id, status, pinned, limit, offset, cold], |row| {
                         row.get::<_, String>(0)
                     })?
                     .collect::<Result<Vec<_>, _>>()?
@@ -4250,6 +4592,25 @@ impl Store {
     }
 
     pub async fn create_memory(&self, input: NewMemory) -> Result<MemoryItem, StoreError> {
+        self.create_memory_with_optional_id(input, None).await
+    }
+
+    /// Inserts a validated evaluation fixture with a caller-stable id. Hidden
+    /// from normal API documentation; production callers should use create_memory.
+    #[doc(hidden)]
+    pub async fn create_memory_with_id_for_evaluation(
+        &self,
+        id: String,
+        input: NewMemory,
+    ) -> Result<MemoryItem, StoreError> {
+        self.create_memory_with_optional_id(input, Some(id)).await
+    }
+
+    async fn create_memory_with_optional_id(
+        &self,
+        input: NewMemory,
+        id_override: Option<String>,
+    ) -> Result<MemoryItem, StoreError> {
         validate_new_memory(&input)?;
         let scope = input.scope;
         let folder_id = input.folder_id.filter(|value| !value.trim().is_empty());
@@ -4297,7 +4658,11 @@ impl Store {
                     return Err(StoreError("The memory project was not found.".into()));
                 }
             }
-            let id = Uuid::new_v4().to_string();
+            let id = id_override.unwrap_or_else(|| Uuid::new_v4().to_string());
+            if id.trim().is_empty() || id.len() > 128 {
+                return Err(StoreError("Evaluation memory id is invalid.".into()));
+            }
+            let now = now_ms();
             transaction.execute("INSERT INTO memories(id,scope,folder_id,kind,title,content,retrieval_keys,confidence,importance,sensitivity,pinned,origin,status,valid_from_ms,valid_to_ms,superseded_by,source_conversation_id,source_message_id,source_run_id,source_label,source_excerpt,created_at_ms,updated_at_ms,last_used_at_ms,use_count,user_edited,content_hash,evidence_role) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'active',?13,NULL,NULL,?14,?15,?16,?17,?18,?13,?13,NULL,0,0,?19,?20)", params![id, scope, folder_id, kind, title, content, retrieval_keys, confidence, importance, sensitivity, i64::from(pinned), origin, now, source_conversation_id, source_message_id, source_run_id, source_label, source_excerpt, content_hash, evidence_role])?;
             insert_memory_entities(&transaction, &id, &entities)?;
             let item = load_memory_tx(&transaction, &id)?
@@ -4306,6 +4671,113 @@ impl Store {
             Ok(item)
         })
         .await
+    }
+
+    /// Owner-controlled cold/warm action for prefixed unified artifact ids.
+    /// `mem:` delegates to the existing fact patch path; episodes and summaries
+    /// update only their reversible cold timestamp. Fact restore stays on the
+    /// existing `update_memory` path so protected-successor semantics are unchanged.
+    pub async fn set_memory_cold_state(
+        &self,
+        id: String,
+        cold: bool,
+    ) -> Result<Option<MemoryUnifiedRecord>, StoreError> {
+        let (prefix, raw) = id
+            .split_once(':')
+            .ok_or_else(|| StoreError("Memory cold actions require a prefixed id.".into()))?;
+        if raw.is_empty() {
+            return Err(StoreError("Memory id is invalid.".into()));
+        }
+        let raw = raw.to_owned();
+        match prefix {
+            "mem" => {
+                let item = self
+                    .update_memory(
+                        raw.to_owned(),
+                        MemoryPatch {
+                            cold: Some(cold),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                Ok(item.map(|item| MemoryUnifiedRecord::Fact(Box::new(item))))
+            }
+            "episode" => {
+                self.call(move |connection| {
+                    let transaction = connection
+                        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    let cold_at_ms = cold.then(now_ms);
+                    if transaction.execute(
+                        "UPDATE memory_episodes SET cold_at_ms=?2 WHERE id=?1",
+                        params![raw, cold_at_ms],
+                    )? == 0
+                    {
+                        transaction.commit()?;
+                        return Ok(None);
+                    }
+                    let episode = transaction.query_row(
+                        "SELECT id,agent_id,scope,folder_id,conversation_id,group_id,title,summary,source,started_at_ms,ended_at_ms,through_message_id,created_at_ms,cold_at_ms FROM memory_episodes WHERE id=?1",
+                        [&raw],
+                        |row| Ok(AgentMemoryEpisode {
+                            id: row.get(0)?,
+                            agent_id: row.get(1)?,
+                            scope: row.get(2)?,
+                            folder_id: row.get(3)?,
+                            conversation_id: row.get(4)?,
+                            group_id: row.get(5)?,
+                            title: row.get(6)?,
+                            summary: row.get(7)?,
+                            source: row.get(8)?,
+                            started_at_ms: row.get(9)?,
+                            ended_at_ms: row.get(10)?,
+                            through_message_id: row.get(11)?,
+                            created_at_ms: row.get(12)?,
+                            cold_at_ms: row.get(13)?,
+                        }),
+                    )?;
+                    transaction.commit()?;
+                    Ok(Some(MemoryUnifiedRecord::Episode(episode)))
+                })
+                .await
+            }
+            "summary" => {
+                self.call(move |connection| {
+                    let transaction = connection
+                        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    let cold_at_ms = cold.then(now_ms);
+                    if transaction.execute(
+                        "UPDATE memory_summary_nodes SET cold_at_ms=?2 WHERE id=?1",
+                        params![raw, cold_at_ms],
+                    )? == 0
+                    {
+                        transaction.commit()?;
+                        return Ok(None);
+                    }
+                    let summary = transaction.query_row(
+                        "SELECT id,agent_id,scope,folder_id,parent_id,level,title,summary,through_message_id,version,updated_at_ms,cold_at_ms FROM memory_summary_nodes WHERE id=?1",
+                        [&raw],
+                        |row| Ok(AgentMemorySummaryNode {
+                            id: row.get(0)?,
+                            agent_id: row.get(1)?,
+                            scope: row.get(2)?,
+                            folder_id: row.get(3)?,
+                            parent_id: row.get(4)?,
+                            level: row.get(5)?,
+                            title: row.get(6)?,
+                            summary: row.get(7)?,
+                            through_message_id: row.get(8)?,
+                            version: row.get(9)?,
+                            updated_at_ms: row.get(10)?,
+                            cold_at_ms: row.get(11)?,
+                        }),
+                    )?;
+                    transaction.commit()?;
+                    Ok(Some(MemoryUnifiedRecord::Summary(summary)))
+                })
+                .await
+            }
+            _ => Err(StoreError("Unsupported memory artifact id prefix.".into())),
+        }
     }
 
     pub async fn update_memory(
@@ -4359,6 +4831,58 @@ impl Store {
                 commit_timed(transaction)?;
                 return Ok(None);
             };
+            if patch.restore == Some(true) {
+                if existing.status != "superseded" {
+                    return Err(StoreError("memory_not_superseded".into()));
+                }
+                let now = now_ms();
+                if let Some(successor_id) = existing.superseded_by.as_deref() {
+                    let successor: Option<(String, i64, i64)> = transaction
+                        .query_row(
+                            "SELECT kind,pinned,user_edited FROM memories WHERE id=?1 AND status='active'",
+                            [successor_id],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        )
+                        .optional()?;
+                    if let Some((kind, pinned, user_edited)) = successor {
+                        if pinned != 0 || kind == "profile" || user_edited != 0 {
+                            return Err(StoreError("successor_protected".into()));
+                        }
+                        transaction.execute(
+                            "UPDATE memories SET status='superseded',valid_to_ms=?2,superseded_by=?3,updated_at_ms=?2 WHERE id=?1 AND status='active' AND pinned=0 AND kind!='profile' AND user_edited=0",
+                            params![successor_id, now, id],
+                        )?;
+                    }
+                }
+                transaction.execute(
+                    "UPDATE memories SET status='active',valid_to_ms=NULL,superseded_by=NULL,superseded_reason=NULL,cold_at_ms=NULL,user_edited=1,updated_at_ms=?2 WHERE id=?1 AND status='superseded'",
+                    params![id, now],
+                )?;
+                let item = load_memory_tx(&transaction, &id)?
+                    .ok_or_else(|| StoreError("Stored memory disappeared.".into()))?;
+                transaction.commit()?;
+                return Ok(Some(item));
+            }
+            let content_patch = patch.kind.is_some()
+                || patch.title.is_some()
+                || patch.content.is_some()
+                || patch.retrieval_keys.is_some()
+                || patch.confidence.is_some()
+                || patch.importance.is_some()
+                || patch.sensitivity.is_some()
+                || patch.pinned.is_some()
+                || patch.entities.is_some();
+            if !content_patch && let Some(cold) = patch.cold {
+                let cold_at_ms = cold.then(now_ms);
+                transaction.execute(
+                    "UPDATE memories SET cold_at_ms=?2 WHERE id=?1",
+                    params![id, cold_at_ms],
+                )?;
+                let item = load_memory_tx(&transaction, &id)?
+                    .ok_or_else(|| StoreError("Stored memory disappeared.".into()))?;
+                transaction.commit()?;
+                return Ok(Some(item));
+            }
             let kind = patch.kind.unwrap_or(existing.kind);
             let title = patch
                 .title
@@ -4394,7 +4918,8 @@ impl Store {
                 ));
             }
             let content_hash = memory_content_hash(&title, &content);
-            transaction.execute("UPDATE memories SET kind=?2,title=?3,content=?4,retrieval_keys=?5,confidence=?6,importance=?7,sensitivity=?8,pinned=?9,updated_at_ms=?10,user_edited=1,content_hash=?11,source_conversation_id=COALESCE(?12,source_conversation_id),source_message_id=COALESCE(?13,source_message_id),source_run_id=COALESCE(?14,source_run_id),source_label=COALESCE(?15,source_label),source_excerpt=COALESCE(?16,source_excerpt) WHERE id=?1", params![id, kind, title, content, retrieval_keys, confidence, importance, sensitivity, i64::from(pinned), now_ms(), content_hash, source_conversation_id, source_message_id, source_run_id, source_label, source_excerpt])?;
+            let cold_at_ms = patch.cold.map(|cold| cold.then(now_ms)).unwrap_or(existing.cold_at_ms);
+            transaction.execute("UPDATE memories SET kind=?2,title=?3,content=?4,retrieval_keys=?5,confidence=?6,importance=?7,sensitivity=?8,pinned=?9,updated_at_ms=?10,user_edited=1,content_hash=?11,cold_at_ms=?12,source_conversation_id=COALESCE(?13,source_conversation_id),source_message_id=COALESCE(?14,source_message_id),source_run_id=COALESCE(?15,source_run_id),source_label=COALESCE(?16,source_label),source_excerpt=COALESCE(?17,source_excerpt) WHERE id=?1", params![id, kind, title, content, retrieval_keys, confidence, importance, sensitivity, i64::from(pinned), now_ms(), content_hash, cold_at_ms, source_conversation_id, source_message_id, source_run_id, source_label, source_excerpt])?;
             if let Some(entities) = patch.entities {
                 let entities = normalize_memory_entities(&entities)?;
                 if entities.iter().any(|entity| credential_like(entity)) {
@@ -4525,17 +5050,15 @@ impl Store {
         recent_turns: Vec<String>,
         limit: usize,
     ) -> Result<Vec<MemoryScore>, StoreError> {
-        self.retrieve_memories_with_harness(
+        self.retrieve_memories_with_policy_parts_and_version(
             folder_id,
             inherit_global,
             prompt,
             recent_turns,
             limit,
-            MemoryWeights::default(),
-            MEMORY_UNUSED_RETENTION_DAYS,
-            true,
         )
         .await
+        .map(|(scores, _)| scores)
     }
 
     /// M018 retrieval entry point. The old entry point above keeps the same
@@ -4552,7 +5075,83 @@ impl Store {
         unused_retention_days: i64,
         query_expansion_enabled: bool,
     ) -> Result<Vec<MemoryScore>, StoreError> {
-        let limit = limit.clamp(1, 64);
+        self.retrieve_memories_with_harness_and_version(
+            folder_id,
+            inherit_global,
+            prompt,
+            recent_turns,
+            limit,
+            weights,
+            unused_retention_days,
+            query_expansion_enabled,
+        )
+        .await
+        .map(|(scores, _)| scores)
+    }
+
+    /// Version-aware harness retrieval for bot composition: the caller
+    /// receives the retrieval version that actually produced the scores.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn retrieve_memories_with_harness_and_version(
+        &self,
+        folder_id: Option<String>,
+        inherit_global: bool,
+        prompt: String,
+        recent_turns: Vec<String>,
+        limit: usize,
+        weights: MemoryWeights,
+        unused_retention_days: i64,
+        query_expansion_enabled: bool,
+    ) -> Result<(Vec<MemoryScore>, u32), StoreError> {
+        self.retrieve_memories_with_policy_parts_and_controls(
+            folder_id,
+            inherit_global,
+            prompt,
+            recent_turns,
+            limit.clamp(1, 64),
+            weights,
+            unused_retention_days,
+            query_expansion_enabled,
+        )
+        .await
+    }
+
+    /// Version-aware retrieval entry point for snapshot builders. A failed opt-in v5 query falls back to v4 and reports 4.
+    pub async fn retrieve_memories_with_policy_parts_and_version(
+        &self,
+        folder_id: Option<String>,
+        inherit_global: bool,
+        prompt: String,
+        recent_turns: Vec<String>,
+        limit: usize,
+    ) -> Result<(Vec<MemoryScore>, u32), StoreError> {
+        self.retrieve_memories_with_policy_parts_and_controls(
+            folder_id,
+            inherit_global,
+            prompt,
+            recent_turns,
+            limit.clamp(1, 32),
+            MemoryWeights::default(),
+            MEMORY_UNUSED_RETENTION_DAYS,
+            true,
+        )
+        .await
+    }
+
+    /// Shared retrieval pipeline: opt-in v5 first (falling back to v4 on
+    /// error), then the weighted, time-windowed v4 path.
+    #[allow(clippy::too_many_arguments)]
+    async fn retrieve_memories_with_policy_parts_and_controls(
+        &self,
+        folder_id: Option<String>,
+        inherit_global: bool,
+        prompt: String,
+        recent_turns: Vec<String>,
+        limit: usize,
+        weights: MemoryWeights,
+        unused_retention_days: i64,
+        query_expansion_enabled: bool,
+    ) -> Result<(Vec<MemoryScore>, u32), StoreError> {
         let terms = memory_terms_parts(&prompt, &recent_turns);
         let fts = memory_fts_query_with_expansion(&terms, query_expansion_enabled);
         let temporal =
@@ -4560,6 +5159,24 @@ impl Store {
         let folder_id = folder_id.filter(|value| !value.trim().is_empty());
         let now = now_ms();
         let window = memory_time_window(&prompt, &recent_turns, now);
+        let v5 = self.memory_retrieval_v5_enabled().await.unwrap_or(false);
+        let second_pass = self.memory_second_pass_enabled().await.unwrap_or(true);
+        if v5
+            && let Ok(scores) = self
+                .retrieve_memories_with_policy_v5_at(
+                    folder_id.clone(),
+                    inherit_global,
+                    terms.clone(),
+                    fts.clone(),
+                    temporal,
+                    limit,
+                    now,
+                    second_pass,
+                )
+                .await
+        {
+            return Ok((scores, 5));
+        }
         self.retrieve_memories_with_policy_at(
             folder_id,
             inherit_global,
@@ -4571,6 +5188,89 @@ impl Store {
             weights,
             unused_retention_days.clamp(1, 730),
         )
+        .await
+        .map(|scores| (scores, MEMORY_RETRIEVAL_VERSION))
+    }
+
+
+    /// Explicit v5 retrieval for evaluation and internal callers; errors are returned to the caller.
+    pub async fn retrieve_memories_with_policy_v5(
+        &self,
+        folder_id: Option<String>,
+        inherit_global: bool,
+        query: String,
+        limit: usize,
+    ) -> Result<Vec<MemoryScore>, StoreError> {
+        self.retrieve_memories_with_policy_v5_parts(
+            folder_id,
+            inherit_global,
+            query,
+            Vec::new(),
+            limit,
+        )
+        .await
+    }
+
+    pub async fn retrieve_memories_with_policy_v5_parts(
+        &self,
+        folder_id: Option<String>,
+        inherit_global: bool,
+        prompt: String,
+        recent_turns: Vec<String>,
+        limit: usize,
+    ) -> Result<Vec<MemoryScore>, StoreError> {
+        let terms = memory_terms_parts(&prompt, &recent_turns);
+        let fts = memory_fts_query(&terms);
+        let temporal =
+            is_temporal_query(&prompt) || recent_turns.iter().any(|turn| is_temporal_query(turn));
+        self.retrieve_memories_with_policy_v5_at(
+            folder_id.filter(|value| !value.trim().is_empty()),
+            inherit_global,
+            terms,
+            fts,
+            temporal,
+            limit.clamp(1, 32),
+            now_ms(),
+            self.memory_second_pass_enabled().await.unwrap_or(true),
+        )
+        .await
+    }
+
+    pub async fn memory_retrieval_version(&self) -> Result<u32, StoreError> {
+        Ok(if self.memory_retrieval_v5_enabled().await? {
+            5
+        } else {
+            MEMORY_RETRIEVAL_VERSION
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn retrieve_memories_with_policy_v5_at(
+        &self,
+        folder_id: Option<String>,
+        inherit_global: bool,
+        terms: Vec<String>,
+        fts: Option<String>,
+        temporal: bool,
+        limit: usize,
+        now: i64,
+        second_pass: bool,
+    ) -> Result<Vec<MemoryScore>, StoreError> {
+        self.call(move |connection| {
+            let candidates = collect_memory_candidates_v5(
+                connection,
+                folder_id.as_deref(),
+                inherit_global,
+                &terms,
+                fts.as_deref(),
+                now,
+                temporal,
+                second_pass,
+            )?;
+            let mut scored = score_memory_candidates_v5(candidates, now);
+            scored.truncate(limit);
+            Ok(scored)
+        })
         .await
     }
 
@@ -4818,6 +5518,51 @@ impl Store {
                 }
             }
             Ok(taint)
+        })
+        .await
+    }
+
+    pub async fn set_run_memory_snapshot_and_advance_awareness(
+        &self,
+        run_id: String,
+        snapshot: Option<MemorySnapshot>,
+        cursor_owner: MemoryAwarenessCursorOwner,
+    ) -> Result<bool, StoreError> {
+        let encoded = match snapshot.as_ref() {
+            Some(snapshot) => {
+                let encoded = serde_json::to_string(snapshot)
+                    .map_err(|_| StoreError("Cannot encode memory snapshot.".into()))?;
+                if encoded.len() > 64 * 1024 {
+                    return Err(StoreError(
+                        "Memory snapshot exceeded its size limit.".into(),
+                    ));
+                }
+                Some(encoded)
+            }
+            None => None,
+        };
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let exists = transaction.execute(
+                "UPDATE runs SET memory_snapshot_json=?2 WHERE id=?1",
+                params![run_id, encoded],
+            )? == 1;
+            if exists
+                && let Some(awareness) =
+                    snapshot.as_ref().and_then(|value| value.awareness.as_ref())
+            {
+                for bound in &awareness.upper_bounds {
+                    agent_memory::advance_awareness_cursor(
+                        &transaction,
+                        &cursor_owner,
+                        bound,
+                        now_ms(),
+                    )?;
+                }
+            }
+            transaction.commit()?;
+            Ok(exists)
         })
         .await
     }
@@ -7561,71 +8306,60 @@ impl Store {
         .await
     }
 
-    /// Claim the oldest due wake that can run. The single conditional update is
-    /// the exclusivity guarantee: two ticks cannot claim the same row, and the
-    /// global cap is evaluated in the same transaction.
+    /// Source-compatible single claim. The configured concurrency and fairness
+    /// rules are shared with the atomic batch claim below.
     pub async fn claim_due_bot_wake(
         &self,
         now_ms: i64,
         today: String,
         global_cap: i64,
     ) -> Result<Option<BotWakeRecord>, StoreError> {
+        Ok(self
+            .claim_due_bot_wakes(now_ms, today, global_cap, 1)
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    /// Claim due wakes up to the remaining configured global slots in one
+    /// immediate transaction. Never-served bots precede least-recently-served
+    /// bots; deterministic schedule/creation/id tie breaks keep retries ordinary.
+    pub async fn claim_due_bot_wakes(
+        &self,
+        now_ms: i64,
+        today: String,
+        global_cap: i64,
+        limit: usize,
+    ) -> Result<Vec<BotWakeRecord>, StoreError> {
+        let limit = limit.clamp(1, 8) as i64;
         self.call(move |connection| {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let id: Option<String> = transaction
-                .query_row(
-                    "SELECT w.id FROM bot_wakes w JOIN bots b ON b.id=w.bot_id
-                     WHERE w.state='queued'
-                       AND w.scheduled_for_ms<=?1
-                       AND b.state='active'
-                       AND b.budget_paused=0
-                       AND b.model_connection_id IS NOT NULL
-                       AND trim(b.model_connection_id)<>''
-                       AND b.model_id IS NOT NULL
-                       AND trim(b.model_id)<>''
-                       AND b.daily_token_budget
-                           + CASE WHEN b.temp_budget_until_ms IS NOT NULL
-                                       AND b.temp_budget_until_ms>?1
-                                  THEN b.temp_budget_extra ELSE 0 END
-                           - COALESCE((SELECT u.input_tokens+u.output_tokens
-                                       FROM bot_usage_days u
-                                       WHERE u.bot_id=b.id AND u.day=?2),0) > 0
-                       AND NOT EXISTS (
-                         SELECT 1 FROM runs r
-                         WHERE r.conversation_id=b.conversation_id
-                           AND r.status IN ('queued','streaming'))
-                       AND (SELECT count(*) FROM bot_wakes c
-                            WHERE c.state IN ('claimed','running')) < ?3
-                     ORDER BY w.scheduled_for_ms,w.created_at_ms,w.rowid
-                     LIMIT 1",
-                    params![now_ms, today, global_cap.max(1)],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let Some(id) = id else {
-                commit_timed(transaction)?;
-                return Ok(None);
+            let tx=connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let setting:Option<String>=tx.query_row("SELECT value FROM app_settings WHERE key='bot_wake_concurrency'",[],|r|r.get(0)).optional()?;
+            let configured=setting.and_then(|v|v.parse::<i64>().ok()).filter(|v|(1..=8).contains(v)).unwrap_or(2);
+            let cap=global_cap.max(1).min(configured);
+            let active:i64=tx.query_row("SELECT count(*) FROM bot_wakes WHERE state IN ('claimed','running')",[],|r|r.get(0))?;
+            let free=(cap-active).max(0).min(limit);
+            if free==0 {commit_timed(tx)?;return Ok(Vec::new());}
+            let ids={
+                let mut stmt=tx.prepare("SELECT w.id FROM bot_wakes w JOIN bots b ON b.id=w.bot_id
+                    WHERE w.state='queued' AND w.scheduled_for_ms<=?1 AND b.state='active' AND b.budget_paused=0
+                      AND b.model_connection_id IS NOT NULL AND trim(b.model_connection_id)<>''
+                      AND b.model_id IS NOT NULL AND trim(b.model_id)<>''
+                      AND b.daily_token_budget+CASE WHEN b.temp_budget_until_ms IS NOT NULL AND b.temp_budget_until_ms>?1 THEN b.temp_budget_extra ELSE 0 END
+                        -COALESCE((SELECT u.input_tokens+u.output_tokens FROM bot_usage_days u WHERE u.bot_id=b.id AND u.day=?2),0)>0
+                      AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.conversation_id=b.conversation_id AND r.status IN ('queued','streaming'))
+                    ORDER BY CASE WHEN (SELECT MAX(s.started_at_ms) FROM bot_wakes s WHERE s.bot_id=b.id) IS NULL THEN 0 ELSE 1 END,
+                      (SELECT MAX(s.started_at_ms) FROM bot_wakes s WHERE s.bot_id=b.id),
+                      w.scheduled_for_ms,w.created_at_ms,w.id LIMIT ?3")?;
+                stmt.query_map(params![now_ms,today,free],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?
             };
-            let claimed = transaction.execute(
-                "UPDATE bot_wakes SET state='claimed',claimed_at_ms=?2,
-                    lease_token=lease_token+1,heartbeat_at_ms=?2
-                 WHERE id=?1 AND state='queued'",
-                params![id, now_ms],
-            )?;
-            if claimed != 1 {
-                commit_timed(transaction)?;
-                return Ok(None);
+            let mut claimed=Vec::new();
+            for id in ids {
+                let changed=tx.execute("UPDATE bot_wakes SET state='claimed',claimed_at_ms=?2,lease_token=lease_token+1,heartbeat_at_ms=?2 WHERE id=?1 AND state='queued'",params![id,now_ms])?;
+                if changed==1 {claimed.push(tx.query_row(&format!("SELECT {BOT_WAKE_COLUMNS} FROM bot_wakes WHERE id=?1"),[&id],row_bot_wake)?);}
             }
-            let wake = transaction.query_row(
-                &format!("SELECT {BOT_WAKE_COLUMNS} FROM bot_wakes WHERE id=?1"),
-                [&id],
-                row_bot_wake,
-            )?;
-            commit_timed(transaction)?;
-            Ok(Some(wake))
-        })
-        .await
+            commit_timed(tx)?;Ok(claimed)
+        }).await
     }
 
     /// Skip due wakes whose bot has no model binding, so they never start a run
@@ -7923,6 +8657,7 @@ impl Store {
     /// not stale. A completed dream moves `last_dream_at_ms` in the same
     /// transaction, so a crash can never leave a completed dream looking unrun
     /// while a failed or cancelled dream leaves the previous value.
+    #[allow(clippy::too_many_arguments)]
     pub async fn finish_bot_wake(
         &self,
         wake_id: String,
@@ -7931,6 +8666,8 @@ impl Store {
         run_id: Option<String>,
         error_code: Option<String>,
         error_message: Option<String>,
+        day_start_ms: i64,
+        day_end_ms: i64,
     ) -> Result<WakeSettlement, StoreError> {
         if !BOT_WAKE_TERMINAL_STATES.contains(&state.as_str()) {
             return Err(StoreError(BOT_WAKE_STATE_INVALID.into()));
@@ -7969,6 +8706,53 @@ impl Store {
                         [&wake_id],
                     )?;
                     let _ = agent_memory::insert_bot_wake_episode(&transaction, &wake_id, now)?;
+                }
+                materialize_wake_plan(&transaction, &wake_id)?;
+                if state == "failed"
+                    && continuity::is_transient_wake_failure(error_code.as_deref(), error_message.as_deref())
+                {
+                    let failed:Option<(String,String,String,i64)>=transaction.query_row(
+                        "SELECT bot_id,trigger,COALESCE(error_message,''),attempt FROM bot_wakes WHERE id=?1",
+                        [&wake_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+                    if let Some((bot_id,trigger,original,attempt))=failed.filter(|(_,_,_,attempt)|*attempt<i64::from(continuity::BOT_WAKE_MAX_RETRIES)) {
+                        let has_open:bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM bot_wakes WHERE bot_id=?1 AND state IN ('queued','claimed','running'))",[&bot_id],|r|r.get(0))?;
+                        let ready:bool=transaction.query_row(
+                            "SELECT b.state='active' AND b.budget_paused=0 AND b.retired_at_ms IS NULL
+                               AND b.model_connection_id IS NOT NULL AND trim(b.model_connection_id)<>''
+                               AND b.model_id IS NOT NULL AND trim(b.model_id)<>''
+                               AND b.daily_token_budget+CASE WHEN b.temp_budget_until_ms IS NOT NULL AND b.temp_budget_until_ms>?2 THEN b.temp_budget_extra ELSE 0 END
+                                 -COALESCE((SELECT u.input_tokens+u.output_tokens FROM bot_usage_days u WHERE u.bot_id=b.id AND u.day=strftime('%Y-%m-%d',?2/1000,'unixepoch')),0)>0
+                             FROM bots b WHERE b.id=?1",
+                            params![bot_id,now],|r|r.get(0))?;
+                        let (cap, created_today): (i64, i64) = if day_end_ms > day_start_ms {
+                            transaction.query_row(
+                                "SELECT b.wake_cap_per_day,
+                                        (SELECT count(*) FROM bot_wakes w
+                                         WHERE w.bot_id=b.id AND w.created_at_ms>=?2 AND w.created_at_ms<?3)
+                                 FROM bots b WHERE b.id=?1",
+                                params![bot_id, day_start_ms, day_end_ms],
+                                |row| Ok((row.get(0)?, row.get(1)?)),
+                            )?
+                        } else {
+                            (0, 0)
+                        };
+                        let cap_reached = day_end_ms <= day_start_ms || created_today >= cap;
+                        if !has_open && ready && !cap_reached {
+                            let next_attempt=(attempt+1) as u32;
+                            let code=error_code.as_deref().unwrap_or("transient_failure");
+                            let reason=continuity::retry_reason(next_attempt,code,&original);
+                            transaction.execute(
+                                "INSERT INTO bot_wakes(id,bot_id,trigger,reason,state,scheduled_for_ms,created_at_ms,retry_of,attempt)
+                                 VALUES(?1,?2,?3,?4,'queued',?5,?6,?7,?8)",
+                                params![Uuid::new_v4().to_string(),bot_id,trigger,reason,now.saturating_add(continuity::retry_delay_ms(next_attempt)),now,wake_id,next_attempt],
+                            )?;
+                        } else if !has_open && ready {
+                            transaction.execute(
+                                "UPDATE bot_wakes SET error_message=COALESCE(error_message,'') || ?2 WHERE id=?1",
+                                params![wake_id, " The bot's daily wake cap was reached, so no retry was scheduled."],
+                            )?;
+                        }
+                    }
                 }
                 if state == "completed" {
                     transaction.execute(
@@ -9045,110 +9829,20 @@ impl Store {
             ));
         }
         self.call(move |connection| {
-            let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let existing = transaction
-                .query_row(
-                    "SELECT conversation_id,branch_id,through_message_id,summary,version,updated_at_ms,previous_summary,previous_updated_at_ms,rejected_updates,(SELECT page_id FROM conversations WHERE id=conversation_summaries.conversation_id) FROM conversation_summaries WHERE conversation_id=?1 AND branch_id=?2",
-                    params![conversation_id, branch_id],
-                    row_conversation_summary,
-                )
-                .optional()?;
-            if let Some(existing) = existing {
-                // Bots M021: a row with a watermark belongs to the compaction.
-                // The seed may not replace it, so the compaction's commitment
-                // handoff survives an extraction. The rule is decided before
-                // the cadence rule, so a claimed branch always reports the
-                // skip it made.
-                if writer == SummaryWriter::Seed && existing.through_message_id.is_some() {
-                    commit_timed(transaction)?;
-                    return Ok(SummaryUpdate::Claimed);
-                }
-                if produced_memories == 0 && new_messages < 6 {
-                    commit_timed(transaction)?;
-                    return Ok(SummaryUpdate::Skipped);
-                }
-                let (scope, folder_id) =
-                    conversation_summary_memory_scope(&transaction, &conversation_id)?;
-                let dropped = dropped_known_summary_tokens(
-                    &transaction,
-                    existing.summary.as_str(),
-                    summary.as_str(),
-                    &scope,
-                    folder_id.as_deref(),
-                )?;
-                // Match the read-only preflight: two or more dropped grounded
-                // tokens refuse the replacement.
-                if dropped.len() >= 2 {
-                    transaction.execute(
-                        "UPDATE conversation_summaries SET rejected_updates=rejected_updates+1 WHERE conversation_id=?1 AND branch_id=?2",
-                        params![conversation_id, branch_id],
-                    )?;
-                    commit_timed(transaction)?;
-                    return Ok(SummaryUpdate::Rejected { tokens: dropped });
-                }
-                let now = now_ms();
-                // Bots M020: the compaction moves the boundary it archives and
-                // rotates the current text into the history slot. The seed
-                // installs text on an unclaimed row only: it never touches the
-                // watermark and it never writes the compaction's history slot.
-                let watermark = match writer {
-                    SummaryWriter::Compaction => through_message_id
-                        .clone()
-                        .or_else(|| existing.through_message_id.clone()),
-                    SummaryWriter::Seed => None,
-                };
-                match writer {
-                    SummaryWriter::Compaction => {
-                        transaction.execute(
-                            "UPDATE conversation_summaries SET previous_summary=summary,previous_updated_at_ms=updated_at_ms,through_message_id=?3,summary=?4,version=version+1,updated_at_ms=?5 WHERE conversation_id=?1 AND branch_id=?2",
-                            params![conversation_id, branch_id, watermark, summary, now],
-                        )?;
-                    }
-                    SummaryWriter::Seed => {
-                        transaction.execute(
-                            "UPDATE conversation_summaries SET summary=?3,version=version+1,updated_at_ms=?4 WHERE conversation_id=?1 AND branch_id=?2",
-                            params![conversation_id, branch_id, summary, now],
-                        )?;
-                    }
-                }
-            } else {
-                let now = now_ms();
-                // Bots M020: only the archiving writer may claim the boundary,
-                // so a seed installs the row without a watermark.
-                let watermark = match writer {
-                    SummaryWriter::Compaction => through_message_id.clone(),
-                    SummaryWriter::Seed => None,
-                };
-                transaction.execute(
-                    "INSERT INTO conversation_summaries(conversation_id,branch_id,through_message_id,summary,version,updated_at_ms) VALUES(?1,?2,?3,?4,1,?5)",
-                    params![conversation_id, branch_id, watermark, summary, now],
-                )?;
-            }
-            // Bots M016: the closed prefix commits with the summary. A
-            // refusal above returned before this point, so a rejected summary
-            // never closes a prefix.
-            if writer == SummaryWriter::Compaction
-                && let Some(through) = through_message_id.as_deref()
-            {
-                Self::archive_prefix(
-                    &transaction,
-                    &conversation_id,
-                    &branch_id,
-                    through,
-                    now_ms(),
-                )?;
-            }
-            let record = transaction.query_row(
-                "SELECT conversation_id,branch_id,through_message_id,summary,version,updated_at_ms,previous_summary,previous_updated_at_ms,rejected_updates,(SELECT page_id FROM conversations WHERE id=conversation_summaries.conversation_id) FROM conversation_summaries WHERE conversation_id=?1 AND branch_id=?2",
-                params![conversation_id, branch_id],
-                row_conversation_summary,
-            )?;
-            agent_memory::upsert_conversation_node(
-                &transaction, &conversation_id, &branch_id, record.through_message_id.as_deref(),
-                "Conversation summary", &record.summary, record.updated_at_ms,
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let update = apply_conversation_summary_tx(
+                &transaction,
+                &conversation_id,
+                &branch_id,
+                through_message_id.as_deref(),
+                &summary,
+                produced_memories,
+                new_messages,
+                writer,
             )?;
             commit_timed(transaction)?;
-            Ok(SummaryUpdate::Written(record))
+            Ok(update)
         })
         .await
     }
@@ -9489,6 +10183,139 @@ impl Store {
         })
         .await
     }
+
+    /// Applies the same drift-checked rolling summary and records one immutable
+    /// level-one summary node for this exact compacted message span. The
+    /// archiving writer closes the prefix and moves the watermark in the same
+    /// transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apply_compaction_summary(
+        &self,
+        conversation_id: String,
+        branch_id: String,
+        through_message_id: String,
+        summary: String,
+        message_count: i64,
+        extraction_job_id: Option<String>,
+        extraction_state: String,
+    ) -> Result<SummaryUpdate<ConversationSummaryRecord>, StoreError> {
+        let summary = summary.trim().to_owned();
+        if through_message_id.is_empty()
+            || message_count <= 0
+            || summary.is_empty()
+            || summary.len() > 4096
+            || !matches!(
+                extraction_state.as_str(),
+                "queued" | "done" | "failed" | "unextractable"
+            )
+        {
+            return Err(StoreError("Invalid compaction span.".into()));
+        }
+        self.call(move |connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let owner: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT a.id,COALESCE(a.folder_id,bf.id) FROM agents a LEFT JOIN bots b ON b.id=a.bot_id LEFT JOIN folders bf ON bf.bot_id=b.id
+                     WHERE COALESCE(a.conversation_id,b.conversation_id)=?1 AND a.lifetime='persistent' AND a.state NOT IN ('archived','retired','deleted') AND a.superseded_by IS NULL LIMIT 1",
+                    [&conversation_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((agent_id, folder_id)) = owner else {
+                return Err(StoreError(
+                    "The compaction span has no persistent memory owner.".into(),
+                ));
+            };
+            if let Some(job_id) = extraction_job_id.as_deref() {
+                let covered: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM memory_jobs WHERE id=?1 AND conversation_id=?2 AND branch_id=?3 AND through_message_id=?4)",
+                    params![job_id, conversation_id, branch_id, through_message_id],
+                    |r| r.get(0),
+                )?;
+                if !covered {
+                    return Err(StoreError(
+                        "Extraction job does not cover this compaction span.".into(),
+                    ));
+                }
+            } else if extraction_state != "unextractable" {
+                return Err(StoreError(
+                    "An extraction job is required for this span state.".into(),
+                ));
+            }
+            let update = apply_conversation_summary_tx(
+                &tx,
+                &conversation_id,
+                &branch_id,
+                Some(&through_message_id),
+                &summary,
+                0,
+                message_count as usize,
+                SummaryWriter::Compaction,
+            )?;
+            if !matches!(update, SummaryUpdate::Written(_)) {
+                commit_timed(tx)?;
+                return Ok(update);
+            }
+            let node_id = format!(
+                "summary:span:{agent_id}:{conversation_id}:{branch_id}:{through_message_id}"
+            );
+            let title = "Conversation compaction span";
+            let now = now_ms();
+            tx.execute(
+                "INSERT INTO memory_summary_nodes(id,agent_id,scope,folder_id,parent_id,level,title,summary,through_message_id,version,updated_at_ms) VALUES(?1,?2,'project',?3,NULL,1,?4,?5,?6,1,?7) ON CONFLICT(id) DO NOTHING",
+                params![node_id, agent_id, folder_id, title, summary, through_message_id, now],
+            )?;
+            let existing: (String, String, i64, String, String, Option<String>) = tx.query_row(
+                "SELECT agent_id,folder_id,level,title,summary,through_message_id FROM memory_summary_nodes WHERE id=?1",
+                [&node_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )?;
+            if existing
+                != (
+                    agent_id.clone(),
+                    folder_id.clone(),
+                    1,
+                    title.to_owned(),
+                    summary.clone(),
+                    Some(through_message_id.clone()),
+                )
+            {
+                return Err(StoreError(
+                    "An immutable compaction summary node conflicts with this span.".into(),
+                ));
+            }
+            let span_id = format!(
+                "span:{agent_id}:{conversation_id}:{branch_id}:{through_message_id}"
+            );
+            tx.execute(
+                "INSERT INTO memory_compaction_spans(id,agent_id,conversation_id,branch_id,through_message_id,message_count,summary_node_id,extraction_job_id,extraction_state,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(agent_id,conversation_id,branch_id,through_message_id) DO UPDATE SET extraction_job_id=excluded.extraction_job_id,extraction_state=excluded.extraction_state",
+                params![span_id, agent_id, conversation_id, branch_id, through_message_id, message_count, node_id, extraction_job_id, extraction_state, now],
+            )?;
+            let span: (i64, Option<String>) = tx.query_row(
+                "SELECT message_count,summary_node_id FROM memory_compaction_spans WHERE agent_id=?1 AND conversation_id=?2 AND branch_id=?3 AND through_message_id=?4",
+                params![agent_id, conversation_id, branch_id, through_message_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if span != (message_count, Some(node_id)) {
+                return Err(StoreError(
+                    "An immutable compaction span conflicts with this retry.".into(),
+                ));
+            }
+            commit_timed(tx)?;
+            Ok(update)
+        })
+        .await
+    }
+
     pub async fn project_summary(
         &self,
         folder_id: String,
@@ -10156,10 +10983,21 @@ impl Store {
         }
         let error = bounded_optional(error, 500)?;
         self.call(move |connection| {
-            connection.execute(
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let now = now_ms();
+            let changed = transaction.execute(
                 "UPDATE memory_jobs SET state=?2,last_error=?3,updated_at_ms=?4 WHERE id=?1",
-                params![id, state, error, now_ms()],
+                params![id, state, error, now],
             )?;
+            if changed == 1 && matches!(state.as_str(), "done" | "failed") {
+                transaction.execute(
+                    "UPDATE memory_compaction_spans SET extraction_state=?2
+                     WHERE extraction_job_id=?1 AND extraction_state='queued'",
+                    params![id, state],
+                )?;
+            }
+            transaction.commit()?;
             Ok(())
         })
         .await
@@ -10172,24 +11010,32 @@ impl Store {
     ) -> Result<(), StoreError> {
         let error = bounded_optional(error, 500)?;
         self.call(move |connection| {
-            let attempts: i64 = connection.query_row(
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let attempts: i64 = transaction.query_row(
                 "SELECT attempts FROM memory_jobs WHERE id=?1",
                 [&id],
                 |row| row.get(0),
             )?;
             let now = now_ms();
             if attempts >= 3 {
-                connection.execute(
+                transaction.execute(
                     "UPDATE memory_jobs SET state='failed',last_error=?2,updated_at_ms=?3 WHERE id=?1",
                     params![id, error, now],
                 )?;
+                transaction.execute(
+                    "UPDATE memory_compaction_spans SET extraction_state='failed'
+                     WHERE extraction_job_id=?1 AND extraction_state='queued'",
+                    [&id],
+                )?;
             } else {
                 let backoff = 30_000_i64 << (attempts.max(1) as u32);
-                connection.execute(
+                transaction.execute(
                     "UPDATE memory_jobs SET state='queued',last_error=?2,next_attempt_at_ms=?3,updated_at_ms=?4 WHERE id=?1",
                     params![id, error, now + backoff.min(300_000), now],
                 )?;
             }
+            transaction.commit()?;
             Ok(())
         })
         .await
@@ -10197,11 +11043,20 @@ impl Store {
 
     pub async fn recover_memory_jobs(&self) -> Result<(), StoreError> {
         self.call(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let now = now_ms();
-            connection.execute(
+            transaction.execute(
+                "UPDATE memory_compaction_spans SET extraction_state='failed'
+                 WHERE extraction_state='queued' AND extraction_job_id IN
+                   (SELECT id FROM memory_jobs WHERE state='running' AND attempts>=3)",
+                [],
+            )?;
+            transaction.execute(
                 "UPDATE memory_jobs SET state=CASE WHEN attempts>=3 THEN 'failed' ELSE 'queued' END,next_attempt_at_ms=?1,updated_at_ms=?1 WHERE state='running'",
                 [now],
             )?;
+            transaction.commit()?;
             Ok(())
         })
         .await
@@ -10240,6 +11095,33 @@ impl Store {
         folder_id: Option<String>,
         candidates: Vec<MemoryCandidate>,
     ) -> Result<MemoryApplyOutcome, StoreError> {
+        self.apply_memory_candidates_with_ids(scope, folder_id, candidates, Vec::new())
+            .await
+    }
+
+    /// Applies evaluated fixture candidates with stable ids while retaining the
+    /// exact production validation, dedupe, indexing and supersession path.
+    #[doc(hidden)]
+    pub async fn apply_memory_candidates_with_ids(
+        &self,
+        scope: String,
+        folder_id: Option<String>,
+        candidates: Vec<MemoryCandidate>,
+        ids: Vec<Option<String>>,
+    ) -> Result<MemoryApplyOutcome, StoreError> {
+        if !ids.is_empty() && ids.len() != candidates.len() {
+            return Err(StoreError(
+                "Evaluation candidate id count does not match candidates.".into(),
+            ));
+        }
+        let mut seen_ids = std::collections::BTreeSet::new();
+        for id in ids.iter().flatten() {
+            if id.trim().is_empty() || id.len() > 128 || !seen_ids.insert(id) {
+                return Err(StoreError(
+                    "Evaluation candidate id is invalid or repeated.".into(),
+                ));
+            }
+        }
         if !MEMORY_SCOPES.contains(&scope.as_str())
             || (scope == "global" && folder_id.is_some())
             || (scope == "project" && folder_id.as_deref().is_none_or(str::is_empty))
@@ -10258,7 +11140,9 @@ impl Store {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let now = now_ms();
             let mut outcome = MemoryApplyOutcome::default();
+            let mut ids = ids.into_iter();
             for candidate in candidates {
+                let deterministic_id = ids.next().flatten();
                 let MemoryCandidate {
                     memory: input,
                     supersede_id,
@@ -10316,7 +11200,10 @@ impl Store {
                     outcome.duplicate_noops.push(noop);
                     continue;
                 }
-                let id = Uuid::new_v4().to_string();
+                let id = deterministic_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+                if id.trim().is_empty() || id.len() > 128 {
+                    return Err(StoreError("Evaluation memory id is invalid.".into()));
+                }
                 transaction.execute("INSERT INTO memories(id,scope,folder_id,kind,title,content,retrieval_keys,confidence,importance,sensitivity,pinned,origin,status,valid_from_ms,valid_to_ms,superseded_by,source_conversation_id,source_message_id,source_run_id,source_label,source_excerpt,created_at_ms,updated_at_ms,last_used_at_ms,use_count,user_edited,content_hash,evidence_role) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'active',?13,NULL,NULL,?14,?15,?16,?17,?18,?13,?13,NULL,0,0,?19,?20)", params![id, scope, folder_id, input.kind, title, content, retrieval_keys, input.confidence.unwrap_or(0.8).clamp(0.0,1.0), input.importance.unwrap_or(3).clamp(1,5), input.sensitivity.unwrap_or_else(|| "normal".into()), i64::from(input.pinned.unwrap_or(false)), origin, now, input.source_conversation_id, input.source_message_id, input.source_run_id, input.source_label, input.source_excerpt, content_hash, evidence_role])?;
                 insert_memory_entities(&transaction, &id, &entities)?;
                 // The measured near-duplicate match wins over the model-named id
@@ -10668,52 +11555,71 @@ impl Store {
                     return Err(StoreError(PROJECT_DELETED.into()));
                 }
             }
+            let started_at_ms = now_ms();
+            let scope_key = if scope == "global" { "global".to_owned() } else { format!("project:{}",folder_id.as_deref().unwrap_or_default()) };
+            let run_id = Uuid::new_v4().to_string();
+            connection.execute(
+                "INSERT INTO memory_maintenance_runs(id,kind,scope_key,folder_id,started_at_ms,created_at_ms) VALUES(?1,'consolidation',?2,?3,?4,?4)",
+                params![run_id,scope_key,folder_id,started_at_ms],
+            )?;
             let started = Instant::now();
-            let candidates =
-                load_consolidation_candidates(connection, &scope, folder_id.as_deref(), max_scan)?;
-            let groups = consolidation_groups(&candidates);
-            let mut outcome = ConsolidationOutcome {
-                scanned: candidates.len(),
-                ..Default::default()
-            };
-            for group in groups {
-                if outcome.superseded.len() + group.len() - 1 > max_supersessions {
-                    break;
-                }
-                if started.elapsed() >= timeout {
-                    break;
-                }
-                let canonical = &candidates[group[0]];
-                let transaction =
-                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let canonical_active: bool = transaction.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM memories WHERE id=?1 AND status='active' AND pinned=0 AND kind != 'profile' AND user_edited=0 AND sensitivity='normal')",
-                    [&canonical.id],
-                    |row| row.get(0),
+            let timeout = timeout.min(MEMORY_MAINTENANCE_TIMEOUT);
+            let mut outcome = ConsolidationOutcome::default();
+            let result = (|| -> Result<(), StoreError> {
+                let candidates = load_consolidation_candidates(
+                    connection,
+                    &scope,
+                    folder_id.as_deref(),
+                    max_scan,
                 )?;
-                if !canonical_active {
-                    commit_timed(transaction)?;
-                    continue;
-                }
-                let now = now_ms();
-                let mut committed = 0;
-                for member in &group[1..] {
-                    let id = &candidates[*member].id;
-                    let changed = transaction.execute(
-                        "UPDATE memories SET status='superseded',valid_to_ms=?2,superseded_by=?3,superseded_reason='duplicate',updated_at_ms=?2 WHERE id=?1 AND status='active' AND pinned=0 AND kind != 'profile' AND user_edited=0 AND sensitivity='normal'",
-                        params![id, now, canonical.id],
+                outcome.scanned = candidates.len();
+                let groups = consolidation_groups(&candidates);
+                for group in groups {
+                    if outcome.superseded.len() + group.len() - 1 > max_supersessions {
+                        break;
+                    }
+                    if started.elapsed() >= timeout {
+                        break;
+                    }
+                    let canonical = &candidates[group[0]];
+                    let transaction =
+                        connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    let canonical_active: bool = transaction.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM memories WHERE id=?1 AND status='active' AND pinned=0 AND kind!='profile' AND user_edited=0 AND sensitivity='normal')",
+                        [&canonical.id],
+                        |row| row.get(0),
                     )?;
-                    if changed == 1 {
-                        outcome.superseded.push(id.clone());
-                        committed += 1;
+                    if !canonical_active {
+                        commit_timed(transaction)?;
+                        continue;
+                    }
+                    let now = now_ms();
+                    let mut committed_ids = Vec::new();
+                    for member in &group[1..] {
+                        let id = &candidates[*member].id;
+                        let changed = transaction.execute(
+                            "UPDATE memories SET status='superseded',valid_to_ms=?2,superseded_by=?3,superseded_reason='duplicate',updated_at_ms=?2 WHERE id=?1 AND status='active' AND pinned=0 AND kind!='profile' AND user_edited=0 AND sensitivity='normal'",
+                            params![id, now, canonical.id],
+                        )?;
+                        if changed == 1 {
+                            committed_ids.push(id.clone());
+                        }
+                    }
+                    commit_timed(transaction)?;
+                    if !committed_ids.is_empty() {
+                        outcome.groups += 1;
+                        outcome.superseded.extend(committed_ids);
                     }
                 }
-                commit_timed(transaction)?;
-                if committed > 0 {
-                    outcome.groups += 1;
-                }
-            }
+                Ok(())
+            })();
             outcome.elapsed_ms = started.elapsed().as_millis();
+            let error = result.as_ref().err().map(|error| error.0.chars().take(300).collect::<String>());
+            connection.execute(
+                "UPDATE memory_maintenance_runs SET finished_at_ms=?2,scanned=?3,changed=?4,error=?5 WHERE id=?1",
+                params![run_id,now_ms(),outcome.scanned as i64,outcome.superseded.len() as i64,error],
+            )?;
+            result?;
             Ok(outcome)
         })
         .await
@@ -17891,6 +18797,38 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
             }
             migrated = 71;
         }
+        if migrated == 71 {
+            transaction.execute_batch(include_str!("../migrations/0072_memory_awareness.sql"))?;
+            migrated = 72;
+        }
+        if migrated == 72 {
+            transaction
+                .execute_batch(include_str!("../migrations/0073_memory_retrieval_v5.sql"))?;
+            migrated = 73;
+        }
+        if migrated == 73 {
+            transaction
+                .execute_batch(include_str!("../migrations/0074_memory_unified_index.sql"))?;
+            migrated = 74;
+        }
+        if migrated == 74 {
+            transaction.execute_batch(include_str!("../migrations/0075_memory_lifecycle.sql"))?;
+            migrated = 75;
+        }
+        if migrated == 75 {
+            transaction.execute_batch(include_str!("../migrations/0076_run_tool_evidence.sql"))?;
+            migrated = 76;
+        }
+        if migrated == 76 {
+            transaction.execute_batch(include_str!("../migrations/0077_wake_continuity.sql"))?;
+            migrated = 77;
+        }
+        if migrated == 77 {
+            transaction.execute_batch(include_str!(
+                "../migrations/0078_memory_awareness_upper_index.sql"
+            ))?;
+            migrated = 78;
+        }
         if migrated != SCHEMA_VERSION {
             return Err(StoreError(
                 "No migration path exists for this database schema.".into(),
@@ -18594,6 +19532,45 @@ fn cited_memory_item_ids(text: &str, snapshot: &MemorySnapshot) -> Vec<String> {
     cited
 }
 
+fn apply_memory_injection_update(
+    transaction: &rusqlite::Transaction<'_>,
+    item_id: &str,
+    now: i64,
+    cited: bool,
+    reinforce_all: bool,
+) -> Result<(), StoreError> {
+    if let Some(id) = item_id.strip_prefix("episode:") {
+        if cited || reinforce_all {
+            transaction.execute(
+                "UPDATE memory_episodes SET cold_at_ms=NULL WHERE id=?1",
+                [id],
+            )?;
+        }
+        return Ok(());
+    }
+    if let Some(id) = item_id.strip_prefix("summary:") {
+        if cited || reinforce_all {
+            transaction.execute(
+                "UPDATE memory_summary_nodes SET cold_at_ms=NULL WHERE id=?1",
+                [id],
+            )?;
+        }
+        return Ok(());
+    }
+    let id = item_id.strip_prefix("mem:").unwrap_or(item_id);
+    if cited {
+        transaction.execute("UPDATE memories SET last_used_at_ms=?2,use_count=use_count+1,injection_count=injection_count+1,citation_count=citation_count+1,last_cited_at_ms=?2,cold_at_ms=NULL WHERE id=?1", params![id, now])?;
+    } else if reinforce_all {
+        transaction.execute("UPDATE memories SET last_used_at_ms=?2,use_count=use_count+1,injection_count=injection_count+1 WHERE id=?1", params![id, now])?;
+    } else {
+        transaction.execute(
+            "UPDATE memories SET last_used_at_ms=?2,injection_count=injection_count+1 WHERE id=?1",
+            params![id, now],
+        )?;
+    }
+    Ok(())
+}
+
 /// Push one message part unless the message already carries it.
 ///
 /// The identity of a part is its attachment, its artifact row or its result
@@ -18705,18 +19682,9 @@ fn commit_assistant_message(
         // cites nothing. `last_used_at_ms` records exposure either way.
         let cited = cited_memory_item_ids(content, &snapshot);
         let reinforce_all = cited.is_empty();
-        for item_id in snapshot.item_ids.iter().take(64) {
-            if reinforce_all || cited.iter().any(|id| id == item_id) {
-                transaction.execute(
-                    "UPDATE memories SET last_used_at_ms=?2,use_count=use_count+1 WHERE id=?1",
-                    params![item_id, now],
-                )?;
-            } else {
-                transaction.execute(
-                    "UPDATE memories SET last_used_at_ms=?2 WHERE id=?1",
-                    params![item_id, now],
-                )?;
-            }
+        for item_id in &snapshot.item_ids {
+            let is_cited = cited.iter().any(|id| id == item_id);
+            apply_memory_injection_update(transaction, item_id, now, is_cited, reinforce_all)?;
         }
     }
     if let Some(work) = work_trace_part(transaction, run_id, reasoning, run_started_at, now)? {
@@ -19499,6 +20467,116 @@ fn conversation_summary_memory_scope(
 /// Tokens the replacement drops that are both present in the previous summary
 /// and still grounded in an active memory of the same scope. Deterministic
 /// ordering keeps diagnostics and tests stable.
+/// Drift-guarded rolling summary writer shared by the seed, archiving and
+/// compaction entry points. The caller owns the transaction and commits.
+#[allow(clippy::too_many_arguments)]
+fn apply_conversation_summary_tx(
+    transaction: &rusqlite::Transaction<'_>,
+    conversation_id: &str,
+    branch_id: &str,
+    through_message_id: Option<&str>,
+    summary: &str,
+    produced_memories: usize,
+    new_messages: usize,
+    writer: SummaryWriter,
+) -> Result<SummaryUpdate<ConversationSummaryRecord>, StoreError> {
+    let existing = transaction
+        .query_row(
+            "SELECT conversation_id,branch_id,through_message_id,summary,version,updated_at_ms,previous_summary,previous_updated_at_ms,rejected_updates,(SELECT page_id FROM conversations WHERE id=conversation_summaries.conversation_id) FROM conversation_summaries WHERE conversation_id=?1 AND branch_id=?2",
+            params![conversation_id, branch_id],
+            row_conversation_summary,
+        )
+        .optional()?;
+    if let Some(existing) = existing {
+        // Bots M021: a row with a watermark belongs to the compaction. The
+        // seed may not replace it, so the compaction's commitment handoff
+        // survives an extraction.
+        if writer == SummaryWriter::Seed && existing.through_message_id.is_some() {
+            return Ok(SummaryUpdate::Claimed);
+        }
+        if produced_memories == 0 && new_messages < 6 {
+            return Ok(SummaryUpdate::Skipped);
+        }
+        let (scope, folder_id) = conversation_summary_memory_scope(transaction, conversation_id)?;
+        let dropped = dropped_known_summary_tokens(
+            transaction,
+            existing.summary.as_str(),
+            summary,
+            &scope,
+            folder_id.as_deref(),
+        )?;
+        // Match the read-only preflight: two or more dropped grounded tokens
+        // refuse the replacement.
+        if dropped.len() >= 2 {
+            transaction.execute(
+                "UPDATE conversation_summaries SET rejected_updates=rejected_updates+1 WHERE conversation_id=?1 AND branch_id=?2",
+                params![conversation_id, branch_id],
+            )?;
+            return Ok(SummaryUpdate::Rejected { tokens: dropped });
+        }
+        let now = now_ms();
+        // Bots M020: the compaction moves the boundary it archives and rotates
+        // the current text into the history slot. The seed installs text on
+        // an unclaimed row only: it never touches the watermark and it never
+        // writes the compaction's history slot.
+        let watermark = match writer {
+            SummaryWriter::Compaction => through_message_id
+                .map(str::to_owned)
+                .or_else(|| existing.through_message_id.clone()),
+            SummaryWriter::Seed => None,
+        };
+        match writer {
+            SummaryWriter::Compaction => {
+                transaction.execute(
+                    "UPDATE conversation_summaries SET previous_summary=summary,previous_updated_at_ms=updated_at_ms,through_message_id=?3,summary=?4,version=version+1,updated_at_ms=?5 WHERE conversation_id=?1 AND branch_id=?2",
+                    params![conversation_id, branch_id, watermark, summary, now],
+                )?;
+            }
+            SummaryWriter::Seed => {
+                transaction.execute(
+                    "UPDATE conversation_summaries SET summary=?3,version=version+1,updated_at_ms=?4 WHERE conversation_id=?1 AND branch_id=?2",
+                    params![conversation_id, branch_id, summary, now],
+                )?;
+            }
+        }
+    } else {
+        let now = now_ms();
+        // Bots M020: only the archiving writer may claim the boundary, so a
+        // seed installs the row without a watermark.
+        let watermark = match writer {
+            SummaryWriter::Compaction => through_message_id.map(str::to_owned),
+            SummaryWriter::Seed => None,
+        };
+        transaction.execute(
+            "INSERT INTO conversation_summaries(conversation_id,branch_id,through_message_id,summary,version,updated_at_ms) VALUES(?1,?2,?3,?4,1,?5)",
+            params![conversation_id, branch_id, watermark, summary, now],
+        )?;
+    }
+    // Bots M016: the closed prefix commits with the summary. A refusal above
+    // returned before this point, so a rejected summary never closes a prefix.
+    if writer == SummaryWriter::Compaction
+        && let Some(through) = through_message_id
+    {
+        Store::archive_prefix(transaction, conversation_id, branch_id, through, now_ms())?;
+    }
+    let record = transaction.query_row(
+        "SELECT conversation_id,branch_id,through_message_id,summary,version,updated_at_ms,previous_summary,previous_updated_at_ms,rejected_updates,(SELECT page_id FROM conversations WHERE id=conversation_summaries.conversation_id) FROM conversation_summaries WHERE conversation_id=?1 AND branch_id=?2",
+        params![conversation_id, branch_id],
+        row_conversation_summary,
+    )?;
+    agent_memory::upsert_conversation_node(
+        transaction,
+        conversation_id,
+        branch_id,
+        record.through_message_id.as_deref(),
+        "Conversation summary",
+        &record.summary,
+        record.updated_at_ms,
+    )?;
+    Ok(SummaryUpdate::Written(record))
+}
+
+
 fn dropped_known_summary_tokens(
     connection: &Connection,
     previous: &str,
@@ -19937,7 +21015,7 @@ mod memory_security_tests {
     }
 }
 
-const MEMORY_COLUMNS: &str = "id,scope,folder_id,kind,title,content,retrieval_keys,confidence,importance,sensitivity,pinned,origin,status,valid_from_ms,valid_to_ms,superseded_by,source_conversation_id,source_message_id,source_run_id,source_label,source_excerpt,created_at_ms,updated_at_ms,last_used_at_ms,use_count,user_edited,content_hash,evidence_role";
+const MEMORY_COLUMNS: &str = "id,scope,folder_id,kind,title,content,retrieval_keys,confidence,importance,sensitivity,pinned,origin,status,valid_from_ms,valid_to_ms,superseded_by,source_conversation_id,source_message_id,source_run_id,source_label,source_excerpt,created_at_ms,updated_at_ms,last_used_at_ms,use_count,user_edited,content_hash,evidence_role,cold_at_ms";
 
 fn row_conversation_summary(
     row: &rusqlite::Row<'_>,
@@ -19983,6 +21061,8 @@ fn row_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryItem> {
         pinned: row.get::<_, i64>(10)? != 0,
         origin: row.get(11)?,
         status: row.get(12)?,
+        cold_at_ms: row.get(28)?,
+        cold: row.get::<_, Option<i64>>(28)?.is_some(),
         valid_from_ms: row.get(13)?,
         valid_to_ms: row.get(14)?,
         superseded_by: row.get(15)?,
@@ -20115,6 +21195,15 @@ fn load_consolidation_candidates(
          FROM memories m
          WHERE m.scope=?1 AND ((?2 IS NULL AND m.folder_id IS NULL) OR (?2 IS NOT NULL AND m.folder_id=?2))
            AND m.status='active' AND m.pinned=0 AND m.kind != 'profile' AND m.user_edited=0 AND m.sensitivity='normal'
+           AND EXISTS (
+             SELECT 1 FROM memory_entities entity
+             WHERE entity.memory_id=m.id AND EXISTS (
+               SELECT 1 FROM memory_entities peer_entity JOIN memories peer ON peer.id=peer_entity.memory_id
+               WHERE peer_entity.entity=entity.entity AND peer.id!=m.id AND peer.scope=m.scope AND peer.folder_id IS m.folder_id
+                 AND peer.kind=m.kind AND peer.status='active' AND peer.pinned=0 AND peer.kind!='profile'
+                 AND peer.user_edited=0 AND peer.sensitivity='normal'
+             )
+           )
          ORDER BY m.updated_at_ms,m.id LIMIT ?3",
     )?;
     let mut candidates = Vec::new();
@@ -20272,7 +21361,7 @@ fn collect_memory_candidates(
     let fts_limit = candidate_limit.saturating_sub(pinned_limit).max(1);
     if let Some(fts) = fts {
         let mut statement = connection.prepare(&format!(
-            "SELECT m.id, bm25(memory_fts, {MEMORY_BM25_COLUMNS}) FROM memory_fts f JOIN memories m ON m.id=f.memory_id WHERE memory_fts MATCH ?1 AND m.scope=?2 AND ((?3 IS NULL AND m.folder_id IS NULL) OR (?3 IS NOT NULL AND m.folder_id=?3)) AND ((?5 AND ((m.status='active' AND m.valid_from_ms<=?4 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?4)) OR (m.status='superseded' AND m.valid_from_ms<=?4))) OR (NOT ?5 AND m.status='active' AND m.valid_from_ms<=?4 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?4))) AND (?6 IS NULL OR (m.valid_from_ms < ?7 AND (m.valid_to_ms IS NULL OR m.valid_to_ms > ?6)) OR (?8 IS NOT NULL AND (m.title LIKE ?8 OR m.content LIKE ?8 OR m.retrieval_keys LIKE ?8))) AND (NOT ?9 OR m.pinned=1 OR m.kind='profile' OR m.user_edited=1 OR m.sensitivity='sensitive' OR coalesce(m.last_used_at_ms, m.updated_at_ms) >= ?10) ORDER BY bm25(memory_fts, {MEMORY_BM25_COLUMNS}), m.importance DESC, m.updated_at_ms DESC LIMIT {fts_limit}"
+            "SELECT m.id, bm25(memory_fts, {MEMORY_BM25_COLUMNS}) FROM memory_fts f JOIN memories m ON m.id=f.memory_id WHERE memory_fts MATCH ?1 AND m.scope=?2 AND ((?3 IS NULL AND m.folder_id IS NULL) OR (?3 IS NOT NULL AND m.folder_id=?3)) AND m.cold_at_ms IS NULL AND ((?5 AND ((m.status='active' AND m.valid_from_ms<=?4 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?4)) OR (m.status='superseded' AND m.valid_from_ms<=?4))) OR (NOT ?5 AND m.status='active' AND m.valid_from_ms<=?4 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?4))) AND (?6 IS NULL OR (m.valid_from_ms < ?7 AND (m.valid_to_ms IS NULL OR m.valid_to_ms > ?6)) OR (?8 IS NOT NULL AND (m.title LIKE ?8 OR m.content LIKE ?8 OR m.retrieval_keys LIKE ?8))) AND (NOT ?9 OR m.pinned=1 OR m.kind='profile' OR m.user_edited=1 OR m.sensitivity='sensitive' OR coalesce(m.last_used_at_ms, m.updated_at_ms) >= ?10) ORDER BY bm25(memory_fts, {MEMORY_BM25_COLUMNS}), m.importance DESC, m.updated_at_ms DESC LIMIT {fts_limit}"
         ))?;
         let rows = statement.query_map(
             params![
@@ -20297,7 +21386,7 @@ fn collect_memory_candidates(
         }
     }
     let mut statement = connection.prepare(&format!(
-        "SELECT m.id FROM memories m WHERE m.scope=?1 AND ((?2 IS NULL AND m.folder_id IS NULL) OR (?2 IS NOT NULL AND m.folder_id=?2)) AND ((?4 AND ((m.status='active' AND m.valid_from_ms<=?3 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?3)) OR (m.status='superseded' AND m.valid_from_ms<=?3))) OR (NOT ?4 AND m.status='active' AND m.valid_from_ms<=?3 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?3))) AND (m.pinned=1 OR m.kind='profile') AND (?5 IS NULL OR (m.valid_from_ms < ?6 AND (m.valid_to_ms IS NULL OR m.valid_to_ms > ?5)) OR (?7 IS NOT NULL AND (m.title LIKE ?7 OR m.content LIKE ?7 OR m.retrieval_keys LIKE ?7))) AND (NOT ?8 OR m.pinned=1 OR m.kind='profile' OR m.user_edited=1 OR m.sensitivity='sensitive' OR coalesce(m.last_used_at_ms, m.updated_at_ms) >= ?9) ORDER BY m.pinned DESC, (m.kind='profile') DESC, m.importance DESC, m.updated_at_ms DESC LIMIT {pinned_limit}"
+        "SELECT m.id FROM memories m WHERE m.scope=?1 AND ((?2 IS NULL AND m.folder_id IS NULL) OR (?2 IS NOT NULL AND m.folder_id=?2)) AND m.cold_at_ms IS NULL AND ((?4 AND ((m.status='active' AND m.valid_from_ms<=?3 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?3)) OR (m.status='superseded' AND m.valid_from_ms<=?3))) OR (NOT ?4 AND m.status='active' AND m.valid_from_ms<=?3 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?3))) AND (m.pinned=1 OR m.kind='profile') AND (?5 IS NULL OR (m.valid_from_ms < ?6 AND (m.valid_to_ms IS NULL OR m.valid_to_ms > ?5)) OR (?7 IS NOT NULL AND (m.title LIKE ?7 OR m.content LIKE ?7 OR m.retrieval_keys LIKE ?7))) AND (NOT ?8 OR m.pinned=1 OR m.kind='profile' OR m.user_edited=1 OR m.sensitivity='sensitive' OR coalesce(m.last_used_at_ms, m.updated_at_ms) >= ?9) ORDER BY m.pinned DESC, (m.kind='profile') DESC, m.importance DESC, m.updated_at_ms DESC LIMIT {pinned_limit}"
     ))?;
     let rows = statement.query_map(
         params![
@@ -20416,6 +21505,387 @@ fn score_memory_candidates(
     scored
 }
 
+#[derive(Clone)]
+struct MemoryV5Candidate {
+    item: MemoryItem,
+    relevance_x: Option<f64>,
+    scope_boost: bool,
+    last_cited_at_ms: Option<i64>,
+}
+
+fn memory_v5_scope_token(folder_id: Option<&str>) -> String {
+    match folder_id {
+        None => "scopeglobal".into(),
+        Some(folder) => {
+            let mut token = String::from("scope");
+            for byte in folder.as_bytes() {
+                token.push_str(&format!("{byte:02x}"));
+            }
+            token
+        }
+    }
+}
+
+fn push_memory_v5_candidate(
+    connection: &Connection,
+    id: &str,
+    fts_terms: Option<&[String]>,
+    scope_boost: bool,
+    seen: &mut HashSet<String>,
+    candidates: &mut Vec<MemoryV5Candidate>,
+) -> Result<(), StoreError> {
+    if !seen.insert(id.to_owned()) {
+        return Ok(());
+    }
+    let Some(item) = load_memory(connection, id)? else {
+        return Ok(());
+    };
+    if item.status == "quarantined" {
+        return Ok(());
+    }
+    let last_cited_at_ms = connection.query_row(
+        "SELECT last_cited_at_ms FROM memories WHERE id=?1",
+        [id],
+        |row| row.get(0),
+    )?;
+    let relevance_x = fts_terms.map(|terms| memory_v5_relevance_x(terms, &item));
+    candidates.push(MemoryV5Candidate {
+        item,
+        relevance_x,
+        scope_boost,
+        last_cited_at_ms,
+    });
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_memory_candidates_v5(
+    connection: &Connection,
+    folder_id: Option<&str>,
+    inherit_global: bool,
+    terms: &[String],
+    fts: Option<&str>,
+    now: i64,
+    temporal: bool,
+    second_pass: bool,
+) -> Result<Vec<MemoryV5Candidate>, StoreError> {
+    let mut scopes = Vec::new();
+    if let Some(folder) = folder_id {
+        scopes.push((Some(folder.to_owned()), true));
+        if inherit_global {
+            scopes.push((None, false));
+        }
+    } else {
+        scopes.push((None, false));
+    }
+    let fts_cap = (24 + terms.len().saturating_mul(4) + 8).clamp(24, 64);
+    let mut fts_hits: Vec<(String, f64, bool)> = Vec::new();
+    if let Some(fts) = fts {
+        for (folder, boost) in &scopes {
+            let token = memory_v5_scope_token(folder.as_deref());
+            let query = format!("scope_token : \"{token}\" AND ({fts})");
+            let mut statement = connection.prepare(
+                "SELECT m.id,bm25(memory_fts_v5,0.0,0.0,3.0,1.0,2.0,1.5) FROM memory_fts_v5 JOIN memories m ON m.id=memory_fts_v5.memory_id WHERE memory_fts_v5 MATCH ?1 AND m.scope=?2 AND ((?3 IS NULL AND m.folder_id IS NULL) OR (?3 IS NOT NULL AND m.folder_id=?3)) AND m.cold_at_ms IS NULL AND ((?5 AND ((m.status='active' AND m.valid_from_ms<=?4 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?4)) OR (m.status='superseded' AND m.valid_from_ms<=?4))) OR (NOT ?5 AND m.status='active' AND m.cold_at_ms IS NULL AND m.valid_from_ms<=?4 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?4))) ORDER BY bm25(memory_fts_v5,0.0,0.0,3.0,1.0,2.0,1.5),m.importance DESC,m.updated_at_ms DESC,m.id LIMIT ?6"
+            )?;
+            let scope = if folder.is_some() {
+                "project"
+            } else {
+                "global"
+            };
+            let rows = statement
+                .query_map(
+                    params![query, scope, folder, now, temporal, fts_cap as i64],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?)),
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            fts_hits.extend(rows.into_iter().map(|(id, rank)| (id, rank, *boost)));
+        }
+    }
+    fts_hits.sort_by(|a, b| {
+        a.1.partial_cmp(&b.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    fts_hits.dedup_by(|a, b| a.0 == b.0);
+    fts_hits.truncate(64);
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+    for (id, _rank, boost) in fts_hits {
+        push_memory_v5_candidate(
+            connection,
+            &id,
+            Some(terms),
+            boost,
+            &mut seen,
+            &mut candidates,
+        )?;
+    }
+
+    let mut exact_count = 0;
+    for term in terms {
+        for (folder, boost) in &scopes {
+            if exact_count >= 16 {
+                break;
+            }
+            let scope = if folder.is_some() {
+                "project"
+            } else {
+                "global"
+            };
+            let mut statement=connection.prepare("SELECT m.id FROM memories m WHERE m.scope=?2 AND ((?3 IS NULL AND m.folder_id IS NULL) OR (?3 IS NOT NULL AND m.folder_id=?3)) AND m.cold_at_ms IS NULL AND ((?5 AND ((m.status='active' AND m.valid_from_ms<=?4 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?4)) OR (m.status='superseded' AND m.valid_from_ms<=?4))) OR (NOT ?5 AND m.status='active' AND m.cold_at_ms IS NULL AND m.valid_from_ms<=?4 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?4))) AND (lower(m.title)=?1 OR EXISTS(SELECT 1 FROM memory_entities e WHERE e.memory_id=m.id AND (e.entity=?1 OR lower(e.display)=?1))) ORDER BY m.importance DESC,m.updated_at_ms DESC,m.id LIMIT 16")?;
+            let ids = statement
+                .query_map(params![term, scope, folder, now, temporal], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for id in ids {
+                if !seen.contains(&id) {
+                    push_memory_v5_candidate(
+                        connection,
+                        &id,
+                        None,
+                        *boost,
+                        &mut seen,
+                        &mut candidates,
+                    )?;
+                    exact_count += 1;
+                    if exact_count >= 16 {
+                        break;
+                    }
+                }
+            }
+        }
+        if exact_count >= 16 {
+            break;
+        }
+    }
+
+    let mut pinned_count = 0;
+    for (folder, boost) in &scopes {
+        let rows =
+            collect_memory_candidates(
+                connection,
+                folder.as_deref(),
+                None,
+                now,
+                temporal,
+                None,
+                false,
+                *boost,
+                MEMORY_PINNED_CANDIDATES * 4,
+                MEMORY_UNUSED_RETENTION_DAYS,
+            )?;
+        for candidate in rows
+            .into_iter()
+            .filter(|row| row.item.pinned || row.item.kind == "profile")
+        {
+            if !seen.contains(&candidate.item.id) {
+                push_memory_v5_candidate(
+                    connection,
+                    &candidate.item.id,
+                    None,
+                    *boost,
+                    &mut seen,
+                    &mut candidates,
+                )?;
+                pinned_count += 1;
+                if pinned_count >= 8 {
+                    break;
+                }
+            }
+        }
+        if pinned_count >= 8 {
+            break;
+        }
+    }
+
+    let mut recent_count = 0;
+    for (folder, boost) in &scopes {
+        let scope = if folder.is_some() {
+            "project"
+        } else {
+            "global"
+        };
+        let mut statement=connection.prepare("SELECT id FROM memories WHERE scope=?1 AND ((?2 IS NULL AND folder_id IS NULL) OR (?2 IS NOT NULL AND folder_id=?2)) AND status='active' AND valid_from_ms<=?3 AND (valid_to_ms IS NULL OR valid_to_ms>?3) ORDER BY importance DESC,updated_at_ms DESC,id LIMIT 16")?;
+        let ids = statement
+            .query_map(params![scope, folder, now], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for id in ids {
+            if !seen.contains(&id) {
+                push_memory_v5_candidate(
+                    connection,
+                    &id,
+                    None,
+                    *boost,
+                    &mut seen,
+                    &mut candidates,
+                )?;
+                recent_count += 1;
+                if recent_count >= 16 {
+                    break;
+                }
+            }
+        }
+        if recent_count >= 16 {
+            break;
+        }
+    }
+
+    if second_pass && !candidates.is_empty() {
+        let first = score_memory_candidates_v5(candidates.clone(), now);
+        let mut second_count = 0;
+        for score in first.into_iter().take(5) {
+            let item = score.item;
+            for entity in item.entities.iter().take(8) {
+                let folder = if item.scope == "project" {
+                    item.folder_id.as_deref()
+                } else {
+                    None
+                };
+                let scope = item.scope.as_str();
+                let mut statement=connection.prepare("SELECT m.id FROM memory_entities e JOIN memories m ON m.id=e.memory_id WHERE e.entity=?1 AND m.scope=?2 AND ((?3 IS NULL AND m.folder_id IS NULL) OR (?3 IS NOT NULL AND m.folder_id=?3)) AND m.status='active' AND m.cold_at_ms IS NULL AND m.valid_from_ms<=?4 AND (m.valid_to_ms IS NULL OR m.valid_to_ms>?4) ORDER BY m.importance DESC,m.updated_at_ms DESC,m.id LIMIT 24")?;
+                let ids = statement
+                    .query_map(params![entity, scope, folder, now], |row| {
+                        row.get::<_, String>(0)
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                for id in ids {
+                    if !seen.contains(&id) {
+                        let boost = folder_id.is_some() && item.scope == "project";
+                        push_memory_v5_candidate(
+                            connection,
+                            &id,
+                            None,
+                            boost,
+                            &mut seen,
+                            &mut candidates,
+                        )?;
+                        second_count += 1;
+                        if second_count >= 24 {
+                            break;
+                        }
+                    }
+                }
+                if second_count >= 24 {
+                    break;
+                }
+            }
+            if second_count >= 24 {
+                break;
+            }
+        }
+    }
+    candidates.truncate(128);
+    Ok(candidates)
+}
+
+/// M012 requires relevance to be independent of the candidate set. FTS5's
+/// `bm25()` mixes corpus-wide document frequency and average length into
+/// every row, so adding one strong memory would change every other row's
+/// score. Score each indexed field locally with the same field weights and
+/// BM25 term saturation, using fixed constants and no corpus statistics;
+/// the sum is the `x` of the fixed `x / (x + 12)` transform.
+fn memory_v5_relevance_x(terms: &[String], item: &MemoryItem) -> f64 {
+    const K1: f64 = 1.2;
+    let title = memory_v5_field_hits(&item.title, terms);
+    let content = memory_v5_field_hits(&item.content, terms);
+    let keys = memory_v5_field_hits(&item.retrieval_keys, terms);
+    let entities = memory_v5_field_hits(&item.entities.join(" "), terms);
+    let saturate = |tf: f64| tf * (K1 + 1.0) / (tf + K1);
+    3.0 * saturate(title) + saturate(content) + 2.0 * saturate(keys) + 1.5 * saturate(entities)
+}
+
+fn memory_v5_field_hits(text: &str, terms: &[String]) -> f64 {
+    if terms.is_empty() {
+        return 0.0;
+    }
+    let tokens = text
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>();
+    let mut hits = 0.0;
+    for term in terms {
+        let characters = term.chars().count();
+        let root = if characters >= MEMORY_Y_ROOT_MIN_CHARS && term.ends_with('y') {
+            term.strip_suffix('y')
+        } else {
+            None
+        };
+        let base = term
+            .strip_suffix("ments")
+            .or_else(|| term.strip_suffix("ment"))
+            .filter(|base| base.chars().count() >= MEMORY_MENT_BASE_MIN_CHARS);
+        for token in &tokens {
+            let matched = token == term
+                || (characters >= MEMORY_PREFIX_MIN_CHARS && token.starts_with(term.as_str()))
+                || root.is_some_and(|root| token.starts_with(root))
+                || base.is_some_and(|base| token == base);
+            if matched {
+                hits += 1.0;
+            }
+        }
+    }
+    hits
+}
+
+fn score_memory_candidates_v5(candidates: Vec<MemoryV5Candidate>, now: i64) -> Vec<MemoryScore> {
+    let weights = MemoryWeights::default();
+    let mut scored = candidates
+        .into_iter()
+        .map(|candidate| {
+            let item = candidate.item;
+            let x = candidate.relevance_x.unwrap_or(0.0).max(0.0);
+            let relevance = x / (x + 12.0);
+            let recency_at = candidate.last_cited_at_ms.unwrap_or(item.updated_at_ms);
+            let age_days = (now - recency_at).max(0) as f64 / 86_400_000.0;
+            let components = MemoryScoreComponent {
+                relevance,
+                importance: (item.importance - 1) as f64 / 4.0,
+                recency: 0.5_f64.powf(age_days / 30.0),
+                confidence: item.confidence.clamp(0.0, 1.0),
+                use_count: item.use_count.clamp(0, 10) as f64 / 10.0,
+                pinned: if item.pinned { 1.0 } else { 0.0 },
+                profile: if item.kind == "profile" { 1.0 } else { 0.0 },
+                evidence_role: if item.evidence_role == "owner" {
+                    1.0
+                } else {
+                    0.0
+                },
+                scope_boost: if candidate.scope_boost { 1.0 } else { 0.0 },
+                superseded: if item.status == "superseded" {
+                    1.0
+                } else {
+                    0.0
+                },
+            };
+            let score = weights.relevance * components.relevance
+                + weights.importance * components.importance
+                + weights.recency * components.recency
+                + weights.confidence * components.confidence
+                + weights.use_count * components.use_count
+                + weights.pinned * components.pinned
+                + weights.profile * components.profile
+                + weights.evidence_role * components.evidence_role
+                + weights.scope_boost * components.scope_boost
+                + weights.superseded * components.superseded;
+            MemoryScore {
+                item,
+                score,
+                components,
+            }
+        })
+        .collect::<Vec<_>>();
+    scored.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.item.updated_at_ms.cmp(&a.item.updated_at_ms))
+            .then_with(|| a.item.id.cmp(&b.item.id))
+    });
+    scored
+}
+
 fn load_all_memories(connection: &Connection) -> Result<Vec<MemoryItem>, StoreError> {
     let mut statement = connection.prepare(&format!(
         "SELECT {MEMORY_COLUMNS} FROM memories ORDER BY created_at_ms,id"
@@ -20464,6 +21934,13 @@ fn rebuild_memory_indexes(connection: &Connection) -> Result<(), StoreError> {
         "INSERT INTO memory_episode_fts(memory_episode_fts) VALUES('rebuild')",
         [],
     )?;
+    rebuild_memory_fts_v5(connection)?;
+    Ok(())
+}
+
+fn rebuild_memory_fts_v5(connection: &Connection) -> Result<(), StoreError> {
+    connection.execute("DELETE FROM memory_fts_v5", [])?;
+    connection.execute("INSERT INTO memory_fts_v5(memory_id,scope_token,title,content,retrieval_keys,entities) SELECT m.id,CASE WHEN m.scope='global' THEN 'scopeglobal' ELSE 'scope'||lower(hex(CAST(m.folder_id AS BLOB))) END,m.title,m.content,m.retrieval_keys,coalesce((SELECT group_concat(e.entity,' ') FROM memory_entities e WHERE e.memory_id=m.id),'') FROM memories m", [])?;
     Ok(())
 }
 
@@ -21524,7 +23001,7 @@ fn bot_select(where_clause: &str, order: &str) -> String {
 }
 
 /// The wake payload columns, in the exact order `row_bot_wake` reads them.
-const BOT_WAKE_COLUMNS: &str = "id,bot_id,trigger,reason,state,scheduled_for_ms,claimed_at_ms,started_at_ms,heartbeat_at_ms,finished_at_ms,run_id,error_code,error_message,created_at_ms,lease_token,productive";
+const BOT_WAKE_COLUMNS: &str = "id,bot_id,trigger,reason,state,scheduled_for_ms,claimed_at_ms,started_at_ms,heartbeat_at_ms,finished_at_ms,run_id,error_code,error_message,created_at_ms,lease_token,productive,retry_of,attempt";
 
 /// The proposal columns, in the exact order `row_memory_proposal` reads them.
 const MEMORY_PROPOSAL_COLUMNS: &str = "id,bot_id,folder_id,action,target_memory_id,title,content,kind,retrieval_keys,entities_json,importance,confidence,evidence_quote,evidence_message_id,evidence_role,rationale,requires_owner,status,content_hash,created_at_ms,resolved_at_ms,resolution_note,expires_at_ms,stale_reason";
@@ -21618,6 +23095,8 @@ fn row_bot_wake(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotWakeRecord> {
         created_at_ms: row.get(13)?,
         lease_token: row.get(14)?,
         productive: row.get::<_, i64>(15)? != 0,
+        retry_of: row.get(16)?,
+        attempt: row.get(17)?,
     })
 }
 
@@ -34103,6 +35582,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn consolidation_entity_blocks_find_duplicates_beyond_five_hundred_rows() {
+        let (_directory, store) = new_store().await;
+        let folder = store.create_folder("Entity blocks".into()).await.unwrap();
+        for index in 0..501 {
+            create_consolidation_candidate(
+                &store,
+                &folder.id,
+                "fact",
+                &format!("Filler{index:03}"),
+                &format!("Filler{index:03} keeps unrelated note {index} for ordering"),
+                0.9,
+                10_000 + index as i64,
+                &[],
+                false,
+                "normal",
+            )
+            .await;
+        }
+        let (entity, left, right) = consolidation_paraphrase(900);
+        let canonical = create_consolidation_candidate(
+            &store,
+            &folder.id,
+            "fact",
+            "Nebula900",
+            &left,
+            0.92,
+            1_000,
+            std::slice::from_ref(&entity),
+            false,
+            "normal",
+        )
+        .await;
+        let duplicate = create_consolidation_candidate(
+            &store,
+            &folder.id,
+            "fact",
+            "Nebula900",
+            &right,
+            0.8,
+            1_001,
+            &[entity],
+            false,
+            "normal",
+        )
+        .await;
+        let below_left = create_consolidation_candidate(
+            &store,
+            &folder.id,
+            "fact",
+            "Below threshold",
+            "Copper valley morning ledger",
+            0.92,
+            1_002,
+            &["BelowThresholdEntity".into()],
+            false,
+            "normal",
+        )
+        .await;
+        let below_right = create_consolidation_candidate(
+            &store,
+            &folder.id,
+            "fact",
+            "Below threshold",
+            "Winter harbor violin sketch",
+            0.8,
+            1_003,
+            &["BelowThresholdEntity".into()],
+            false,
+            "normal",
+        )
+        .await;
+
+        let outcome = consolidate(&store, &folder.id).await;
+        assert_eq!(outcome.superseded, vec![duplicate.id.clone()]);
+        assert_eq!(outcome.groups, 1);
+        assert_eq!(
+            outcome.scanned, 4,
+            "only rows with a shared-entity peer enter the entity-blocked pass"
+        );
+        let pair = store
+            .list_memories(MemoryQuery {
+                q: Some("Nebula900".into()),
+                scope: Some("project".into()),
+                folder_id: Some(folder.id.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(pair.len(), 2);
+        assert_eq!(
+            pair.iter()
+                .find(|item| item.id == canonical.id)
+                .unwrap()
+                .status,
+            "active"
+        );
+        assert_eq!(
+            pair.iter()
+                .find(|item| item.id == duplicate.id)
+                .unwrap()
+                .status,
+            "superseded"
+        );
+        let below = store
+            .list_memories(MemoryQuery {
+                q: Some("Below threshold".into()),
+                scope: Some("project".into()),
+                folder_id: Some(folder.id),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(below.len(), 2);
+        for id in [&below_left.id, &below_right.id] {
+            assert_eq!(
+                below.iter().find(|item| &item.id == id).unwrap().status,
+                "active"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn consolidation_is_idempotent_on_second_run() {
         let (_directory, store) = new_store().await;
         let folder = store.create_folder("Idempotent".into()).await.unwrap();
@@ -34143,7 +35744,10 @@ mod tests {
             "a consolidated scope must change nothing on the second run"
         );
         assert_eq!(second.groups, 0);
-        assert_eq!(second.scanned, 1, "only the canonical row remains active");
+        assert_eq!(
+            second.scanned, 0,
+            "no shared-entity peer remains after consolidation"
+        );
         assert_eq!(store.memory_counts().await.unwrap(), rows_after_first);
         let items = store.list_memories(MemoryQuery::default()).await.unwrap();
         assert_eq!(
@@ -37553,6 +39157,8 @@ mod tests {
                 None,
                 None,
                 None,
+                0,
+                i64::MAX,
             )
             .await
             .unwrap();
@@ -37570,6 +39176,8 @@ mod tests {
                 None,
                 None,
                 None,
+                0,
+                i64::MAX,
             )
             .await;
         assert_eq!(
@@ -37620,6 +39228,8 @@ mod tests {
                 None,
                 None,
                 None,
+                0,
+                i64::MAX,
             )
             .await
             .unwrap();
@@ -37834,6 +39444,8 @@ mod tests {
                 None,
                 None,
                 None,
+                0,
+                i64::MAX,
             )
             .await
             .unwrap();
@@ -38090,6 +39702,8 @@ mod tests {
                 Some(idle_run.id.clone()),
                 None,
                 None,
+                0,
+                i64::MAX,
             )
             .await
             .unwrap();
@@ -38138,6 +39752,8 @@ mod tests {
                 Some(busy_run.id.clone()),
                 None,
                 None,
+                0,
+                i64::MAX,
             )
             .await
             .unwrap();
@@ -38188,6 +39804,8 @@ mod tests {
                 Some(run.id),
                 Some("provider_error".into()),
                 Some("The provider failed.".into()),
+                0,
+                i64::MAX,
             )
             .await
             .unwrap();
@@ -38230,6 +39848,8 @@ mod tests {
                     Some(run.id.clone()),
                     Some("provider_timeout".into()),
                     Some("The provider timed out.".into()),
+                    0,
+                    i64::MAX,
                 )
                 .await
                 .unwrap();
@@ -38289,6 +39909,8 @@ mod tests {
                 Some(run.id),
                 None,
                 None,
+                0,
+                i64::MAX,
             )
             .await
             .unwrap();
@@ -38325,6 +39947,8 @@ mod tests {
                     Some(run.id.clone()),
                     Some("provider_unreachable".into()),
                     Some("The provider is unreachable.".into()),
+                    0,
+                    i64::MAX,
                 )
                 .await
                 .unwrap();
@@ -38386,6 +40010,8 @@ mod tests {
                 Some(run.id),
                 None,
                 None,
+                0,
+                i64::MAX,
             )
             .await
             .unwrap();
@@ -38436,6 +40062,8 @@ mod tests {
                     Some(run.id),
                     None,
                     None,
+                    0,
+                    i64::MAX,
                 )
                 .await
                 .unwrap();
@@ -38490,6 +40118,8 @@ mod tests {
                 Some(run.id),
                 None,
                 None,
+                0,
+                i64::MAX,
             )
             .await
             .unwrap();

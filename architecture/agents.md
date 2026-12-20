@@ -194,6 +194,28 @@ route is read-only and permits the subject or the root to inspect descendants;
 its recency list is not the prompt, and it does not inject descendant memory
 into the root's own prompt.
 
+Memory M013 makes that context query-conditioned: `agent_memory_context`
+selects the agent's own facts, episodes and summary nodes from the task goal,
+acceptance and recent terms instead of the fixed newest-100 bundle, still
+within 8 KiB with the awareness slice. The root bot gets its own folder's
+summary nodes and a populated `project_summary_version` within 12 KiB and never a
+descendant's memory. A persistent child inherits `memory_search` and
+`memory_open` automatically only when its parent holds them; an ephemeral child
+is stripped; memory-off, incognito and paused gates deny both.
+## Agents 003 — Autonomous memory writes (merged migration 0076)
+
+`run_tool_evidence` stores bounded, redacted tool-result evidence on the host only for successful handler results; failures, refusals, disabled calls and cancellations never store evidence. `memory_remember` accepts exactly one of a task `item_id` or an `evidence_id` and is limited to four calls per run. The root task-result evidence path is the only auto-promote tier; tool-result evidence and every non-root write remain quarantined. Memory writes/search/open retain memory-policy, incognito and ephemeral-agent gates.
+
+The wake closing instruction says: when a wake learned a durable fact, call `memory_remember` with a stored result id (`item_id` or `evidence_id`) and the exact quote; otherwise use the proposal-only path. Owner proposal review adds `POST /api/v1/bots/{id}/memory-proposals/bulk-apply` and `.../bulk-reject`, each transactional and capped at 100. The bulk request accepts optional `confirm_protected`; a protected proposal requires an explicit count-bearing owner confirmation, and a stale apply rolls back the whole batch. Reject changes no memory. `BotMemoryProposals.svelte` exposes selection, the protected count and confirmation, errors and expiry state. Proposals never auto-apply; WP5 needs a new ADR.
+
+## Agents 004 — Wake continuity and durable questions (merged migration 0077)
+
+`bot_wakes` supports bounded transient retries (at most four attempts) and retry linkage; the scheduler uses deterministic least-recently-served fairness and a configurable concurrency of 1–8 (default 2), while retaining one open wake per bot. Shared `provider_failure` codes classify provider timeout, rate-limit, unreachable and HTTP 5xx failures as transient; auth, policy, malformed, response-too-large and missing-connection failures remain settled. Retry insertion checks the owner's daily wake cap, so a cap-exhausted bot keeps the failed wake and adds no retry.
+
+Bot-wake questions are durable in `bot_questions`: asking returns without holding a wake slot, one pending set per bot can be answered once, and expired/double answers are refused. An answer queues at most one notification wake for an active bot; the existing `QuestionCard` and sidebar marker show/clear the pending question and accessible errors. When an answer schedules no wake (`wake_scheduled = false`), the card keeps the saved answer and shows an accessible notice that the bot is paused, retired or unavailable.
+
+Compaction ensures extraction covers the replaced span or records an `unextractable` marker and continues fail-open. Each span gets a deterministic, unique level-1 summary node; retries are idempotent and another span is never overwritten. The linked span moves to `done` or `failed` with its extraction job in the same transaction and a bounded sweep retries only failed/unextractable spans. The rolling summary remains bounded and the project summary remains one level-2 node. There is no per-span cold marking or child-agent question bridge; ordinary-chat question behavior remains unchanged.
+
 M020 adds text-only, versioned playbooks to the same per-agent ownership model.
 Only an agent's own active playbooks can enter its bounded Procedures context;
 there is no sibling or team retrieval. Drafts require a deterministic check

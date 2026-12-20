@@ -6,6 +6,8 @@ import {
   bots as fetchBots,
   botChecks as botChecksApi,
   applyMemoryProposal as applyMemoryProposalApi,
+  bulkApplyMemoryProposals as bulkApplyMemoryProposalsApi,
+  bulkRejectMemoryProposals as bulkRejectMemoryProposalsApi,
   botContinuity as botContinuityApi,
   botMemoryProposals as botMemoryProposalsApi,
   botContextPreview as botContextPreviewApi,
@@ -25,11 +27,12 @@ import {
   stopBot as stopBotApi,
   tempIncreaseBot as tempIncreaseBotApi,
   wakeBot as wakeBotApi,
+  ApiRequestError,
   type BotCheck,
   type BotCheckPatch,
   type BotContinuity,
   type MemoryProposal,
-  type MemoryProposalList,
+  type MemoryProposalListWithExpiry,
   type BotContextPreview,
   type BotRecord,
   type BotWakeRecord,
@@ -206,6 +209,28 @@ function messageOf(cause: unknown, fallback: string): string {
   return cause instanceof Error && cause.message ? cause.message : fallback;
 }
 
+function proposalItemErrorsFrom(cause: unknown): Record<string, string> {
+  if (!(cause instanceof ApiRequestError) || !cause.payload || typeof cause.payload !== 'object') return {};
+  const payload = cause.payload as Record<string, unknown>;
+  const output: Record<string, string> = {};
+  const candidates = [payload.errors, payload.per_item_errors, payload.item_errors, payload.items];
+  for (const candidate of candidates) {
+    const entries: Array<[string | undefined, unknown]> = Array.isArray(candidate)
+      ? candidate.map(value => [undefined, value])
+      : candidate && typeof candidate === 'object' ? Object.entries(candidate) : [];
+    for (const [key, value] of entries) {
+      if (!value || typeof value !== 'object') continue;
+      const item = value as Record<string, unknown>;
+      const id = typeof item.id === 'string' ? item.id : typeof item.proposal_id === 'string' ? item.proposal_id : key;
+      if (!id) continue;
+      const code = typeof item.code === 'string' ? item.code : '';
+      const message = typeof item.message === 'string' ? item.message : '';
+      output[id] = [code, message].filter(Boolean).join(': ') || 'The proposal could not be applied.';
+    }
+  }
+  return output;
+}
+
 class BotsState {
   bots = $state<BotRecord[]>([]);
   loading = $state(false);
@@ -259,9 +284,10 @@ class BotsState {
    * Bots M013: the owner's memory-proposal review queue, keyed by bot id and
    * filtered by status. The panel loads it on open; apply/reject refetch it.
    */
-  proposalsByBot = $state<Record<string, MemoryProposalList>>({});
+  proposalsByBot = $state<Record<string, MemoryProposalListWithExpiry>>({});
   proposalsLoading = $state<Record<string, boolean>>({});
   proposalsError = $state<Record<string, string>>({});
+  proposalItemErrors = $state<Record<string, Record<string, string>>>({});
   /** The status filter each loaded queue used, so a refresh is faithful. */
   proposalStatusByBot = $state<Record<string, MemoryProposal['status']>>({});
   private proposalRequests = new Map<string, number>();
@@ -443,7 +469,7 @@ class BotsState {
   }
 
   /** Bots M013: the loaded proposal queue for one bot, or null before a load. */
-  memoryProposals(id: string): MemoryProposalList | null {
+  memoryProposals(id: string): MemoryProposalListWithExpiry | null {
     return this.proposalsByBot[id] ?? null;
   }
 
@@ -453,6 +479,10 @@ class BotsState {
 
   memoryProposalsErrorFor(id: string): string {
     return this.proposalsError[id] ?? '';
+  }
+
+  memoryProposalItemErrorsFor(botId: string): Record<string, string> {
+    return this.proposalItemErrors[botId] ?? {};
   }
 
   memoryProposalStatus(id: string): MemoryProposal['status'] {
@@ -521,6 +551,60 @@ class BotsState {
     } finally {
       this.actionBusy = '';
     }
+  }
+
+  /** Apply one all-or-nothing selection of pending proposals (1–100 unique ids). */
+  async bulkApplyMemoryProposals(
+    botId: string,
+    proposalIds: string[],
+    confirmProtected = false
+  ): Promise<boolean> {
+    const ids = Array.from(new Set(proposalIds.filter(Boolean))).slice(0, 100);
+    if (!ids.length || this.actionBusy === botId) return false;
+    const queueStatus = this.memoryProposalStatus(botId);
+    const existingErrors = { ...this.proposalItemErrors[botId] };
+    ids.forEach(id => delete existingErrors[id]);
+    this.proposalItemErrors = { ...this.proposalItemErrors, [botId]: existingErrors };
+    this.actionBusy = botId;
+    let succeeded = false;
+    try {
+      const result = confirmProtected
+        ? await bulkApplyMemoryProposalsApi(botId, ids, true)
+        : await bulkApplyMemoryProposalsApi(botId, ids);
+      succeeded = true;
+      toasts.success(`${result.applied} memory proposal${result.applied === 1 ? '' : 's'} applied.`);
+    } catch (cause) {
+      this.proposalItemErrors = { ...this.proposalItemErrors, [botId]: { ...existingErrors, ...proposalItemErrorsFrom(cause) } };
+      toasts.error(messageOf(cause, 'The selected memory proposals could not be applied.'));
+    } finally {
+      await this.loadMemoryProposals(botId, queueStatus);
+      if (succeeded && this.continuityPanelActive(botId)) await this.loadContinuity(botId);
+      this.actionBusy = '';
+    }
+    return succeeded;
+  }
+
+  /** Reject one all-or-nothing selection of pending proposals (1–100 unique ids). */
+  async bulkRejectMemoryProposals(botId: string, proposalIds: string[]): Promise<boolean> {
+    const ids = Array.from(new Set(proposalIds.filter(Boolean))).slice(0, 100);
+    if (!ids.length || this.actionBusy === botId) return false;
+    const queueStatus = this.memoryProposalStatus(botId);
+    const existingErrors = { ...this.proposalItemErrors[botId] };
+    ids.forEach(id => delete existingErrors[id]);
+    this.proposalItemErrors = { ...this.proposalItemErrors, [botId]: existingErrors };
+    this.actionBusy = botId;
+    let succeeded = false;
+    try {
+      const result = await bulkRejectMemoryProposalsApi(botId, ids);
+      succeeded = true;
+      toasts.success(`${result.rejected} memory proposal${result.rejected === 1 ? '' : 's'} rejected.`);
+    } catch (cause) {
+      toasts.error(messageOf(cause, 'The selected memory proposals could not be rejected.'));
+    } finally {
+      await this.loadMemoryProposals(botId, queueStatus);
+      this.actionBusy = '';
+    }
+    return succeeded;
   }
 
   /**

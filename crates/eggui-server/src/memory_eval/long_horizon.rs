@@ -888,6 +888,8 @@ Reason: {reason}",
                 Some(started.run.id.clone()),
                 error_code.map(str::to_owned),
                 error_message.map(str::to_owned),
+                0,
+                i64::MAX,
             )
             .await
             .unwrap();

@@ -1,0 +1,14 @@
+- heading "Memory health" [level=3]
+- paragraph: Health counts are labeled with the returned scope; unfiltered legacy responses are shown as global.
+- button "Refresh health"
+- paragraph: "Scope: Global memory"
+- list "Memory health counts":
+  - listitem: Active 3
+  - listitem: Cold 0
+  - listitem: Superseded 0
+  - listitem: Quarantined 0
+- paragraph: "Artifacts: 3 facts · 0 episodes · 0 summaries."
+- paragraph: "Protected: 1 pinned · 0 profile · 0 owner-edited."
+- paragraph: "Oldest active: Dec 19, 2026, 12:26 AM · Dirty awareness scopes: 1."
+- heading "Last maintenance run" [level=4]
+- paragraph: No maintenance run has completed yet.

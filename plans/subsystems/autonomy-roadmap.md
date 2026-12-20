@@ -11,6 +11,8 @@ plans the corrective work: a bounded, shorten-and-name open-messages section, th
 refusal clause A012 §4 requires, and the missing "20 long messages" test. A013 does
 not reverse A012 §4.
 
+The 2026-12-17 [memory and autonomy audit](../research/2026-12-17-memory-and-autonomy-audit.md) adds Agents 003 (autonomous memory write path and learning loop; WP1–WP4 closed, WP5 auto-apply remains ADR-gated; its migration is merged as `0076_run_tool_evidence.sql`) and Agents 004 (long-horizon continuity and wake resilience; closed; its migration is merged as `0077_wake_continuity.sql`). The 2026-12-18 corrective pass Agents 005 is closed at [005-status](../closure/agents/005-status.md): real provider failures classify and retry within the daily cap, only successful tool results receive evidence, protected bulk proposals require count-bearing confirmation, span markers follow extraction jobs, and a no-wake answer shows the owner an accessible notice. Agents 003 WP5 remains ADR-gated and deferred. The companion audit-line Memory M015 months-scale evaluation is closed at [015-status](../closure/memory/015-status.md); M004 remains unauthorized and v5 is not a default flip. The parallel audit line's migrations were merged after Space migration 0071 as `0072`–`0078`; the merged schema is 78.
+
 ## Final line gates
 
 The whole A001–A008 line was gated together once every milestone had landed, so
@@ -323,6 +325,9 @@ sees itself and the blackboard of its group.
 | A007 Agent tree and owner console | web `#/agents`, messages, notes, board | none | A004 |
 | Agents 001 Un-retire a retired bot or agent, scrollable tab pages | store `restore_agent`, owner lifecycle `restore`, web retired section | 45 | A007 |
 | Agents 002 A main agent that decides for itself | store autonomy and capability denials, server self-resolution, web tabbed console | 46 | A007 |
+| Agents 003 Autonomous memory write path and learning loop | store root folder/evidence/budgets, proposal bulk routes, proposals UI | 51 (delivered) | Agents 002; new ADR for WP5 |
+| Agents 004 Long-horizon continuity and wake resilience | wake retry/fairness, durable questions, compaction spans, owner question routes | 52 (delivered) | Memory M013 |
+| Agents 005 Agents 003/004 audit corrective pass | retry classification/cap, success-only evidence, protected bulk confirmation, span sync, no-wake notice | none | Agents 003/004; no new ADR |
 | A008 Portable export format 8 | agents, groups, messages, memory | none (formats 8–10) | A006 |
 | A009 Delegation budgets | share resolution, budget awareness, upward requests, blocking exhaustion | 57 | A003, A004 (ADR-0036) |
 | A010 Tool access and capability escalation | inherit by default, `tool:` grants at dispatch, widened work surfaces | 58 | A009 (ADR-0036) |
@@ -436,6 +441,12 @@ bot gets twenty slots for agents and a billion tokens a day. The owner keeps
 the last word by withdrawing one tool or plugin per bot. The agents tab is
 tabbed into Teams, Agents, Memory and Activity, and a group leader hangs under
 the main bot it works for.
+
+**Agents 003 — Autonomous memory write path and learning loop** (WP1–WP4 closed; WP5 remains ADR-gated). [Plan](../implementation/agents/003-autonomous-memory-write-path-and-learning-loop.md); [closure record](../closure/agents/003-status.md); corrective evidence [Agents 005](../closure/agents/005-status.md). Resolves the root bot's memory folder, adds bounded durable tool-result evidence and verbatim `memory_remember` writes, keeps ADR-0027 quarantine tiers with root auto-promotion only for task-result evidence, and adds one-transaction bulk proposal apply/reject with expiry awareness. No proposal auto-applies; WP5 auto-apply needs a new ADR. The corrective pass makes tool evidence success-only, requires count-bearing owner confirmation for protected bulk proposals and keeps span markers synchronized with extraction jobs.
+
+**Agents 004 — Long-horizon continuity and wake resilience** (closed). [Plan](../implementation/agents/004-long-horizon-continuity-and-wake-resilience.md); [closure record](../closure/agents/004-status.md); corrective evidence [Agents 005](../closure/agents/005-status.md). Bounded retry with backoff for transient wake failures, fair scheduling and configurable concurrency (default 2), durable non-blocking bot questions with owner answers and a notification wake, extraction-before-compaction markers and no-overwrite per-span level-1 summary nodes. The corrective pass classifies real provider failure codes, enforces the daily wake cap before retry insertion, synchronizes span done/failed markers with extraction jobs and shows an accessible notice when an answer scheduled no wake.
+
+**Agents 005 — Agents 003/004 audit corrective pass** (closed). [Plan](../implementation/agents/005-agents-003-004-audit-corrective.md); [closure record](../closure/agents/005-status.md). Corrects the 2026-12-18 audit defects without a migration or schema change; WP5 auto-apply remains deferred and no new ADR is introduced.
 
 **A008 — Portable export format 8** (implemented; portability; no SQL
 schema). [Closure](../closure/autonomy/008-status.md). Agents at any

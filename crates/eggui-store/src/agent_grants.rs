@@ -80,7 +80,11 @@ pub struct AgentGrantRequest {
 #[derive(Debug, Clone)]
 pub struct QuarantineMemoryRequest {
     pub agent_id: String,
-    pub item_id: String,
+    pub item_id: Option<String>,
+    pub evidence_id: Option<String>,
+    pub current_run_id: Option<String>,
+    /// Store may promote only when this is a root task-result write.
+    pub promote_task_result: bool,
     pub title: String,
     pub content: String,
     pub kind: String,
@@ -979,6 +983,9 @@ impl Store {
         let QuarantineMemoryRequest {
             agent_id,
             item_id,
+            evidence_id,
+            current_run_id,
+            promote_task_result,
             title,
             content,
             kind,
@@ -987,6 +994,9 @@ impl Store {
             entities,
             now,
         } = request;
+        if item_id.is_some() == evidence_id.is_some() {
+            return Err(StoreError(MEMORY_EVIDENCE_INVALID.into()));
+        }
         let title = title.trim().to_owned();
         let content = content.trim().to_owned();
         let normalized_quote = normalize_quote(&quote);
@@ -1005,6 +1015,7 @@ impl Store {
             ]
             .contains(&kind.as_str())
             || normalized_quote.is_empty()
+            || quote.len() > 512
             || normalized_quote.len() > 512
             || rationale.trim().is_empty()
             || rationale.len() > 1000
@@ -1031,37 +1042,57 @@ impl Store {
         self.call(move |connection| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let owner = tx.query_row(
-                "SELECT a.lifetime,a.state,a.folder_id,a.conversation_id,a.kind FROM agents a WHERE a.id=?1",
-                [&agent_id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?)),
+                "SELECT a.lifetime,a.state,a.conversation_id,a.kind,a.parent_agent_id FROM agents a WHERE a.id=?1",
+                [&agent_id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?)),
             ).optional()?.ok_or_else(|| StoreError(AGENT_UNKNOWN.into()))?;
-            let (lifetime,state,folder_id,conversation_id,_kind)=owner;
+            let (lifetime,state,conversation_id,agent_kind,parent_agent_id)=owner;
+            let folder_id=resolve_agent_memory_folder(&tx,&agent_id)?;
             if lifetime != "persistent" || state != "active" || folder_id.is_none() {
                 return Err(StoreError("Only active persistent agents can remember.".into()));
             }
-            let result_json: Option<String> = tx.query_row(
-                "SELECT result_json FROM task_items WHERE id=?1 AND assignee_agent_id=?2",
-                params![item_id,agent_id],|r|r.get(0),
-            ).optional()?.flatten();
-            let evidence = result_json.and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                .and_then(|value| value.get("evidence").cloned())
-                .map(extract_evidence_strings).unwrap_or_default();
-            if !evidence.iter().any(|source| normalize_quote(source).contains(&normalized_quote)) {
-                let entry = AgentAuditEntry { id:Uuid::new_v4().to_string(),agent_id:Some(agent_id.clone()),group_id:None,run_id:None,kind:"memory_write_denied".into(),capability:Some("memory:own".into()),server_id:None,tool_id:None,outcome:"denied".into(),detail_json:json!({"reason":"evidence_unresolved","item_id":item_id}).to_string(),created_at_ms:now };
-                audit_tx(&tx,&entry)?;
-                tx.commit()?;
-                return Err(StoreError(MEMORY_EVIDENCE_INVALID.into()));
-            }
-            let folder_id = folder_id.ok_or_else(|| StoreError(AGENT_GRANT_INVALID.into()))?;
-            let id = Uuid::new_v4().to_string();
-            let content_hash = format!("{:x}",sha2::Sha256::digest(format!("{}\n{}",title,content).as_bytes()));
+            let (source_label,source_excerpt,source_run_id,is_task_result)=if let Some(item_id)=item_id.as_deref() {
+                let result_json: Option<String> = tx.query_row(
+                    "SELECT result_json FROM task_items WHERE id=?1 AND assignee_agent_id=?2",
+                    params![item_id,agent_id],|r|r.get(0),
+                ).optional()?.flatten();
+                let evidence = result_json.and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .and_then(|value| value.get("evidence").cloned())
+                    .map(extract_evidence_strings).unwrap_or_default();
+                if !evidence.iter().any(|source| normalize_quote(source).contains(&normalized_quote)) {
+                    let entry = AgentAuditEntry { id:Uuid::new_v4().to_string(),agent_id:Some(agent_id.clone()),group_id:None,run_id:current_run_id.clone(),kind:"memory_write_denied".into(),capability:Some("memory:own".into()),server_id:None,tool_id:None,outcome:"denied".into(),detail_json:json!({"reason":"evidence_unresolved","item_id":item_id}).to_string(),created_at_ms:now };
+                    audit_tx(&tx,&entry)?; tx.commit()?; return Err(StoreError(MEMORY_EVIDENCE_INVALID.into()));
+                }
+                ("Agent task evidence".to_owned(),normalized_quote.clone(),current_run_id.clone(),true)
+            } else {
+                let evidence_id=evidence_id.as_deref().ok_or_else(||StoreError(MEMORY_EVIDENCE_INVALID.into()))?;
+                let run_id=current_run_id.as_deref().ok_or_else(||StoreError(MEMORY_EVIDENCE_INVALID.into()))?;
+                let row=tx.query_row("SELECT tool_name,excerpt FROM run_tool_evidence WHERE id=?1 AND agent_id=?2 AND run_id=?3 AND expires_at_ms>?4",params![evidence_id,agent_id,run_id,now],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
+                let Some((tool_name,excerpt))=row else {
+                    let entry=AgentAuditEntry{id:Uuid::new_v4().to_string(),agent_id:Some(agent_id.clone()),group_id:None,run_id:Some(run_id.to_owned()),kind:"memory_write_denied".into(),capability:Some("memory:own".into()),server_id:None,tool_id:None,outcome:"denied".into(),detail_json:json!({"reason":"evidence_unresolved","evidence_id":evidence_id}).to_string(),created_at_ms:now};
+                    audit_tx(&tx,&entry)?;tx.commit()?;return Err(StoreError(MEMORY_EVIDENCE_INVALID.into()));
+                };
+                if quote.is_empty() || !excerpt.contains(&quote) {
+                    let entry=AgentAuditEntry{id:Uuid::new_v4().to_string(),agent_id:Some(agent_id.clone()),group_id:None,run_id:Some(run_id.to_owned()),kind:"memory_write_denied".into(),capability:Some("memory:own".into()),server_id:None,tool_id:None,outcome:"denied".into(),detail_json:json!({"reason":"evidence_unresolved","evidence_id":evidence_id}).to_string(),created_at_ms:now};
+                    audit_tx(&tx,&entry)?;tx.commit()?;return Err(StoreError(MEMORY_EVIDENCE_INVALID.into()));
+                }
+                (tool_name,quote.clone(),Some(run_id.to_owned()),false)
+            };
+            let promote=promote_task_result && is_task_result && agent_kind=="main" && parent_agent_id.is_none();
+            // Re-resolve in the write transaction immediately before inserting;
+            // a root can only use its own bot folder, never a descendant folder.
+            let folder_id=resolve_agent_memory_folder(&tx,&agent_id)?
+                .ok_or_else(||StoreError(AGENT_GRANT_INVALID.into()))?;
+            let id=Uuid::new_v4().to_string();
+            let content_hash=format!("{:x}",sha2::Sha256::digest(format!("{}\n{}",title,content).as_bytes()));
+            let status=if promote {"active"} else {"quarantined"};
             tx.execute(
-                "INSERT INTO memories(id,scope,folder_id,kind,title,content,retrieval_keys,confidence,importance,sensitivity,pinned,origin,status,valid_from_ms,valid_to_ms,superseded_by,source_conversation_id,source_message_id,source_run_id,source_label,source_excerpt,created_at_ms,updated_at_ms,last_used_at_ms,use_count,user_edited,content_hash,evidence_role,superseded_reason) VALUES(?1,'project',?2,?3,?4,?5,'',0.5,3,'normal',0,'autonomous','quarantined',?6,NULL,NULL,?7,NULL,NULL,'Agent task evidence',?8,?6,?6,NULL,0,0,?9,'assistant',NULL)",
-                params![id,folder_id,kind,title,content,now,conversation_id,normalized_quote,content_hash],
+                "INSERT INTO memories(id,scope,folder_id,kind,title,content,retrieval_keys,confidence,importance,sensitivity,pinned,origin,status,valid_from_ms,valid_to_ms,superseded_by,source_conversation_id,source_message_id,source_run_id,source_label,source_excerpt,created_at_ms,updated_at_ms,last_used_at_ms,use_count,user_edited,content_hash,evidence_role,superseded_reason) VALUES(?1,'project',?2,?3,?4,?5,'',0.5,3,'normal',0,'autonomous',?6,?7,NULL,NULL,?8,NULL,?9,?10,?11,?7,?7,NULL,0,0,?12,'assistant',NULL)",
+                params![id,folder_id,kind,title,content,status,now,conversation_id,source_run_id,source_label,source_excerpt,content_hash],
             )?;
             for (entity,display) in &normalized_entities {
                 tx.execute("INSERT INTO memory_entities(memory_id,entity,display) VALUES(?1,?2,?3)",params![id,entity,display])?;
             }
-            let entry = AgentAuditEntry { id:Uuid::new_v4().to_string(),agent_id:Some(agent_id),group_id:None,run_id:None,kind:"memory_quarantined".into(),capability:Some("memory:own".into()),server_id:None,tool_id:None,outcome:"quarantined".into(),detail_json:json!({"memory_id":id,"item_id":item_id,"rationale":rationale.trim()}).to_string(),created_at_ms:now };
+            let entry = AgentAuditEntry { id:Uuid::new_v4().to_string(),agent_id:Some(agent_id),group_id:None,run_id:source_run_id.clone(),kind:if promote {"memory_promoted"} else {"memory_quarantined"}.into(),capability:Some("memory:own".into()),server_id:None,tool_id:None,outcome:if promote {"promoted"} else {"quarantined"}.into(),detail_json:json!({"memory_id":id,"item_id":item_id,"evidence_id":evidence_id,"rationale":rationale.trim()}).to_string(),created_at_ms:now };
             audit_tx(&tx,&entry)?;
             let row=tx.query_row("SELECT id,title,content,kind,origin,status,confidence,evidence_role,created_at_ms,updated_at_ms FROM memories WHERE id=?1",[&id],row_quarantined)?;
             tx.commit()?;
@@ -1084,11 +1115,9 @@ impl Store {
     /// can enter it, and the aggregate is bounded to two items and 2 KiB.
     pub async fn quarantined_memory_segment(&self, agent_id: String) -> Result<String, StoreError> {
         self.call(move |connection| {
-            let folder: Option<String> = connection.query_row(
-                "SELECT folder_id FROM agents WHERE id=?1 AND lifetime='persistent' AND state='active'",
-                [&agent_id],|r|r.get(0),
-            ).optional()?.flatten();
-            let Some(folder)=folder else { return Ok(String::new()); };
+            let active: bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM agents WHERE id=?1 AND lifetime='persistent' AND state='active')",[&agent_id],|r|r.get(0))?;
+            if !active { return Ok(String::new()); }
+            let Some(folder)=resolve_agent_memory_folder(connection,&agent_id)? else { return Ok(String::new()); };
             let mut statement=connection.prepare("SELECT id,title,content FROM memories WHERE folder_id=?1 AND origin='autonomous' AND status='quarantined' AND kind!='profile' AND pinned=0 ORDER BY updated_at_ms DESC,id LIMIT 2")?;
             let rows=statement.query_map([folder],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?.collect::<Result<Vec<_>,_>>()?;
             let mut segment=String::new();
@@ -1189,6 +1218,16 @@ impl Store {
             tx.commit()?;Ok(ids)
         }).await
     }
+}
+
+fn resolve_agent_memory_folder(
+    connection: &Connection,
+    agent_id: &str,
+) -> Result<Option<String>, StoreError> {
+    Ok(connection.query_row(
+        "SELECT COALESCE(a.folder_id,bf.id) FROM agents a LEFT JOIN bots b ON b.id=a.bot_id LEFT JOIN folders bf ON bf.bot_id=b.id WHERE a.id=?1",
+        [agent_id], |row| row.get(0),
+    ).optional()?.flatten())
 }
 
 fn normalize_quote(value: &str) -> String {
@@ -1656,7 +1695,10 @@ mod tests {
         let rejected = store
             .quarantine_memory(QuarantineMemoryRequest {
                 agent_id: lead.id.clone(),
-                item_id: "a006-item".into(),
+                item_id: Some("a006-item".into()),
+                evidence_id: None,
+                current_run_id: None,
+                promote_task_result: false,
                 title: "Invented claim".into(),
                 content: "This prose is unsupported.".into(),
                 kind: "fact".into(),
@@ -1670,7 +1712,10 @@ mod tests {
         let item = store
             .quarantine_memory(QuarantineMemoryRequest {
                 agent_id: lead.id.clone(),
-                item_id: "a006-item".into(),
+                item_id: Some("a006-item".into()),
+                evidence_id: None,
+                current_run_id: None,
+                promote_task_result: false,
                 title: "Deployment window".into(),
                 content: "The deployment is scheduled Friday.".into(),
                 kind: "fact".into(),
@@ -1690,7 +1735,10 @@ mod tests {
         let second = store
             .quarantine_memory(QuarantineMemoryRequest {
                 agent_id: lead.id.clone(),
-                item_id: "a006-item".into(),
+                item_id: Some("a006-item".into()),
+                evidence_id: None,
+                current_run_id: None,
+                promote_task_result: false,
                 title: "Second bounded note".into(),
                 content: "x".repeat(800),
                 kind: "fact".into(),
@@ -1704,7 +1752,10 @@ mod tests {
         let third = store
             .quarantine_memory(QuarantineMemoryRequest {
                 agent_id: lead.id.clone(),
-                item_id: "a006-item".into(),
+                item_id: Some("a006-item".into()),
+                evidence_id: None,
+                current_run_id: None,
+                promote_task_result: false,
                 title: "Third bounded note".into(),
                 content: "y".repeat(800),
                 kind: "fact".into(),

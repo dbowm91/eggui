@@ -2,6 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiRequestError,
   addPlugin,
+  answerQuestion,
+  botMemoryProposals,
+  bulkApplyMemoryProposals,
+  bulkRejectMemoryProposals,
   allowBotCapability,
   denyBotCapability,
   getAgentActivity,
@@ -49,6 +53,7 @@ import {
   testPlugin,
   updateAppSettings,
   updateFolder,
+  updateMemory,
   type AppSettings
 } from './api';
 
@@ -181,8 +186,8 @@ describe('memory API', () => {
   it('encodes list filters', async () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify([])));
     vi.stubGlobal('fetch', fetchMock);
-    await memories({ q: 'dark mode', scope: 'project', folder_id: 'folder 1', status: 'active', pinned: true, limit: 25, offset: 50 });
-    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/memories?q=dark+mode&scope=project&folder_id=folder+1&status=active&pinned=true&limit=25&offset=50');
+    await memories({ q: 'dark mode', scope: 'project', folder_id: 'folder 1', status: 'active', pinned: true, cold: true, limit: 25, offset: 50 });
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/memories?q=dark+mode&scope=project&folder_id=folder+1&status=active&pinned=true&cold=true&limit=25&offset=50');
   });
 
   it('creates memory with the typed payload', async () => {
@@ -213,7 +218,7 @@ describe('memory API', () => {
     expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({ scope: 'project', folder_id: 'folder-1' });
   });
 
-  it('loads the bounded memory status overview', async () => {
+  it('keeps the unfiltered memory status request available without arguments', async () => {
     const status = {
       memory_enabled: true,
       auto_capture: true,
@@ -227,6 +232,84 @@ describe('memory API', () => {
     await expect(memoryStatus()).resolves.toEqual(status);
     expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/memories/status');
     expect(fetchMock.mock.calls[0][1].headers.Accept).toBe('application/json');
+  });
+
+  it('requests global memory status explicitly', async () => {
+    const status = { memory_enabled: true, global_items: 4 };
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(status)));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(memoryStatus({ scope: 'global' })).resolves.toEqual(status);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/memories/status?scope=global');
+  });
+
+  it('requests project memory status for the selected folder', async () => {
+    const status = { memory_enabled: true, project_items: 2 };
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(status)));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(memoryStatus({ scope: 'project', folder_id: 'folder/1' })).resolves.toEqual(status);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/memories/status?scope=project&folder_id=folder%2F1');
+  });
+  it('sends the M014 cold lifecycle patch as JSON', async () => {
+    const updated = { id: 'memory/1', cold: true };
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(updated)));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(updateMemory('memory/1', { cold: true })).resolves.toEqual(updated);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/memories/memory%2F1');
+    expect(fetchMock.mock.calls[0][1].method).toBe('PATCH');
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({ cold: true });
+  });
+
+  it('sends bulk proposal ids and loads expiry fields from the expired filter', async () => {
+    const expired = { pending: 0, proposals: [{ id: 'p1', expires_at_ms: 100, stale_reason: 'target_missing' }] };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ applied: 2 })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ rejected: 1 })))
+      .mockResolvedValueOnce(new Response(JSON.stringify(expired)));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(bulkApplyMemoryProposals('bot/1', ['p1', 'p2'])).resolves.toEqual({ applied: 2 });
+    await expect(bulkRejectMemoryProposals('bot/1', ['p3'])).resolves.toEqual({ rejected: 1 });
+    await expect(botMemoryProposals('bot/1', 'expired')).resolves.toEqual(expired);
+
+    expect(fetchMock.mock.calls.map(call => call[0])).toEqual([
+      '/api/v1/bots/bot%2F1/memory-proposals/bulk-apply',
+      '/api/v1/bots/bot%2F1/memory-proposals/bulk-reject',
+      '/api/v1/bots/bot%2F1/memory-proposals?status=expired'
+    ]);
+    expect(fetchMock.mock.calls.slice(0, 2).map(call => call[1].method)).toEqual(['POST', 'POST']);
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({
+      ids: ['p1', 'p2'],
+      confirm_protected: false
+    });
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body as string)).toEqual({ ids: ['p3'] });
+  });
+
+  it('sends explicit protected confirmation for a bulk apply', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ applied: 1 })));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(bulkApplyMemoryProposals('bot/1', ['p1'], true)).resolves.toEqual({ applied: 1 });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({
+      ids: ['p1'],
+      confirm_protected: true
+    });
+  });
+
+  it('accepts the additive wake_scheduled answer result', async () => {
+    const result = { answered: true, wake_scheduled: false };
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(result)));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(answerQuestion('question-1', [
+      { question_id: 'q1', option_id: null, text: 'continue', skipped: false }
+    ])).resolves.toEqual(result);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/questions/question-1/answer');
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({
+      answers: [{ question_id: 'q1', option_id: null, text: 'continue', skipped: false }]
+    });
   });
 });
 

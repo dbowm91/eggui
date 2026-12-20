@@ -242,6 +242,11 @@ import type {
 } from './client-api.generated';
 export type * from './client-api.generated';
 
+export type MemoryProposalWithExpiry = MemoryProposal & { expires_at_ms?: number; stale_reason?: string | null };
+export type MemoryProposalListWithExpiry = MemoryProposalList & { proposals: MemoryProposalWithExpiry[] };
+export type QuestionAnswerResult = { answered: boolean; wake_scheduled?: boolean };
+export type BulkMemoryProposalRequest = { ids: string[]; confirm_protected?: boolean };
+
 
 
 
@@ -265,13 +270,16 @@ export class ApiRequestError extends Error {
   readonly code: string;
   /** Retry hint in milliseconds for a typed retryable error (for example a busy sandbox). */
   readonly retryAfterMs?: number;
+  /** Structured server error data, preserved for batch conflict details. */
+  readonly payload?: unknown;
 
-  constructor(status: number, code: string, message: string, retryAfterMs?: number) {
+  constructor(status: number, code: string, message: string, retryAfterMs?: number, payload?: unknown) {
     super(message);
     this.name = 'ApiRequestError';
     this.status = status;
     this.code = code;
     this.retryAfterMs = retryAfterMs;
+    this.payload = payload;
   }
 }
 
@@ -464,8 +472,8 @@ export async function question(questionId: string): Promise<QuestionSet> {
 }
 
 /** Questions M001: answer a pending question set and wake the run. */
-export async function answerQuestion(questionId: string, answers: QuestionAnswer[]): Promise<void> {
-  await request(`/api/v1/questions/${encodeURIComponent(questionId)}/answer`, {
+export async function answerQuestion(questionId: string, answers: QuestionAnswer[]): Promise<QuestionAnswerResult> {
+  return request(`/api/v1/questions/${encodeURIComponent(questionId)}/answer`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ answers })
@@ -872,10 +880,31 @@ export async function botContextPreview(
 export async function botMemoryProposals(
   id: string,
   status: 'pending' | 'applied' | 'rejected' | 'expired' = 'pending'
-): Promise<MemoryProposalList> {
+): Promise<MemoryProposalListWithExpiry> {
   return request(
     `/api/v1/bots/${encodeURIComponent(id)}/memory-proposals?status=${encodeURIComponent(status)}`
   );
+}
+/** Bots M014: atomically apply selected pending proposals. */
+export async function bulkApplyMemoryProposals(
+  id: string,
+  ids: string[],
+  confirmProtected = false
+): Promise<{ applied: number }> {
+  const body: BulkMemoryProposalRequest = { ids, confirm_protected: confirmProtected };
+  return request(`/api/v1/bots/${encodeURIComponent(id)}/memory-proposals/bulk-apply`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+}
+/** Bots M014: atomically reject selected pending proposals. */
+export async function bulkRejectMemoryProposals(id: string, ids: string[]): Promise<{ rejected: number }> {
+  return request(`/api/v1/bots/${encodeURIComponent(id)}/memory-proposals/bulk-reject`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ids })
+  });
 }
 /** Bots M013: apply one pending proposal. A protected target needs confirmation. */
 export async function applyMemoryProposal(
@@ -954,13 +983,21 @@ export async function memories(query: MemoryListQuery = {}): Promise<MemoryListE
   if (query.folder_id) params.set('folder_id', query.folder_id);
   if (query.status) params.set('status', query.status);
   if (query.pinned !== undefined) params.set('pinned', query.pinned ? 'true' : 'false');
+  if (query.cold !== undefined) params.set('cold', query.cold ? 'true' : 'false');
   if (query.limit !== undefined) params.set('limit', String(query.limit));
   if (query.offset !== undefined) params.set('offset', String(query.offset));
   const suffix = params.toString();
   return request(`/api/v1/memories${suffix ? `?${suffix}` : ''}`);
 }
-export async function memoryStatus(): Promise<MemoryStatusOverview> {
-  return request('/api/v1/memories/status');
+export type MemoryStatusTarget =
+  | { scope: 'global' }
+  | { scope: 'project'; folder_id: string };
+
+export async function memoryStatus(target?: MemoryStatusTarget): Promise<MemoryStatusOverview> {
+  if (!target) return request('/api/v1/memories/status');
+  const params = new URLSearchParams({ scope: target.scope });
+  if (target.scope === 'project') params.set('folder_id', target.folder_id);
+  return request(`/api/v1/memories/status?${params.toString()}`);
 }
 export async function consolidateMemories(scope: MemoryScope, folderId?: string): Promise<MemoryConsolidateResult> {
   const body = scope === 'project' ? { scope, folder_id: folderId } : { scope };
@@ -1284,8 +1321,10 @@ async function apiErrorFromResponse(response: Response, fallback: string): Promi
   let code = 'request_failed';
   let message = fallback;
   let retryAfterMs: number | undefined;
+  let payload: unknown;
   try {
-    const error = await response.json() as ApiError;
+    payload = await response.json();
+    const error = payload as ApiError;
     if (error.code) code = error.code;
     if (error.message) message = error.message;
     if (typeof error.retry_after_ms === 'number'
@@ -1294,7 +1333,7 @@ async function apiErrorFromResponse(response: Response, fallback: string): Promi
       retryAfterMs = Math.min(error.retry_after_ms, 60_000);
     }
   } catch { /* Keep the bounded generic status message. */ }
-  return new ApiRequestError(response.status, code, message, retryAfterMs);
+  return new ApiRequestError(response.status, code, message, retryAfterMs, payload);
 }
 
 

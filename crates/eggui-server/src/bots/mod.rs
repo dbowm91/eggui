@@ -7,7 +7,7 @@
 use axum::{
     Json,
     body::Bytes,
-    extract::{Path as AxumPath, Query},
+    extract::{Path as AxumPath, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -53,6 +53,10 @@ pub(crate) async fn maintain(state: &AppState) {
     // even if the owner never opens the bot settings panel again.
     let _ = state.store.expire_bot_mcp_approvals(None, now_ms()).await;
     wakes::watchdog(state).await;
+    let now = now_ms();
+    let _ = state.store.prune_run_tool_evidence(now, 500).await;
+    let _ = state.store.prune_bot_questions(now, 500).await;
+    let _ = state.store.retry_compaction_extraction_spans(20).await;
     compaction::run(state).await;
     dream::schedule_due(state).await;
     // Bots M011: deterministic checks run after the dream pass, at most two per
@@ -1479,6 +1483,98 @@ pub(crate) async fn reject_memory_proposal_route(
     }
 }
 
+#[derive(Deserialize)]
+pub(crate) struct BulkMemoryProposalRequest {
+    pub ids: Vec<String>,
+    #[serde(default)]
+    pub confirm_protected: bool,
+}
+
+/// Atomically applies a selected set. The store revalidates every proposal and
+/// rolls the whole batch back when any member is stale or no longer applicable.
+pub(crate) async fn bulk_apply_memory_proposals_route(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = check_bot_exists(&state, &id).await {
+        return response;
+    }
+    let request = match serde_json::from_slice::<BulkMemoryProposalRequest>(&body) {
+        Ok(request) => request,
+        Err(_) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                "Send {\"ids\":[proposal ids]}.",
+            );
+        }
+    };
+    match state
+        .store
+        .bulk_apply_memory_proposals(id, request.ids, request.confirm_protected, now_ms())
+        .await
+    {
+        Ok(eggui_store::MemoryProposalBatchOutcome::Applied { memory_ids }) => {
+            changed(&state);
+            Json(serde_json::json!({"status":"applied","applied":memory_ids.len(),"memory_ids":memory_ids})).into_response()
+        }
+        Ok(eggui_store::MemoryProposalBatchOutcome::Failed { errors }) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"status":"failed","errors":errors})),
+        )
+            .into_response(),
+        Ok(eggui_store::MemoryProposalBatchOutcome::Rejected { .. }) => store_error(),
+        Err(_) => store_error(),
+    }
+}
+
+/// Atomically rejects the selected set without applying or editing proposal content.
+pub(crate) async fn bulk_reject_memory_proposals_route(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = check_bot_exists(&state, &id).await {
+        return response;
+    }
+    let request = match serde_json::from_slice::<BulkMemoryProposalRequest>(&body) {
+        Ok(request) => request,
+        Err(_) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                "Send {\"ids\":[proposal ids]}.",
+            );
+        }
+    };
+    match state
+        .store
+        .bulk_reject_memory_proposals(id, request.ids, None, now_ms())
+        .await
+    {
+        Ok(eggui_store::MemoryProposalBatchOutcome::Rejected { count }) => {
+            changed(&state);
+            Json(serde_json::json!({"status":"rejected","rejected":count})).into_response()
+        }
+        Ok(eggui_store::MemoryProposalBatchOutcome::Failed { errors }) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"status":"failed","errors":errors})),
+        )
+            .into_response(),
+        Ok(eggui_store::MemoryProposalBatchOutcome::Applied { .. }) => store_error(),
+        Err(_) => store_error(),
+    }
+}
+
+async fn check_bot_exists(state: &AppState, id: &str) -> Result<(), Response> {
+    match state.store.get_bot(id.to_owned()).await {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(bot_not_found()),
+        Err(_) => Err(store_error()),
+    }
+}
+
 /// The branch a proposal's evidence came from. The bot has one conversation and
 /// one selected branch; the branch that holds the quoted message is the one to
 /// re-resolve against.
@@ -1810,6 +1906,158 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::CREATED);
         json_body(response).await
+    }
+
+    fn batch_proposal(
+        bot_id: &str,
+        folder_id: &str,
+        title: &str,
+        requires_owner: bool,
+    ) -> eggui_store::NewMemoryProposal {
+        eggui_store::NewMemoryProposal {
+            bot_id: bot_id.into(),
+            folder_id: folder_id.into(),
+            action: "promote".into(),
+            target_memory_id: None,
+            title: title.into(),
+            content: format!("{title} content."),
+            kind: "fact".into(),
+            retrieval_keys: None,
+            entities: Vec::new(),
+            importance: Some(4),
+            confidence: Some(0.7),
+            evidence_quote: "The owner said the portal migration lands in March.".into(),
+            evidence_message_id: None,
+            evidence_role: Some("owner".into()),
+            rationale: "A grounded candidate.".into(),
+            requires_owner,
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_apply_route_requires_and_passes_protected_confirmation() {
+        let (_directory, state) = test_state().await;
+        let router = app(state.clone());
+        let bot = create_bot(&router, "Proposal owner").await;
+        let bot_id = bot["id"].as_str().unwrap().to_owned();
+        let folder_id = bot["folder_id"].as_str().unwrap().to_owned();
+        let conversation_id = bot["conversation_id"].as_str().unwrap().to_owned();
+        state
+            .store
+            .begin_run(eggui_store::BeginRun {
+                conversation_id,
+                user_content: "The owner said the portal migration lands in March.".into(),
+                tool: None,
+                attachments: Vec::new(),
+                evidence_ids: Vec::new(),
+                model_connection_id: "fixture-connection".into(),
+                model_id: "fixture-model".into(),
+                scheduled_task_run_id: None,
+            })
+            .await
+            .unwrap();
+        let protected = state
+            .store
+            .create_memory_proposal(batch_proposal(
+                &bot_id,
+                &folder_id,
+                "Protected candidate",
+                true,
+            ))
+            .await
+            .unwrap();
+        let ordinary = state
+            .store
+            .create_memory_proposal(batch_proposal(
+                &bot_id,
+                &folder_id,
+                "Ordinary candidate",
+                false,
+            ))
+            .await
+            .unwrap();
+        let route = format!("/api/v1/bots/{bot_id}/memory-proposals/bulk-apply");
+
+        let defaulted: BulkMemoryProposalRequest =
+            serde_json::from_value(serde_json::json!({"ids": []})).unwrap();
+        assert!(!defaulted.confirm_protected);
+
+        let response = router
+            .clone()
+            .oneshot(http(
+                "POST",
+                route.clone(),
+                Some(serde_json::json!({
+                    "ids": [protected.id, ordinary.id],
+                    "confirm_protected": false
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let failed = json_body(response).await;
+        let errors = failed["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["id"], protected.id);
+        assert_eq!(
+            errors[0]["code"],
+            eggui_store::MEMORY_PROPOSAL_NEEDS_CONFIRMATION
+        );
+        for id in [&protected.id, &ordinary.id] {
+            assert_eq!(
+                state
+                    .store
+                    .memory_proposal(id.clone())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "pending"
+            );
+        }
+        assert!(
+            state
+                .store
+                .list_memories(Default::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let response = router
+            .oneshot(http(
+                "POST",
+                route,
+                Some(serde_json::json!({
+                    "ids": [protected.id, ordinary.id],
+                    "confirm_protected": true
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_body(response).await["applied"], 2);
+        for id in [&protected.id, &ordinary.id] {
+            assert_eq!(
+                state
+                    .store
+                    .memory_proposal(id.clone())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "applied"
+            );
+        }
+        assert_eq!(
+            state
+                .store
+                .list_memories(Default::default())
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     /// One due wake for the bot, using the same local-day bounds as the route.
@@ -3437,6 +3685,8 @@ mod tests {
                 None,
                 None,
                 None,
+                0,
+                i64::MAX,
             )
             .await
             .unwrap();
@@ -3999,6 +4249,8 @@ mod tests {
                 None,
                 None,
                 None,
+                0,
+                i64::MAX,
             )
             .await
             .unwrap();
