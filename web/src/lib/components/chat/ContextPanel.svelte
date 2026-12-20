@@ -508,7 +508,7 @@
 
   .bot-context-size {
     color: var(--muted);
-    font: 11px/1.4 var(--font-mono);
+    font: 12px/1.4 var(--font-mono);
   }
 
   .bot-context-memory {
@@ -520,7 +520,7 @@
   .bot-context-memory h3 {
     margin: 0;
     color: var(--muted);
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 650;
     letter-spacing: 0.04em;
     text-transform: uppercase;

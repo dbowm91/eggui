@@ -222,7 +222,7 @@
   .bundle-section-label {
     margin: 0 0 4px;
     color: var(--muted);
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 650;
     letter-spacing: 0.04em;
     text-transform: uppercase;
@@ -381,7 +381,7 @@
   .source-url {
     margin: 2px 0 0;
     color: var(--faint);
-    font: 11px/1.4 var(--font-mono);
+    font: 12px/1.4 var(--font-mono);
     overflow-wrap: anywhere;
   }
 
@@ -391,7 +391,7 @@
     gap: 4px 8px;
     margin: 3px 0 0;
     color: var(--muted);
-    font-size: 11px;
+    font-size: 12px;
   }
 
   .source-id {

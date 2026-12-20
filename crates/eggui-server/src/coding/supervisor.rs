@@ -17,6 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::locks::RecoverPoison as _;
 use eggui_store::{
     CHECK_WORKSPACE_KIND, CODING_WORKSPACE_KIND, CodingWorkspace, NewCodingWorkspace, Store,
 };
@@ -335,9 +336,11 @@ impl WorkspaceSupervisor {
 
     /// Shorten the boot wait for tests and development.
     pub fn with_boot_timeout(self, timeout: Duration) -> Self {
-        if let Ok(mut current) = self.inner.boot_timeout.lock() {
-            *current = timeout;
-        }
+        *self
+            .inner
+            .boot_timeout
+            .lock()
+            .recover("coding boot timeout") = timeout;
         self
     }
 
@@ -346,20 +349,21 @@ impl WorkspaceSupervisor {
     }
 
     fn boot_timeout(&self) -> Duration {
-        self.inner
+        *self
+            .inner
             .boot_timeout
             .lock()
-            .map(|timeout| *timeout)
-            .unwrap_or(DEFAULT_BOOT_TIMEOUT)
+            .recover("coding boot timeout")
     }
 
     // ---- registry helpers -------------------------------------------------
 
     fn lock_for(&self, id: &str) -> Arc<Mutex<()>> {
-        let mut locks = match self.inner.locks.lock() {
-            Ok(locks) => locks,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut locks = self
+            .inner
+            .locks
+            .lock()
+            .recover("coding workspace lock registry");
         Arc::clone(
             locks
                 .entry(id.to_owned())
@@ -368,10 +372,11 @@ impl WorkspaceSupervisor {
     }
 
     fn mark_active(&self, id: &str) -> WorkspaceActivity {
-        let mut active = match self.inner.active.lock() {
-            Ok(active) => active,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut active = self
+            .inner
+            .active
+            .lock()
+            .recover("coding workspace activity");
         active.insert(id.to_owned());
         drop(active);
         WorkspaceActivity {
@@ -389,10 +394,11 @@ impl WorkspaceSupervisor {
     }
 
     pub fn is_active(&self, id: &str) -> bool {
-        match self.inner.active.lock() {
-            Ok(active) => active.contains(id),
-            Err(poisoned) => poisoned.into_inner().contains(id),
-        }
+        self.inner
+            .active
+            .lock()
+            .recover("coding workspace activity")
+            .contains(id)
     }
 
     async fn helper_ids(&self) -> Vec<String> {
@@ -2138,10 +2144,11 @@ pub struct WorkspaceActivity {
 
 impl Drop for WorkspaceActivity {
     fn drop(&mut self) {
-        let mut active = match self.inner.active.lock() {
-            Ok(active) => active,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut active = self
+            .inner
+            .active
+            .lock()
+            .recover("coding workspace activity");
         active.remove(&self.id);
     }
 }

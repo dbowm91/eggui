@@ -32,6 +32,8 @@ use eggui_store::{
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::lifecycle::sleep_or_shutdown;
+use crate::locks::RecoverPoison as _;
 use crate::schedule::{self, ScheduleRequest};
 use crate::{AppState, api_error, now_ms, spawn_dispatch_run, store_error};
 
@@ -46,7 +48,10 @@ pub(crate) const BOT_MAINTENANCE_INTERVAL_MS: i64 = 5 * 60 * 1000;
 const MAX_FINDINGS_CHARS: usize = 8 * 1024;
 const TRIGGER_PREFIX: &str = "Scheduled run";
 
-pub(crate) fn spawn(state: AppState) {
+pub(crate) fn spawn(
+    state: AppState,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         if let Err(error) = recover(&state).await {
             tracing::warn!(error = %error, "Scheduled task recovery failed.");
@@ -54,13 +59,15 @@ pub(crate) fn spawn(state: AppState) {
         let mut last_maintenance = now_ms();
         let mut last_bot_maintenance = now_ms();
         loop {
-            tokio::time::sleep(TICK).await;
+            if sleep_or_shutdown(TICK, &mut shutdown).await {
+                break;
+            }
             if let Err(error) = tick(&state, &mut last_maintenance, &mut last_bot_maintenance).await
             {
                 tracing::warn!(error = %error, "Scheduled task tick failed.");
             }
         }
-    });
+    })
 }
 
 pub(crate) async fn tick(
@@ -347,7 +354,7 @@ pub(crate) async fn watchdog(state: &AppState) {
         if let Some(cancel) = state
             .cancellations
             .lock()
-            .expect("cancel map poisoned")
+            .recover("cancel map")
             .get(&run_id)
         {
             let _ = cancel.send(true);
@@ -1181,7 +1188,7 @@ pub(crate) async fn delete_task(
                 if let Some(cancel) = state
                     .cancellations
                     .lock()
-                    .expect("cancel map poisoned")
+                    .recover("cancel map")
                     .get(&run_id)
                 {
                     let _ = cancel.send(true);
@@ -1298,7 +1305,7 @@ pub(crate) async fn cancel_task_run(
             if let Some(cancel) = state
                 .cancellations
                 .lock()
-                .expect("cancel map poisoned")
+                .recover("cancel map")
                 .get(&run_id)
             {
                 let _ = cancel.send(true);

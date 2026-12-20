@@ -230,7 +230,7 @@
   }
 
   .question-progress {
-    font-size: 11px;
+    font-size: 12px;
     color: var(--text-muted);
   }
 
@@ -284,7 +284,7 @@
   }
 
   .question-freeform-label {
-    font-size: 11px;
+    font-size: 12px;
     color: var(--text-muted);
   }
 

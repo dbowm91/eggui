@@ -219,6 +219,9 @@ pub struct OpenAiCompatible {
 
 impl Default for OpenAiCompatible {
     fn default() -> Self {
+        // Local Ops 004: eggfetch-core's native client never reads ambient
+        // proxy environment variables, so provider egress is direct by default.
+        // An explicit proxy feature needs its own owner settings and plan.
         let client = Client::builder()
             .timeout(Timeout::from_secs(60))
             .follow_redirects(false)
@@ -1684,6 +1687,86 @@ mod tests {
             send_opencode_session: None,
         })
         .unwrap()
+    }
+    static PROXY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct RestoreProxyEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl Drop for RestoreProxyEnv {
+        fn drop(&mut self) {
+            for (name, value) in self.0.drain(..) {
+                unsafe {
+                    if let Some(value) = value {
+                        std::env::set_var(name, value);
+                    } else {
+                        std::env::remove_var(name);
+                    }
+                }
+            }
+        }
+    }
+
+    // The std mutex serializes process-wide proxy environment mutation across
+    // tests, so it is intentionally held until the fixture restores the
+    // variables after the awaited request. It guards no async data.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn ambient_proxy_variables_do_not_route_loopback_provider_requests() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let _serial = PROXY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let names = [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ];
+        let restore = RestoreProxyEnv(
+            names
+                .iter()
+                .map(|name| (*name, std::env::var_os(name)))
+                .collect(),
+        );
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_address = proxy_listener.local_addr().unwrap();
+        let proxy_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let proxy_hits_task = proxy_hits.clone();
+        let proxy = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = proxy_listener.accept().await {
+                proxy_hits_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let (provider_address, provider_server, _) = mock_provider().await;
+        let proxy_url = format!("http://{proxy_address}");
+        unsafe {
+            std::env::set_var("HTTP_PROXY", &proxy_url);
+            std::env::set_var("HTTPS_PROXY", &proxy_url);
+            std::env::set_var("http_proxy", &proxy_url);
+            std::env::set_var("https_proxy", &proxy_url);
+            std::env::set_var("NO_PROXY", "");
+            std::env::set_var("no_proxy", "");
+        }
+
+        let provider = OpenAiCompatible::default();
+        let models = provider
+            .list_models(&mock_connection(provider_address, "Direct fixture"))
+            .await
+            .unwrap();
+        assert_eq!(
+            models.first().map(|model| model.id.as_str()),
+            Some("small-model")
+        );
+        assert_eq!(proxy_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        provider_server.abort();
+        proxy.abort();
+        drop(restore);
     }
 
     fn usage_events(received: &[GenerationEvent]) -> Vec<(Option<u64>, Option<u64>)> {

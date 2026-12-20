@@ -10,8 +10,12 @@
 //! module formats a host path into an error or a response.
 
 use std::{
+    ffi::{CStr, CString},
+    fs::File,
+    io::Read as _,
+    os::fd::AsRawFd,
     path::{Component, Path, PathBuf},
-    time::UNIX_EPOCH,
+    sync::Arc,
 };
 
 use serde::Serialize;
@@ -182,6 +186,7 @@ pub fn path_is_within(root: &Path, candidate: &Path) -> bool {
 #[derive(Debug, Clone)]
 pub struct WorkspacePaths {
     root: PathBuf,
+    root_fd: Arc<File>,
 }
 
 impl WorkspacePaths {
@@ -193,54 +198,34 @@ impl WorkspacePaths {
                 PathError::Invalid
             }
         })?;
-        Ok(Self { root })
+        let root_fd = open_root_directory(&root).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                PathError::NotFound
+            } else {
+                PathError::Invalid
+            }
+        })?;
+        Ok(Self {
+            root,
+            root_fd: Arc::new(root_fd),
+        })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// Resolve a relative path below the root. The final component may be a
-    /// symlink or may not exist; intermediate components may not be symlinks.
+    /// Resolve a relative path below the pinned root descriptor. The final
+    /// component may be a symlink or may not exist; intermediate components
+    /// are opened with O_NOFOLLOW and the leaf is inspected with fstatat.
     pub fn resolve(&self, relative: &str) -> Result<PathBuf, PathError> {
-        if relative.contains('\0') {
-            return Err(PathError::Invalid);
-        }
-        let candidate = Path::new(relative);
-        if candidate.is_absolute() {
-            return Err(PathError::Invalid);
-        }
-        let mut names: Vec<&std::ffi::OsStr> = Vec::new();
-        for component in candidate.components() {
-            match component {
-                Component::Normal(name) => names.push(name),
-                Component::CurDir => {}
-                Component::ParentDir => return Err(PathError::Invalid),
-                Component::RootDir | Component::Prefix(_) => return Err(PathError::Invalid),
-            }
-        }
+        let components = fd_components(relative)?;
         let mut current = self.root.clone();
-        for (index, name) in names.iter().enumerate() {
-            current.push(name);
-            if index + 1 == names.len() {
-                break;
-            }
-            let metadata = std::fs::symlink_metadata(&current).map_err(|error| {
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    PathError::NotFound
-                } else {
-                    PathError::Invalid
-                }
-            })?;
-            if metadata.file_type().is_symlink() {
-                return Err(PathError::Invalid);
-            }
-            if !metadata.is_dir() {
-                return Err(PathError::NotADirectory);
-            }
-            let canonical = std::fs::canonicalize(&current).map_err(|_| PathError::Invalid)?;
-            if !path_is_within(&self.root, &canonical) {
-                return Err(PathError::Invalid);
+        if let Some((leaf, parents)) = components.split_last() {
+            let parent = self.open_directory_components(parents)?;
+            entry_metadata_at(&parent, leaf).map_err(|error| fd_path_error(&error, true))?;
+            for component in &components {
+                current.push(component.to_string_lossy().as_ref());
             }
         }
         Ok(current)
@@ -252,24 +237,527 @@ impl WorkspacePaths {
         if path == self.root {
             return Err(PathError::Invalid);
         }
-        std::fs::symlink_metadata(&path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
+        let (parent, name) = self.open_parent(relative)?;
+        entry_metadata_at(&parent, &name)
+            .map_err(|error| fd_path_error(&error, true))?
+            .ok_or(PathError::NotFound)?;
+        Ok(path)
+    }
+
+    /// Open a workspace-relative regular file without following any component.
+    pub fn open_file(&self, relative: &str) -> Result<File, PathError> {
+        let components = fd_components(relative)?;
+        let (name, parents) = components.split_last().ok_or(PathError::Invalid)?;
+        let directory = self.open_directory_components(parents)?;
+        open_file_at(&directory, name).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::InvalidInput {
                 PathError::NotFound
             } else {
-                PathError::Invalid
+                fd_path_error(&error, true)
             }
-        })?;
-        Ok(path)
+        })
+    }
+
+    /// Open a workspace-relative directory by traversing from the pinned root fd.
+    pub fn open_directory(&self, relative: &str) -> Result<File, PathError> {
+        let components = fd_components(relative)?;
+        self.open_directory_components(&components)
+    }
+
+    /// Open the verified parent of a write/delete target and return its leaf name.
+    pub fn open_parent(&self, relative: &str) -> Result<(File, CString), PathError> {
+        let components = fd_components(relative)?;
+        let (name, parents) = components.split_last().ok_or(PathError::Invalid)?;
+        Ok((self.open_directory_components(parents)?, name.clone()))
+    }
+
+    fn open_directory_components(&self, components: &[CString]) -> Result<File, PathError> {
+        let mut directory = self.root_fd.try_clone().map_err(|_| PathError::Invalid)?;
+        for name in components {
+            // Inspect every intermediate entry with fstatat before opening it so
+            // a symlink is refused as an invalid path on every platform,
+            // independent of how openat reports O_NOFOLLOW | O_DIRECTORY.
+            let metadata = entry_metadata_at(&directory, name)
+                .map_err(|error| fd_path_error(&error, false))?
+                .ok_or(PathError::NotFound)?;
+            if metadata.is_symlink {
+                return Err(PathError::Invalid);
+            }
+            if !metadata.is_dir {
+                return Err(PathError::NotADirectory);
+            }
+            directory = open_directory_at(&directory, name)
+                .map_err(|error| fd_path_error(&error, false))?;
+        }
+        Ok(directory)
+    }
+
+    /// Create missing parent directories using the pinned root descriptor.
+    pub fn create_parent_directories(&self, relative: &str) -> Result<(), PathError> {
+        let components = fd_components(relative)?;
+        if components.is_empty() || components.len() > 64 {
+            return Err(PathError::Invalid);
+        }
+        let mut directory = self.root_fd.try_clone().map_err(|_| PathError::Invalid)?;
+        for name in components.iter().take(components.len() - 1) {
+            match open_directory_at(&directory, name) {
+                Ok(next) => directory = next,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    match mkdir_at(&directory, name) {
+                        Ok(()) => {}
+                        Err(create_error)
+                            if create_error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(create_error) => return Err(fd_path_error(&create_error, false)),
+                    }
+                    directory = open_directory_at(&directory, name)
+                        .map_err(|error| fd_path_error(&error, false))?;
+                }
+                Err(error) => return Err(fd_path_error(&error, false)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove one file, symlink, or empty directory without following the leaf.
+    pub fn remove_entry(&self, relative: &str) -> Result<(), PathError> {
+        let (parent, name) = self.open_parent(relative)?;
+        let metadata = entry_metadata_at(&parent, &name)
+            .map_err(|error| fd_path_error(&error, true))?
+            .ok_or(PathError::NotFound)?;
+        let _ = metadata;
+        let mut removed = 0usize;
+        delete_entry_at(&parent, &name, 0, &mut removed)
+            .map_err(|error| fd_path_error(&error, true))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WorkspaceFdMetadata {
+    pub is_symlink: bool,
+    pub is_dir: bool,
+    pub is_file: bool,
+    pub len: u64,
+    pub modified_at_ms: Option<i64>,
+}
+
+fn fd_components(relative: &str) -> Result<Vec<CString>, PathError> {
+    if relative.contains('\0') {
+        return Err(PathError::Invalid);
+    }
+    let path = Path::new(relative);
+    if path.is_absolute() {
+        return Err(PathError::Invalid);
+    }
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt as _;
+                    components.push(CString::new(name.as_bytes()).map_err(|_| PathError::Invalid)?);
+                }
+                #[cfg(not(unix))]
+                {
+                    components.push(
+                        CString::new(name.to_string_lossy().as_bytes())
+                            .map_err(|_| PathError::Invalid)?,
+                    );
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(PathError::Invalid);
+            }
+        }
+    }
+    Ok(components)
+}
+
+fn open_root_directory(path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::{ffi::OsStrExt as _, io::FromRawFd as _};
+        let path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        let fd = unsafe {
+            libc::open(
+                path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+    #[cfg(not(unix))]
+    {
+        File::open(path)
+    }
+}
+
+fn fd_path_error(error: &std::io::Error, final_component: bool) -> PathError {
+    match error.raw_os_error() {
+        Some(libc::ENOENT) => PathError::NotFound,
+        Some(libc::ENOTDIR) => PathError::NotADirectory,
+        Some(libc::ELOOP) if final_component => PathError::NotFound,
+        Some(libc::ELOOP) => PathError::Invalid,
+        _ if error.kind() == std::io::ErrorKind::NotFound => PathError::NotFound,
+        _ => PathError::Invalid,
+    }
+}
+
+fn openat_file(directory: &File, name: &CStr, flags: i32, mode: u32) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::FromRawFd as _;
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                mode as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (directory, name, flags, mode);
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+}
+
+pub fn open_directory_at(directory: &File, name: &CStr) -> std::io::Result<File> {
+    openat_file(directory, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)
+}
+
+pub fn open_file_at(directory: &File, name: &CStr) -> std::io::Result<File> {
+    let file = openat_file(directory, name, libc::O_RDONLY, 0)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    Ok(file)
+}
+
+pub fn create_file_at(directory: &File, name: &CStr) -> std::io::Result<File> {
+    openat_file(
+        directory,
+        name,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        0o600,
+    )
+}
+
+pub fn append_file_at(directory: &File, name: &CStr) -> std::io::Result<File> {
+    let file = openat_file(directory, name, libc::O_WRONLY | libc::O_APPEND, 0)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    Ok(file)
+}
+
+pub fn entry_metadata_at(
+    directory: &File,
+    name: &CStr,
+) -> std::io::Result<Option<WorkspaceFdMetadata>> {
+    #[cfg(unix)]
+    {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        let result = unsafe {
+            libc::fstatat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if result != 0 {
+            let error = std::io::Error::last_os_error();
+            return if error.kind() == std::io::ErrorKind::NotFound {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        let stat = unsafe { stat.assume_init() };
+        let mode = stat.st_mode as libc::mode_t;
+        let is_symlink = mode & libc::S_IFMT == libc::S_IFLNK;
+        let is_dir = mode & libc::S_IFMT == libc::S_IFDIR;
+        let is_file = mode & libc::S_IFMT == libc::S_IFREG;
+        let modified_at_ms = (stat.st_mtime >= 0).then(|| {
+            (stat.st_mtime as i128 * 1_000 + stat.st_mtime_nsec as i128 / 1_000_000) as i64
+        });
+        Ok(Some(WorkspaceFdMetadata {
+            is_symlink,
+            is_dir,
+            is_file,
+            len: stat.st_size.max(0) as u64,
+            modified_at_ms,
+        }))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (directory, name);
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+}
+
+pub fn link_entry_at(directory: &File, old_name: &CStr, new_name: &CStr) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let result = unsafe {
+            libc::linkat(
+                directory.as_raw_fd(),
+                old_name.as_ptr(),
+                directory.as_raw_fd(),
+                new_name.as_ptr(),
+                0,
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (directory, old_name, new_name);
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+}
+
+pub fn rename_entry_at(directory: &File, old_name: &CStr, new_name: &CStr) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let result = unsafe {
+            libc::renameat(
+                directory.as_raw_fd(),
+                old_name.as_ptr(),
+                directory.as_raw_fd(),
+                new_name.as_ptr(),
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (directory, old_name, new_name);
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+}
+
+pub fn unlink_entry_at(directory: &File, name: &CStr, is_dir: bool) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let result = unsafe {
+            libc::unlinkat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                if is_dir { libc::AT_REMOVEDIR } else { 0 },
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (directory, name, is_dir);
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+}
+
+pub fn mkdir_at(directory: &File, name: &CStr) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let result = unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o700) };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (directory, name);
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+}
+
+/// List a directory opened by fd; names and metadata come from that same directory.
+pub fn list_directory_fd(directory: &File) -> std::io::Result<(Vec<WorkspaceEntry>, bool)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::IntoRawFd as _;
+        // dup shares the directory offset, so repeated listings could appear empty.
+        // openat(".") creates an independent stream anchored to this verified fd.
+        let dot = CString::new(".").expect("a dot path has no NUL");
+        let reader = openat_file(directory, &dot, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+        let stream = unsafe { libc::fdopendir(reader.into_raw_fd()) };
+        if stream.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        let mut name_bytes = 0usize;
+        loop {
+            let raw = unsafe { libc::readdir(stream) };
+            if raw.is_null() {
+                break;
+            }
+            let name_bytes_raw = unsafe { CStr::from_ptr((*raw).d_name.as_ptr()) }.to_bytes();
+            if name_bytes_raw == b"." || name_bytes_raw == b".." {
+                continue;
+            }
+            let Some(name) = std::str::from_utf8(name_bytes_raw).ok().map(str::to_owned) else {
+                continue;
+            };
+            if entries.len() >= MAX_LISTING_ENTRIES
+                || name_bytes.saturating_add(name.len()) > MAX_LISTING_NAME_BYTES
+            {
+                truncated = true;
+                break;
+            }
+            let Ok(c_name) = CString::new(name.as_bytes()) else {
+                continue;
+            };
+            let Some(metadata) = entry_metadata_at(directory, &c_name)? else {
+                continue;
+            };
+            name_bytes += name.len();
+            let kind = if metadata.is_symlink {
+                "symlink"
+            } else if metadata.is_dir {
+                "dir"
+            } else {
+                "file"
+            };
+            entries.push(WorkspaceEntry {
+                name,
+                kind,
+                bytes: if metadata.is_dir { 0 } else { metadata.len },
+                modified_at_ms: metadata.modified_at_ms,
+            });
+        }
+        unsafe { libc::closedir(stream) };
+        entries.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok((entries, truncated))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = directory;
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
 }
 
 /// Delete one entry. A symlink is removed as a link; its target is untouched.
 pub fn delete_entry(path: &Path) -> std::io::Result<()> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        std::fs::remove_file(path)
+    let (parent, name) = open_absolute_parent(path)?;
+    let mut removed = 0usize;
+    delete_entry_at(&parent, &name, 0, &mut removed)
+}
+
+fn open_absolute_parent(path: &Path) -> std::io::Result<(File, CString)> {
+    if !path.is_absolute() {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt as _;
+                    components.push(
+                        CString::new(name.as_bytes())
+                            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?,
+                    );
+                }
+                #[cfg(not(unix))]
+                {
+                    components.push(
+                        CString::new(name.to_string_lossy().as_bytes())
+                            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?,
+                    );
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+            }
+        }
+    }
+    let (name, parents) = components
+        .split_last()
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let mut directory = open_root_directory(Path::new("/"))?;
+    for component in parents {
+        directory = open_directory_at(&directory, component)?;
+    }
+    Ok((directory, name.clone()))
+}
+
+fn delete_entry_at(
+    parent: &File,
+    name: &CStr,
+    depth: usize,
+    removed: &mut usize,
+) -> std::io::Result<()> {
+    if depth > 128 || *removed > 100_000 {
+        return Err(std::io::Error::from(std::io::ErrorKind::Other));
+    }
+    let Some(metadata) = entry_metadata_at(parent, name)? else {
+        return Ok(());
+    };
+    if metadata.is_dir && !metadata.is_symlink {
+        let directory = match open_directory_at(parent, name) {
+            Ok(directory) => directory,
+            Err(error) => {
+                // If the entry changed into a symlink, unlink the link itself.
+                if entry_metadata_at(parent, name)?.is_some_and(|current| current.is_symlink) {
+                    *removed = removed.saturating_add(1);
+                    return unlink_entry_at(parent, name, false);
+                }
+                return Err(error);
+            }
+        };
+        loop {
+            let (entries, _) = list_directory_fd(&directory)?;
+            if entries.is_empty() {
+                break;
+            }
+            for entry in entries {
+                let child = CString::new(entry.name.as_bytes())
+                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+                delete_entry_at(&directory, &child, depth + 1, removed)?;
+            }
+        }
+        *removed = removed.saturating_add(1);
+        match unlink_entry_at(parent, name, true) {
+            Ok(()) => Ok(()),
+            Err(_error)
+                if entry_metadata_at(parent, name)?.is_some_and(|current| current.is_symlink) =>
+            {
+                unlink_entry_at(parent, name, false)
+            }
+            Err(error) => Err(error),
+        }
     } else {
-        std::fs::remove_dir_all(path)
+        *removed = removed.saturating_add(1);
+        unlink_entry_at(parent, name, false)
     }
 }
 
@@ -277,83 +765,69 @@ pub fn delete_entry(path: &Path) -> std::io::Result<()> {
 pub const MAX_LISTING_ENTRIES: usize = 500;
 pub const MAX_LISTING_NAME_BYTES: usize = 8 * 1024 * 1024;
 
-/// List one directory without following symlinks.
+/// List one directory without following symlinks. The directory itself and
+/// all child metadata are obtained from opened descriptors.
 pub fn list_directory(path: &Path) -> std::io::Result<(Vec<WorkspaceEntry>, bool)> {
-    let mut entries = Vec::new();
-    let mut truncated = false;
-    let mut name_bytes = 0usize;
-    for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            // A name the API cannot round-trip is not advertised.
-            continue;
-        };
-        if entries.len() >= MAX_LISTING_ENTRIES
-            || name_bytes.saturating_add(name.len()) > MAX_LISTING_NAME_BYTES
-        {
-            truncated = true;
-            break;
-        }
-        name_bytes += name.len();
-        // `DirEntry::metadata` is `lstat`: a symlink is never traversed here.
-        let metadata = entry.metadata()?;
-        let file_type = metadata.file_type();
-        let kind = if file_type.is_symlink() {
-            "symlink"
-        } else if file_type.is_dir() {
-            "dir"
-        } else {
-            "file"
-        };
-        let bytes = if kind == "dir" { 0 } else { metadata.len() };
-        let modified_at_ms = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|elapsed| elapsed.as_millis() as i64);
-        entries.push(WorkspaceEntry {
-            name,
-            kind,
-            bytes,
-            modified_at_ms,
-        });
-    }
-    entries.sort_by(|left, right| left.name.cmp(&right.name));
-    Ok((entries, truncated))
+    let guard = WorkspacePaths::new(path.to_path_buf()).map_err(path_error_to_io)?;
+    let directory = guard.open_directory("").map_err(path_error_to_io)?;
+    list_directory_fd(&directory)
 }
 
-/// Apparent bytes under the workspace root.
-///
-/// The plan names `du -sb`. GNU `du` supports it; the BSD `du` on macOS does
-/// not, so a failure falls back to an equivalent walk that never follows a
-/// symlink. Both count directory inodes, so the number is stable across hosts.
+fn path_error_to_io(error: PathError) -> std::io::Error {
+    let kind = match error {
+        PathError::NotFound => std::io::ErrorKind::NotFound,
+        PathError::NotADirectory => std::io::ErrorKind::NotADirectory,
+        PathError::Invalid => std::io::ErrorKind::InvalidInput,
+    };
+    std::io::Error::from(kind)
+}
+
+/// Apparent bytes under the workspace root, counted without resolving any
+/// child path through the host namespace.
 pub async fn directory_bytes(root: &Path) -> u64 {
-    if let Ok(output) = tokio::process::Command::new("du")
-        .arg("-sb")
-        .arg(root)
-        .output()
-        .await
-        && output.status.success()
-        && let Some(bytes) = String::from_utf8_lossy(&output.stdout)
-            .split_whitespace()
-            .next()
-            .and_then(|value| value.parse::<u64>().ok())
-    {
-        return bytes;
-    }
-    walk_bytes(root).unwrap_or(0)
+    let Ok(guard) = WorkspacePaths::new(root.to_path_buf()) else {
+        return 0;
+    };
+    let Ok(directory) = guard.open_directory("") else {
+        return 0;
+    };
+    walk_bytes_fd(&directory).unwrap_or(0)
 }
 
-fn walk_bytes(path: &Path) -> std::io::Result<u64> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    let mut total = metadata.len();
-    if metadata.is_dir() && !metadata.file_type().is_symlink() {
-        for entry in std::fs::read_dir(path)? {
-            let Ok(entry) = entry else { continue };
-            total = total.saturating_add(walk_bytes(&entry.path()).unwrap_or(0));
-        }
+fn walk_bytes_fd(directory: &File) -> std::io::Result<u64> {
+    use std::os::unix::io::IntoRawFd as _;
+    let mut total = directory.metadata()?.len();
+    let dot = CString::new(".").expect("a dot path has no NUL");
+    let reader = openat_file(directory, &dot, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+    let stream = unsafe { libc::fdopendir(reader.into_raw_fd()) };
+    if stream.is_null() {
+        return Err(std::io::Error::last_os_error());
     }
-    Ok(total)
+    let result = (|| {
+        loop {
+            let raw = unsafe { libc::readdir(stream) };
+            if raw.is_null() {
+                break;
+            }
+            let name = unsafe { CStr::from_ptr((*raw).d_name.as_ptr()) };
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            let Some(metadata) = entry_metadata_at(directory, name)? else {
+                continue;
+            };
+            if metadata.is_dir {
+                if let Ok(child) = open_directory_at(directory, name) {
+                    total = total.saturating_add(walk_bytes_fd(&child).unwrap_or(0));
+                }
+            } else {
+                total = total.saturating_add(metadata.len);
+            }
+        }
+        Ok(total)
+    })();
+    unsafe { libc::closedir(stream) };
+    result
 }
 
 /// The bounded changed-file list for one coding turn.
@@ -419,12 +893,17 @@ pub async fn changed_paths(root: &Path, limit: usize) -> ChangedPaths {
 /// Names only from `.eggui/artifacts.json`, bounded and never trusted. A
 /// missing or unreadable manifest returns `None`; validation is Coding M004.
 pub fn read_artifact_manifest(root: &Path, limit: usize) -> Option<Vec<String>> {
-    let path = root.join(".eggui").join("artifacts.json");
-    let metadata = std::fs::symlink_metadata(&path).ok()?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > 64 * 1024 {
+    let guard = WorkspacePaths::new(root.to_path_buf()).ok()?;
+    let file = guard.open_file(".eggui/artifacts.json").ok()?;
+    if file.metadata().ok()?.len() > 64 * 1024 {
         return None;
     }
-    let raw = std::fs::read_to_string(&path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(64 * 1024 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 64 * 1024 {
+        return None;
+    }
+    let raw = String::from_utf8(bytes).ok()?;
     let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
     // Coding M003 wrote `{"artifacts":[...]}`; Coding M004 writes
     // `{"version":1,"deliverables":[...]}`. Both are read here so the compact
@@ -484,46 +963,46 @@ pub struct StageError {
 /// sanitized names. A single failure removes the whole directory, so a turn
 /// never starts with a partial input set.
 pub fn stage_inputs(root: &Path, inputs: &[StagedInput]) -> Result<Vec<String>, StageError> {
-    let directory = root.join("inputs");
-    let _ = std::fs::remove_dir_all(&directory);
-    if inputs.is_empty() {
-        return Ok(Vec::new());
-    }
     let fail = |name: &str| StageError {
         name: name.to_owned(),
     };
-    create_private_dir(&directory).map_err(|_| fail("inputs"))?;
+    let guard = WorkspacePaths::new(root.to_path_buf()).map_err(|_| fail("inputs"))?;
+    match guard.remove_entry("inputs") {
+        Ok(()) => {}
+        Err(PathError::NotFound) => {}
+        Err(_) => return Err(fail("inputs")),
+    }
+    if inputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (parent, directory_name) = guard.open_parent("inputs").map_err(|_| fail("inputs"))?;
+    mkdir_at(&parent, &directory_name).map_err(|_| fail("inputs"))?;
+    let directory = guard.open_directory("inputs").map_err(|_| fail("inputs"))?;
     let mut used: Vec<String> = Vec::new();
     let mut guest_paths = Vec::new();
     for input in inputs {
         if input.bytes.len() > 16 * 1024 * 1024 {
-            let _ = std::fs::remove_dir_all(&directory);
+            let _ = guard.remove_entry("inputs");
             return Err(fail(&input.name));
         }
         let name = unique_input_name(&sanitize_input_name(&input.name), &used);
-        let path = directory.join(&name);
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut file = match options.open(&path) {
+        let file_name = CString::new(name.as_bytes()).map_err(|_| fail(&input.name))?;
+        let mut file = match create_file_at(&directory, &file_name) {
             Ok(file) => file,
             Err(_) => {
-                let _ = std::fs::remove_dir_all(&directory);
+                let _ = guard.remove_entry("inputs");
                 return Err(fail(&input.name));
             }
         };
         use std::io::Write as _;
         if file.write_all(&input.bytes).is_err() || file.sync_all().is_err() {
-            let _ = std::fs::remove_dir_all(&directory);
+            let _ = guard.remove_entry("inputs");
             return Err(fail(&input.name));
         }
         used.push(name.clone());
         guest_paths.push(format!("/workspace/inputs/{name}"));
     }
+    let _ = directory.sync_all();
     Ok(guest_paths)
 }
 

@@ -1,6 +1,6 @@
 # Chat Experience Roadmap
 
-Status: M001 through M007 closed at implementation commit `41deeb3`; M008, the owner-requested sidebar density and project home changes, is closed at `ea69ca1`; M009, the glassy dark palette family, is closed at `e06d697`.
+Status: M001 through M007 closed at implementation commit `41deeb3`; M008, the owner-requested sidebar density and project home changes, is closed at `ea69ca1`; M009, the glassy dark palette family, is closed at `e06d697`; M010, interface polish and production UX, is conditionally closed (2026-12-20); its 20% bundle target is missed (15.9% gzip reduction) and the full Chromium gate remains red outside the plan's targeted tests.
 Refs: `plans/000-long-term-specification.md`, `plans/001-terminology-and-domain-model.md`, ADR-0001, ADR-0003, ADR-0012.
 
 ## Purpose / owner
@@ -27,6 +27,7 @@ M001 is closed against Foundation, Provider and Persistence M001. M002 hard: Cha
 - **M007 — Projects as first-class workspaces** (capability; closed at `41deeb3`). Project pin, icon, and color; project rows with new chat, rename, settings, and delete; project instructions applied to future runs through a run snapshot; the existing project memory modes surfaced in project settings; schema 15 and export format 6. Deleting a project keeps its chats, per the owner decision. No chat-level icons or per-project model/tool defaults. See `plans/implementation/chat/007-projects-as-first-class-workspaces.md` and [ADR-0012](../adrs/ADR-0012-project-identity-and-project-instructions.md).
 
 - **M009 — Glassy dark palette family** (polish; closed). Adds four subdued dark palettes—Tidal Glass, Plum Mist, Ember Glass and Pine Glass—with matched radial-glow backgrounds and glass tokens; preserves Dark/Light and the standard MCP Apps theme contract. Focused theme/bridge tests, browser visual/axe checks and the full web unit suite pass. The 3:1 meaningful-boundary criterion applies to the four new palettes, which meet it; by owner decision on 2026-11-19 the preserved Dark/Light border tokens keep their current values and their measured contrast. No schema or API change. See `plans/implementation/chat/009-glassy-dark-palettes.md` and [closure evidence](../closure/chat/009-status.md).
+- **M010 — Interface polish and production UX** (polish; conditionally closed, 2026-12-20). Fixes the Library layout and mobile Settings Advanced horizontal overflow P0 defects, enforces the 12 px visible-text floor and sidebar `aria-current` semantics, adds a Settings entry/section index and first-run chat onboarding, offline/retry and route focus handling, route-level code splitting, and Chromium plus Firefox/WebKit responsive/axe gates. The targeted responsive suite passes (7 passed, 2 Chromium-only skips), and the full Chromium run now passes the Library/tab-scroll fix; initial JS gzip fell 15.9% to 488.93 kB, short of the 20% target. The full Chromium suite still has 12 unrelated failures. No schema or API change. See [plan](../implementation/chat/010-interface-polish-and-production-ux.md) and [closure](../closure/chat/010-status.md).
 
 ## User-visible exit / risks
 

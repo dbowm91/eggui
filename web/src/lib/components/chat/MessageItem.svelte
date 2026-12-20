@@ -279,7 +279,7 @@
   .message-notice-code {
     margin: 0;
     color: var(--faint);
-    font: 11px/1.4 var(--font-mono);
+    font: 12px/1.4 var(--font-mono);
     overflow-wrap: anywhere;
   }
 </style>

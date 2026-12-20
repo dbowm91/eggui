@@ -8,6 +8,7 @@
 
 use std::{
     collections::{HashSet, VecDeque},
+    io::{Read as _, Write as _},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -45,6 +46,12 @@ const STDOUT_RING_BYTES: usize = 64 * 1024;
 pub const MAX_ENV_ENTRIES: usize = 32;
 /// The most total `NAME=VALUE` bytes one run may supply. Mirrors the helper.
 pub const MAX_ENV_BYTES: usize = 4096;
+const MAX_KERNEL_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+const KERNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(not(test))]
+const KERNEL_TOTAL_TIMEOUT: Duration = Duration::from_secs(45);
+#[cfg(test)]
+const KERNEL_TOTAL_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// A pinned kernel artifact.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -419,6 +426,57 @@ impl Inner {
     }
 }
 
+async fn verify_installed_helper(inner: &Inner, version: &str) -> Result<PathBuf, RuntimeError> {
+    let record = inner.installed_manifest(version).ok_or_else(|| {
+        RuntimeError::ManifestInvalid("the installed record is missing or invalid".into())
+    })?;
+    if record.manifest.helper_version != version
+        || record.helper_sha256.len() != 64
+        || !record
+            .helper_sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(RuntimeError::ManifestInvalid(
+            "the installed helper record is inconsistent".into(),
+        ));
+    }
+    let helper = inner.version_dir(version).join(HELPER_FILE);
+    let metadata = std::fs::symlink_metadata(&helper)
+        .map_err(|_| RuntimeError::ManifestInvalid("the installed helper is missing".into()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(RuntimeError::ManifestInvalid(
+            "the installed helper is not a regular file".into(),
+        ));
+    }
+    if sha256_file(&helper)? != record.helper_sha256 {
+        return Err(RuntimeError::DigestMismatch("installed helper".into()));
+    }
+    if record.helper_signed && !verify_signature(&helper).await {
+        return Err(RuntimeError::ManifestInvalid(
+            "the installed helper signature could not be verified".into(),
+        ));
+    }
+    Ok(helper)
+}
+
+/// A temporary path removed unless its contents are atomically moved away.
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+struct RemoveDirectoryOnDrop(PathBuf);
+
+impl Drop for RemoveDirectoryOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// The coding runtime manager. Cheap to clone; all state is shared.
 #[derive(Clone)]
 pub struct RuntimeManager {
@@ -688,6 +746,7 @@ impl RuntimeManager {
             .join("tmp")
             .join(format!("install-{version}-{}", now_ms()));
         std::fs::create_dir_all(&staging).map_err(io_failure)?;
+        let _staging_cleanup = RemoveDirectoryOnDrop(staging.clone());
 
         let helper = helper_source.ok_or_else(|| {
             RuntimeError::InstallFailed(
@@ -788,10 +847,7 @@ impl RuntimeManager {
             .inner
             .current_version()
             .ok_or(RuntimeError::NotInstalled)?;
-        let helper = self.inner.version_dir(&version).join(HELPER_FILE);
-        if !helper.is_file() {
-            return Err(RuntimeError::NotInstalled);
-        }
+        let helper = verify_installed_helper(&self.inner, &version).await?;
         // Pass the installed artifacts so `ok` means the runtime is actually
         // usable, not merely that the host could virtualize. The initfs is
         // deliberately not passed: `probe` only reports presence, and the
@@ -863,10 +919,7 @@ impl RuntimeManager {
             .current_version()
             .ok_or(RuntimeError::NotInstalled)?;
         let version_dir = self.inner.version_dir(&version);
-        let helper = version_dir.join(HELPER_FILE);
-        if !helper.is_file() {
-            return Err(RuntimeError::NotInstalled);
-        }
+        let helper = verify_installed_helper(&self.inner, &version).await?;
         if !spec.workspace_root.is_dir() {
             return Err(RuntimeError::StartFailed(
                 "the workspace directory is missing".into(),
@@ -1128,7 +1181,39 @@ fn kernel_source_path() -> Option<PathBuf> {
 }
 
 async fn fetch_kernel(pin: &KernelPin, destination: &Path) -> Result<(), RuntimeError> {
-    let response = reqwest::get(&pin.url)
+    let url = url::Url::parse(&pin.url)
+        .map_err(|_| RuntimeError::ManifestInvalid("the kernel URL is invalid".into()))?;
+    let loopback_http = {
+        #[cfg(test)]
+        {
+            url.scheme() == "http"
+                && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "::1"))
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    };
+    if (url.scheme() != "https" && !loopback_http)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(RuntimeError::ManifestInvalid(
+            "the kernel URL must be HTTPS without credentials or a fragment".into(),
+        ));
+    }
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(KERNEL_CONNECT_TIMEOUT)
+        .timeout(KERNEL_TOTAL_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .map_err(|error| RuntimeError::InstallFailed(format!("download client failed: {error}")))?;
+    let response = client
+        .get(url)
+        .send()
         .await
         .map_err(|error| RuntimeError::InstallFailed(format!("download failed: {error}")))?;
     if !response.status().is_success() {
@@ -1137,19 +1222,76 @@ async fn fetch_kernel(pin: &KernelPin, destination: &Path) -> Result<(), Runtime
             response.status().as_u16()
         )));
     }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| RuntimeError::InstallFailed(format!("download failed: {error}")))?;
+
+    // The archive can be larger than the uncompressed pin. Keep a hard cap
+    // while adapting a little to the manifest size; never allocate from headers.
+    let cap = pin
+        .size_bytes
+        .saturating_mul(4)
+        .clamp(1024 * 1024, MAX_KERNEL_DOWNLOAD_BYTES);
+    if response.content_length().is_some_and(|size| size > cap) {
+        return Err(RuntimeError::InstallFailed(
+            "the kernel download exceeded its size limit".into(),
+        ));
+    }
+
+    let parent = destination.parent().ok_or_else(|| {
+        RuntimeError::InstallFailed("the kernel staging directory is invalid".into())
+    })?;
+    let name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("kernel");
+    let archive_path = parent.join(format!(".{name}.download-{}", uuid::Uuid::new_v4()));
+    let _archive_cleanup = RemoveOnDrop(archive_path.clone());
+    let mut archive_file = create_private_file(&archive_path).map_err(io_failure)?;
+    let mut response = response;
+    let mut downloaded = 0u64;
+    let mut archive_hash = Sha256::new();
+    loop {
+        let chunk = response
+            .chunk()
+            .await
+            .map_err(|error| RuntimeError::InstallFailed(format!("download failed: {error}")))?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if downloaded > cap {
+            return Err(RuntimeError::InstallFailed(
+                "the kernel download exceeded its size limit".into(),
+            ));
+        }
+        archive_hash.update(&chunk);
+        archive_file.write_all(&chunk).map_err(io_failure)?;
+    }
+    archive_file.sync_all().map_err(io_failure)?;
+    if hex(&archive_hash.finalize()) != pin.archive_sha256 {
+        return Err(RuntimeError::DigestMismatch("kernel archive".into()));
+    }
+    drop(archive_file);
+
+    let bytes = std::fs::read(&archive_path).map_err(io_failure)?;
     let pin = pin.clone();
     let destination = destination.to_path_buf();
     tokio::task::spawn_blocking(move || extract_kernel(&bytes, &pin, &destination))
         .await
-        .map_err(|error| RuntimeError::InstallFailed(error.to_string()))?
+        .map_err(|_| RuntimeError::InstallFailed("kernel extraction worker failed".into()))?
 }
 
-/// Verify the archive digest and write the pinned member. Synchronous on
-/// purpose: the `tar` reader is not `Send`, so it must not straddle an await.
+/// Create a private file without following an existing name.
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// Verify the archive, then publish only the verified pinned member atomically.
 fn extract_kernel(bytes: &[u8], pin: &KernelPin, destination: &Path) -> Result<(), RuntimeError> {
     if hex(&Sha256::digest(bytes)) != pin.archive_sha256 {
         return Err(RuntimeError::DigestMismatch("kernel archive".into()));
@@ -1170,11 +1312,43 @@ fn extract_kernel(bytes: &[u8], pin: &KernelPin, destination: &Path) -> Result<(
         if path != pin.member {
             continue;
         }
-        let mut file = std::fs::File::create(destination).map_err(io_failure)?;
-        std::io::copy(&mut entry, &mut file).map_err(io_failure)?;
-        file.sync_all().map_err(io_failure)?;
-        if sha256_file(destination)? != pin.sha256 {
+        if !entry.header().entry_type().is_file() {
+            return Err(RuntimeError::ManifestInvalid(
+                "the pinned kernel archive member is not a regular file".into(),
+            ));
+        }
+        let parent = destination.parent().ok_or_else(|| {
+            RuntimeError::InstallFailed("the kernel staging directory is invalid".into())
+        })?;
+        let name = destination
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("kernel");
+        let temporary = parent.join(format!(".{name}.verified-{}", uuid::Uuid::new_v4()));
+        let _cleanup = RemoveOnDrop(temporary.clone());
+        let mut file = create_private_file(&temporary).map_err(io_failure)?;
+        let mut hash = Sha256::new();
+        let mut total = 0u64;
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let read = entry.read(&mut buffer).map_err(io_failure)?;
+            if read == 0 {
+                break;
+            }
+            total = total.saturating_add(read as u64);
+            if total > pin.size_bytes {
+                return Err(RuntimeError::DigestMismatch("kernel size".into()));
+            }
+            hash.update(&buffer[..read]);
+            file.write_all(&buffer[..read]).map_err(io_failure)?;
+        }
+        if total != pin.size_bytes || hex(&hash.finalize()) != pin.sha256 {
             return Err(RuntimeError::DigestMismatch("kernel".into()));
+        }
+        file.sync_all().map_err(io_failure)?;
+        std::fs::rename(&temporary, destination).map_err(io_failure)?;
+        if let Ok(directory) = std::fs::File::open(parent) {
+            let _ = directory.sync_all();
         }
         return Ok(());
     }
@@ -1342,6 +1516,87 @@ mod tests {
         }
     }
 
+    async fn serve_http_response(
+        response: Vec<u8>,
+        delay: Option<Duration>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request).await;
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
+            let _ = stream.write_all(&response).await;
+        });
+        (format!("http://{address}/kernel"), task)
+    }
+
+    async fn serve_partial_body() -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sent, ready) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial",
+                )
+                .await;
+            let _ = sent.send(());
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        (format!("http://{address}/kernel"), task, ready)
+    }
+
+    fn kernel_http_response(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+        let mut response = format!("HTTP/1.1 {status}\r\n{headers}\r\n\r\n").into_bytes();
+        response.extend_from_slice(body);
+        response
+    }
+
+    fn archive_for_kernel(kernel: &[u8]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(kernel.len() as u64);
+        header.set_mode(0o600);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "kernel-member", kernel)
+            .unwrap();
+        let tar_bytes = builder.into_inner().unwrap();
+        zstd::stream::encode_all(tar_bytes.as_slice(), 0).unwrap()
+    }
+
+    fn download_pin(url: String, archive: &[u8], kernel: &[u8]) -> KernelPin {
+        KernelPin {
+            url,
+            archive_sha256: hex(&Sha256::digest(archive)),
+            member: "kernel-member".into(),
+            sha256: hex(&Sha256::digest(kernel)),
+            size_bytes: kernel.len() as u64,
+            version: "test".into(),
+            license: "test".into(),
+            source_url: "https://example.test".into(),
+        }
+    }
+
     #[tokio::test]
     async fn a_restart_restores_an_installed_runtime_without_setup() {
         let fixture = fixture(false);
@@ -1423,6 +1678,200 @@ mod tests {
             .unwrap_err();
         assert_eq!(error, RuntimeError::DigestMismatch("kernel".into()));
         assert!(fixture.manager.inner.current_version().is_none());
+    }
+
+    #[tokio::test]
+    async fn helper_tampering_after_install_fails_closed_for_probe_and_run() {
+        let fixture = fixture(false);
+        fixture
+            .manager
+            .install_manifest(
+                manifest_for(&fixture.kernel),
+                Some(fixture.helper.clone()),
+                Some(fixture.kernel.clone()),
+            )
+            .await
+            .unwrap();
+        let version = crate::coding::default_manifest().helper_version;
+        let installed_helper = fixture
+            .manager
+            .inner
+            .version_dir(&version)
+            .join(HELPER_FILE);
+        std::fs::write(&installed_helper, b"tampered helper").unwrap();
+
+        assert_eq!(
+            fixture.manager.probe().await.unwrap_err(),
+            RuntimeError::DigestMismatch("installed helper".into())
+        );
+        let workspace = fixture._root.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        assert!(matches!(
+            fixture.manager.run(run_spec(&workspace)).await,
+            Err(RuntimeError::DigestMismatch(_))
+        ));
+        assert!(
+            !fixture.args_log.exists(),
+            "tampered helper must never execute"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_invalid_and_unverifiable_signed_records_fail_closed() {
+        let fixture = fixture(false);
+        fixture
+            .manager
+            .install_manifest(
+                manifest_for(&fixture.kernel),
+                Some(fixture.helper.clone()),
+                Some(fixture.kernel.clone()),
+            )
+            .await
+            .unwrap();
+        let version = crate::coding::default_manifest().helper_version;
+        let record_path = fixture
+            .manager
+            .inner
+            .version_dir(&version)
+            .join(MANIFEST_FILE);
+        let valid_record = std::fs::read(&record_path).unwrap();
+        let workspace = fixture._root.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        std::fs::remove_file(&record_path).unwrap();
+        assert!(matches!(
+            fixture.manager.probe().await,
+            Err(RuntimeError::ManifestInvalid(_))
+        ));
+        assert!(matches!(
+            fixture.manager.run(run_spec(&workspace)).await,
+            Err(RuntimeError::ManifestInvalid(_))
+        ));
+
+        std::fs::write(&record_path, b"not json").unwrap();
+        assert!(matches!(
+            fixture.manager.probe().await,
+            Err(RuntimeError::ManifestInvalid(_))
+        ));
+        assert!(matches!(
+            fixture.manager.run(run_spec(&workspace)).await,
+            Err(RuntimeError::ManifestInvalid(_))
+        ));
+
+        let mut record: serde_json::Value = serde_json::from_slice(&valid_record).unwrap();
+        record["helper_signed"] = serde_json::Value::Bool(true);
+        std::fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert!(matches!(
+            fixture.manager.probe().await,
+            Err(RuntimeError::ManifestInvalid(_))
+        ));
+        assert!(matches!(
+            fixture.manager.run(run_spec(&workspace)).await,
+            Err(RuntimeError::ManifestInvalid(_))
+        ));
+        assert!(
+            !fixture.args_log.exists(),
+            "invalid records must never execute the helper"
+        );
+    }
+
+    #[tokio::test]
+    async fn kernel_fetch_rejects_slow_oversized_redirected_and_wrong_digest_responses() {
+        let cases = [
+            (
+                kernel_http_response(
+                    "302 Found",
+                    "Location: http://example.test/kernel\r\nContent-Length: 0\r\nConnection: close",
+                    b"",
+                ),
+                None,
+            ),
+            (
+                kernel_http_response(
+                    "200 OK",
+                    "Content-Length: 1048577\r\nConnection: close",
+                    b"",
+                ),
+                None,
+            ),
+            (
+                kernel_http_response("200 OK", "Content-Length: 1\r\nConnection: close", b"x"),
+                Some(Duration::from_millis(500)),
+            ),
+            (
+                kernel_http_response("200 OK", "Content-Length: 3\r\nConnection: close", b"bad"),
+                None,
+            ),
+        ];
+
+        for (response, delay) in cases {
+            let (url, server) = serve_http_response(response, delay).await;
+            let directory = tempfile::tempdir().unwrap();
+            let destination = directory.path().join("kernel");
+            let pin = download_pin(url, &[], b"k");
+            let result = fetch_kernel(&pin, &destination).await;
+            assert!(result.is_err(), "the invalid download must be refused");
+            assert!(!destination.exists());
+            assert_eq!(
+                std::fs::read_dir(directory.path()).unwrap().count(),
+                0,
+                "staging files must be removed"
+            );
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn valid_kernel_fixture_is_verified_before_publication() {
+        let kernel = b"verified kernel fixture";
+        let archive = archive_for_kernel(kernel);
+        let response = kernel_http_response(
+            "200 OK",
+            &format!("Content-Length: {}\r\nConnection: close", archive.len()),
+            &archive,
+        );
+        let (url, server) = serve_http_response(response, None).await;
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("kernel");
+        let pin = download_pin(url, &archive, kernel);
+
+        fetch_kernel(&pin, &destination).await.unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), kernel);
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_streaming_kernel_download_cleans_its_archive_file() {
+        let (url, server, response_sent) = serve_partial_body().await;
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("kernel");
+        let pin = download_pin(url, &[], b"k");
+        let download = tokio::spawn(async move { fetch_kernel(&pin, &destination).await });
+        response_sent.await.unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while std::fs::read_dir(directory.path()).unwrap().count() == 0 && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            std::fs::read_dir(directory.path()).unwrap().count(),
+            1,
+            "streaming should have a private temporary archive"
+        );
+        download.abort();
+        assert!(download.await.unwrap_err().is_cancelled());
+        server.abort();
+        let _ = server.await;
+        assert_eq!(
+            std::fs::read_dir(directory.path()).unwrap().count(),
+            0,
+            "cancellation must remove the temporary archive"
+        );
+        assert!(!directory.path().join("kernel").exists());
     }
 
     #[tokio::test]

@@ -234,7 +234,7 @@
   .bot-checks-heading {
     margin: 0;
     color: var(--muted);
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 650;
     letter-spacing: 0.04em;
     text-transform: uppercase;
@@ -303,7 +303,7 @@
 
   .bot-check-digest {
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: 12px;
   }
 
   .bot-check-error {
@@ -320,7 +320,7 @@
     border-radius: var(--radius-sm);
     background: var(--surface);
     padding: 6px 8px;
-    font: 11px/1.5 var(--font-mono);
+    font: 12px/1.5 var(--font-mono);
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }

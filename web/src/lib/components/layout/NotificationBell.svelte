@@ -61,7 +61,7 @@
     border-radius: 999px;
     background: var(--danger, #b42318);
     color: #fff;
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 700;
     line-height: 18px;
     text-align: center;
@@ -77,7 +77,7 @@
     border-radius: 999px;
     background: var(--danger, #b42318);
     color: #fff;
-    font-size: 10px;
+    font-size: 12px;
     font-weight: 700;
     line-height: 16px;
     text-align: center;

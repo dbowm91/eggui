@@ -131,7 +131,7 @@
     align-items: center;
     gap: 5px;
     color: var(--accent-text);
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 650;
     letter-spacing: 0.02em;
     text-transform: uppercase;
@@ -145,7 +145,7 @@
 
   .coding-result-meta {
     color: var(--faint);
-    font: 11px/1.5 var(--font-mono);
+    font: 12px/1.5 var(--font-mono);
     white-space: nowrap;
   }
 
@@ -179,7 +179,7 @@
     gap: 5px;
     margin: 0 0 4px;
     color: var(--muted);
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 650;
     letter-spacing: 0.02em;
     text-transform: uppercase;

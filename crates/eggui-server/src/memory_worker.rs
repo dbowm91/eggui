@@ -12,7 +12,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use eggui_core::GenerationEventKind;
@@ -26,6 +26,7 @@ use eggui_store::{
     MemoryCandidate, MemoryJob, MemoryMaintenanceJob, NewMemory, Store,
 };
 
+use crate::lifecycle::{RateLimitedWarn, sleep_or_shutdown};
 use crate::memory_quote::{
     SegmentRole, Transcript, normalize_quote, quote_is_verbatim, resolve_quote, transcript_segments,
 };
@@ -45,43 +46,110 @@ const MAX_JOB_DIAGNOSTICS_BYTES: usize = 500;
 /// leaves it unset and nothing is notified.
 static WORKSPACE_NOTIFY: std::sync::OnceLock<Arc<tokio::sync::Notify>> = std::sync::OnceLock::new();
 
+/// An RAII claim on one of the worker's bounded job slots. Dropping it
+/// (including while unwinding from a panicking job) releases the slot, so a
+/// panic cannot permanently shrink worker capacity.
+struct RunningSlot {
+    running: Arc<AtomicUsize>,
+}
+
+impl RunningSlot {
+    fn try_acquire(running: &Arc<AtomicUsize>) -> Option<Self> {
+        let mut current = running.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_CONCURRENT_JOBS {
+                return None;
+            }
+            match running.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        running: running.clone(),
+                    });
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for RunningSlot {
+    fn drop(&mut self) {
+        self.running.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A failed poll is warned at most once per minute so a broken store cannot
+/// flood stderr while the loop keeps retrying.
+const POLL_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Fetches and claims due extraction jobs. A store error is logged through
+/// the rate limiter and yields no work, so the loop fails open.
+async fn claim_due_jobs(
+    store: &Store,
+    running: &Arc<AtomicUsize>,
+    poll_warnings: &RateLimitedWarn,
+) -> Vec<(MemoryJob, RunningSlot)> {
+    let jobs = match store.due_memory_jobs(MAX_CONCURRENT_JOBS).await {
+        Ok(jobs) => jobs,
+        Err(_) => {
+            if let Some(suppressed) = poll_warnings.allow(Instant::now()) {
+                tracing::warn!(
+                    code = "memory_poll_failed",
+                    suppressed,
+                    "Memory worker job poll failed; retrying."
+                );
+            }
+            return Vec::new();
+        }
+    };
+    let mut claimed_jobs = Vec::new();
+    for job in jobs {
+        let Some(slot) = RunningSlot::try_acquire(running) else {
+            break;
+        };
+        let Ok(Some(claimed)) = store.claim_memory_job(job.id.clone()).await else {
+            continue;
+        };
+        claimed_jobs.push((claimed, slot));
+    }
+    claimed_jobs
+}
+
 pub(crate) fn spawn(
     store: Store,
     providers: ProviderManager,
     workspace_notify: Arc<tokio::sync::Notify>,
-) {
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
     let _ = WORKSPACE_NOTIFY.set(workspace_notify);
     tokio::spawn(async move {
         if store.recover_memory_jobs().await.is_err() {
-            tracing::warn!("Memory job recovery failed.");
+            tracing::warn!(
+                operation = "memory_job_recovery",
+                "Memory job recovery failed."
+            );
         }
         let running = Arc::new(AtomicUsize::new(0));
+        let poll_warnings = RateLimitedWarn::new(POLL_WARN_INTERVAL);
         loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            if running.load(Ordering::Relaxed) >= MAX_CONCURRENT_JOBS {
-                continue;
+            if sleep_or_shutdown(Duration::from_secs(2), &mut shutdown).await {
+                break;
             }
-            let Ok(jobs) = store.due_memory_jobs(MAX_CONCURRENT_JOBS).await else {
-                continue;
-            };
-            for job in jobs {
-                if running.load(Ordering::Relaxed) >= MAX_CONCURRENT_JOBS {
-                    break;
-                }
-                let Ok(Some(claimed)) = store.claim_memory_job(job.id.clone()).await else {
-                    continue;
-                };
-                running.fetch_add(1, Ordering::Relaxed);
+            for (claimed, slot) in claim_due_jobs(&store, &running, &poll_warnings).await {
                 let store = store.clone();
                 let providers = providers.clone();
-                let running = running.clone();
                 tokio::spawn(async move {
+                    let _slot = slot;
                     process_job(&store, &providers, &claimed).await;
-                    running.fetch_sub(1, Ordering::Relaxed);
                 });
             }
         }
-    });
+    })
 }
 
 const MAINTENANCE_TICK: Duration = Duration::from_secs(10);
@@ -92,14 +160,23 @@ const MAINTENANCE_THRESHOLD: usize = 25;
 /// durability contract: claim, run, finish, bounded retry, startup recovery.
 /// It never runs on the request path and at most one job is processed at a
 /// time so two scopes never interleave writes.
-pub(crate) fn spawn_maintenance(store: Store) {
+pub(crate) fn spawn_maintenance(
+    store: Store,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         if store.recover_memory_maintenance_jobs().await.is_err() {
-            tracing::warn!("Memory maintenance job recovery failed.");
+            tracing::warn!(
+                operation = "memory_maintenance_recovery",
+                "Memory maintenance job recovery failed."
+            );
         }
         let mut next_sweep = std::time::Instant::now();
+        let poll_warnings = RateLimitedWarn::new(POLL_WARN_INTERVAL);
         loop {
-            tokio::time::sleep(MAINTENANCE_TICK).await;
+            if sleep_or_shutdown(MAINTENANCE_TICK, &mut shutdown).await {
+                break;
+            }
             enqueue_threshold_scopes(&store).await;
             if std::time::Instant::now() >= next_sweep {
                 sweep_scopes(&store).await;
@@ -107,8 +184,18 @@ pub(crate) fn spawn_maintenance(store: Store) {
             }
             // Drain a few due scopes per tick, still strictly one at a time.
             for _ in 0..4 {
-                let Ok(jobs) = store.due_memory_maintenance_jobs(1).await else {
-                    break;
+                let jobs = match store.due_memory_maintenance_jobs(1).await {
+                    Ok(jobs) => jobs,
+                    Err(_) => {
+                        if let Some(suppressed) = poll_warnings.allow(Instant::now()) {
+                            tracing::warn!(
+                                code = "memory_maintenance_poll_failed",
+                                suppressed,
+                                "Memory maintenance poll failed; retrying."
+                            );
+                        }
+                        break;
+                    }
                 };
                 let Some(job) = jobs.into_iter().next() else {
                     break;
@@ -120,7 +207,7 @@ pub(crate) fn spawn_maintenance(store: Store) {
                 process_maintenance_job(&store, &claimed).await;
             }
         }
-    });
+    })
 }
 
 async fn enqueue_threshold_scopes(store: &Store) {
@@ -1273,6 +1360,92 @@ mod tests {
             "quote": quote,
             "supersedes": null
         })
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    struct LogWriter(LogBuffer);
+
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+        type Writer = LogWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            LogWriter(self.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn panicking_memory_job_releases_its_worker_slot() {
+        let running = Arc::new(AtomicUsize::new(0));
+        let handles = (0..MAX_CONCURRENT_JOBS)
+            .map(|_| {
+                let slot = RunningSlot::try_acquire(&running).expect("slot");
+                tokio::spawn(async move {
+                    let _slot = slot;
+                    panic!("simulated panic inside a memory job");
+                })
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            RunningSlot::try_acquire(&running).is_none(),
+            "the slot cap is full"
+        );
+        for handle in handles {
+            assert!(handle.await.is_err(), "the fixture job panicked");
+        }
+        assert_eq!(running.load(Ordering::Acquire), 0);
+        assert!(
+            RunningSlot::try_acquire(&running).is_some(),
+            "panicking jobs return their slots"
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_poll_failure_is_warned_but_rate_limited() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let connection = rusqlite::Connection::open(store.path()).unwrap();
+        connection
+            .execute(
+                "ALTER TABLE memory_jobs RENAME TO memory_jobs_unavailable",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+        let buffer = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_ansi(false)
+            .with_env_filter("eggui=warn")
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let running = Arc::new(AtomicUsize::new(0));
+        let warnings = RateLimitedWarn::new(Duration::from_secs(60));
+        assert!(claim_due_jobs(&store, &running, &warnings).await.is_empty());
+        assert!(claim_due_jobs(&store, &running, &warnings).await.is_empty());
+        assert_eq!(running.load(Ordering::Acquire), 0);
+        drop(_guard);
+        let rendered = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            rendered.matches("Memory worker job poll failed").count(),
+            1,
+            "one warning is emitted for the first failure: {rendered}"
+        );
+        assert!(rendered.contains("suppressed=0"), "{rendered}");
     }
 
     #[tokio::test]

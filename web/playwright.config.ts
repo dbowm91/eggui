@@ -16,7 +16,11 @@ export default defineConfig({
   workers: 1,
   reporter: 'list',
   use: { baseURL: origin, trace: 'retain-on-failure' },
-  projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
+  projects: [
+    { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
+    { name: 'firefox', testMatch: '**/responsive-a11y.spec.ts', use: { ...devices['Desktop Firefox'] } },
+    { name: 'webkit', testMatch: '**/responsive-a11y.spec.ts', use: { ...devices['Desktop Safari'] } }
+  ],
   webServer: [
     {
       command: 'node web/e2e/mock-provider.mjs',

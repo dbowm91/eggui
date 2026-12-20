@@ -230,15 +230,18 @@
 </section>
 
 <style>
-  .bot-mcp-panel { display: grid; gap: 10px; min-width: 0; border-top: 1px solid var(--border); padding-top: 10px; }
+  .bot-mcp-panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; border-top: 1px solid var(--border); padding-top: 10px; }
+  .bot-mcp-panel > * { min-width: 0; }
   .panel-head, .grant-controls, .approval-title, .approval-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .panel-head > div { min-width: 0; }
   h4, h5, p { margin: 0; }
   h4 { font-size: 14px; }
   h5 { font-size: 12px; }
   .panel-head p, .hint, .status-line, small, .approval-title span { color: var(--muted); font-size: 12px; }
-  .grant-form, .subsection, .policy-subsection { display: grid; gap: 6px; }
-  .policy-panel { display: grid; gap: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px; }
+  .grant-form, .subsection, .policy-subsection { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; }
+  .grant-form > *, .subsection > *, .policy-subsection > * { min-width: 0; }
+  .policy-panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px; }
+  .policy-panel > * { min-width: 0; }
   .policy-heading, .policy-list li, .policy-input-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .policy-heading > div, .policy-list li > span:first-child { min-width: 0; }
   .policy-heading { align-items: flex-start; }
@@ -257,10 +260,10 @@
   .approval-card { display: grid; gap: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px; }
   .approval-title { align-items: flex-start; }
   .approval-title span { text-align: right; }
-  .approval-card p { overflow-wrap: anywhere; color: var(--muted); font-size: 11px; }
+  .approval-card p { overflow-wrap: anywhere; color: var(--muted); font-size: 12px; }
   details { min-width: 0; }
   summary { cursor: pointer; font-size: 12px; font-weight: 600; }
-  pre { max-height: 220px; overflow: auto; margin: 6px 0; padding: 8px; border-radius: var(--radius-sm); background: var(--surface-raised, var(--surface)); font: 11px/1.45 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+  pre { max-height: 220px; overflow: auto; margin: 6px 0; padding: 8px; border-radius: var(--radius-sm); background: var(--surface-raised, var(--surface)); font: 12px/1.45 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
   .approval-actions { justify-content: flex-start; flex-wrap: wrap; }
   .audit-list li { display: grid; gap: 2px; font-size: 12px; }
   .execution-result { display: grid; gap: 4px; }

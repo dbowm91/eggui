@@ -1,6 +1,6 @@
 # Foundation Roadmap
 
-Status: M001 closed; next foundation milestones require separate planning.
+Status: M001 closed; corrective plan 002 closed with known limits (2026-12-20); further foundation capability milestones require separate planning.
 Refs: `plans/000-long-term-specification.md`, `plans/002-long-term-roadmap.md`, `plans/adrs/ADR-0001-local-first-rust-server-and-compiled-web-ui.md`.
 
 ## Purpose / owner
@@ -18,6 +18,7 @@ Initial repository has no application code or tests. M001 has no hard dependenci
 ## Milestones
 
 - **M001 — Rust/Svelte skeleton and HTTP transport qualification** (infrastructure; closed). Eggserve H1 + Tower/Axum + SSE, cancellation, request body/security, static SPA fallback, and loopback config are qualified. See `plans/closure/foundation/001-status.md`.
+- **002 — Runtime reliability and observability** (corrective; closed with known limits, 2026-12-20). Bounded shutdown with tracked loops, default structured logging, a store-probing health route returning documented 503 unavailable on failure, batched SSE delivery with honest 404/503 error mapping, panic-safe mutex/worker slots and bounded coding progress. No schema change; the health failure status is the only wire addition. All plan-specific Rust/web evidence passes; the repo-wide Chromium suite remains red on pre-existing tests outside this diff (including two `foundation.spec.ts` expectations), recorded in the closure. See [plan](../implementation/foundation/002-runtime-reliability-and-observability.md) and [closure](../closure/foundation/002-status.md).
 
 ## Cross-cutting / exit
 

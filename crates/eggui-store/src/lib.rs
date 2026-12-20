@@ -2,7 +2,10 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    fs::File,
+    io::Read,
     path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -65,6 +68,119 @@ pub use portable::{
 pub use proposal_batch::{MemoryProposalBatchItemError, MemoryProposalBatchOutcome};
 
 pub const SCHEMA_VERSION: i64 = 53;
+impl ConnectionPool {
+    fn seed(&self, connection: Connection) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.open += 1;
+        state.idle.push(connection);
+        self.available.notify_one();
+    }
+
+    fn checkout(self: &Arc<Self>, path: &Path) -> Result<ConnectionLease, StoreError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| StoreError("Store connection cache is unavailable.".into()))?;
+        loop {
+            if let Some(connection) = state.idle.pop() {
+                return Ok(ConnectionLease {
+                    pool: self.clone(),
+                    connection: Some(connection),
+                });
+            }
+            if state.open < MAX_CACHED_CONNECTIONS {
+                state.open += 1;
+                drop(state);
+                return match open_connection(path) {
+                    Ok(connection) => Ok(ConnectionLease {
+                        pool: self.clone(),
+                        connection: Some(connection),
+                    }),
+                    Err(error) => {
+                        let mut state = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        state.open = state.open.saturating_sub(1);
+                        self.available.notify_one();
+                        Err(error)
+                    }
+                };
+            }
+            state = self
+                .available
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+impl ConnectionLease {
+    fn connection_mut(&mut self) -> &mut Connection {
+        self.connection
+            .as_mut()
+            .expect("checked-out connection exists")
+    }
+
+    fn finish(mut self, reusable: bool) {
+        let Some(connection) = self.connection.take() else {
+            return;
+        };
+        let mut state = self
+            .pool
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if reusable && state.idle.len() < MAX_CACHED_CONNECTIONS {
+            state.idle.push(connection);
+        } else {
+            state.open = state.open.saturating_sub(1);
+        }
+        self.pool.available.notify_one();
+    }
+}
+
+impl Drop for ConnectionLease {
+    fn drop(&mut self) {
+        if self.connection.take().is_some() {
+            let mut state = self
+                .pool
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.open = state.open.saturating_sub(1);
+            self.pool.available.notify_one();
+        }
+    }
+}
+
+const MAX_CACHED_CONNECTIONS: usize = 8;
+
+#[derive(Debug, Default)]
+struct ConnectionPool {
+    state: Mutex<ConnectionPoolState>,
+    available: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct ConnectionPoolState {
+    idle: Vec<Connection>,
+    open: usize,
+}
+
+struct ConnectionLease {
+    pool: Arc<ConnectionPool>,
+    connection: Option<Connection>,
+}
+#[cfg(test)]
+static CONNECTION_OPEN_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static FAIL_MIGRATION_AFTER_FIRST_STEP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -2439,25 +2555,35 @@ impl McpToolMetadataRow {
 #[derive(Debug, Clone)]
 pub struct Store {
     path: PathBuf,
+    connections: Arc<ConnectionPool>,
 }
 
 impl Store {
     pub async fn open(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let path = path.into();
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            ensure_private_dir(parent)
-                .map_err(|_| StoreError("Cannot prepare private data directory.".into()))?;
+        let in_memory = path == Path::new(":memory:");
+        let connections = Arc::new(ConnectionPool::default());
+        if in_memory {
+            let connection = task::spawn_blocking(initialize_in_memory)
+                .await
+                .map_err(|_| StoreError("Store initialization task failed.".into()))??;
+            connections.seed(connection);
+        } else {
+            if let Some(parent) = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                ensure_private_dir(parent)
+                    .map_err(|_| StoreError("Cannot prepare private data directory.".into()))?;
+            }
+            let migration_path = path.clone();
+            task::spawn_blocking(move || initialize(&migration_path))
+                .await
+                .map_err(|_| StoreError("Store initialization task failed.".into()))??;
+            set_private_file(&path)
+                .map_err(|_| StoreError("Cannot secure conversation database.".into()))?;
         }
-        let migration_path = path.clone();
-        task::spawn_blocking(move || initialize(&migration_path))
-            .await
-            .map_err(|_| StoreError("Store initialization task failed.".into()))??;
-        set_private_file(&path)
-            .map_err(|_| StoreError("Cannot secure conversation database.".into()))?;
-        let store = Self { path };
+        let store = Self { path, connections };
         store.recover_incomplete_runs().await?;
         // Bots M011: a check run row outlives a crash, so startup turns every
         // unfinished row into one failed/interrupted result. The update is
@@ -2469,6 +2595,58 @@ impl Store {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// A bounded, read-only liveness check; it does not configure write pragmas.
+    pub async fn ping(&self) -> Result<(), StoreError> {
+        if self.path == Path::new(":memory:") {
+            return self
+                .call(|connection| {
+                    let value: i64 = connection.query_row("SELECT 1", [], |row| row.get(0))?;
+                    if value == 1 {
+                        Ok(())
+                    } else {
+                        Err(StoreError(
+                            "Store ping returned an unexpected value.".into(),
+                        ))
+                    }
+                })
+                .await;
+        }
+        let path = self.path.clone();
+        let work = task::spawn_blocking(move || {
+            let connection = Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            connection.busy_timeout(Duration::from_secs(5))?;
+            let value: i64 = connection.query_row("SELECT 1", [], |row| row.get(0))?;
+            if value == 1 {
+                Ok(())
+            } else {
+                Err(StoreError(
+                    "Store ping returned an unexpected value.".into(),
+                ))
+            }
+        });
+        match tokio::time::timeout(Duration::from_secs(5), work).await {
+            Ok(joined) => joined.map_err(|_| StoreError("Store ping task failed.".into()))?,
+            Err(_) => Err(StoreError("Store ping timed out.".into())),
+        }
+    }
+
+    #[cfg(test)]
+    async fn test_pragma_values(&self) -> Result<(i64, i64, i64, i64), StoreError> {
+        self.call(|connection| {
+            Ok((
+                connection.pragma_query_value(None, "synchronous", |row| row.get(0))?,
+                connection.pragma_query_value(None, "busy_timeout", |row| row.get(0))?,
+                connection.pragma_query_value(None, "foreign_keys", |row| row.get(0))?,
+                connection.pragma_query_value(None, "secure_delete", |row| row.get(0))?,
+            ))
+        })
+        .await
     }
 
     pub async fn integrity_check(&self) -> Result<bool, StoreError> {
@@ -13484,9 +13662,23 @@ impl Store {
         F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
     {
         let path = self.path.clone();
+        let cache = self.connections.clone();
         task::spawn_blocking(move || {
-            let mut connection = open_connection(&path)?;
-            operation(&mut connection)
+            let mut lease = cache.checkout(&path)?;
+            let result = operation(lease.connection_mut());
+            let connection = lease.connection_mut();
+            let transaction_was_open = !connection.is_autocommit();
+            let rollback_ok = if transaction_was_open {
+                connection.execute_batch("ROLLBACK").is_ok()
+            } else {
+                true
+            };
+            let reusable = result.is_ok()
+                && rollback_ok
+                && !transaction_was_open
+                && connection.is_autocommit();
+            lease.finish(reusable);
+            result
         })
         .await
         .map_err(|_| StoreError("Store worker task failed.".into()))?
@@ -13629,10 +13821,25 @@ fn chunk_texts_overlap(left: &str, right: &str) -> bool {
 }
 
 fn initialize(path: &Path) -> Result<(), StoreError> {
-    let mut connection = open_connection(path)?;
+    let version = if path.exists() {
+        preflight_schema(path)?
+    } else {
+        0
+    };
+    let mut connection = open_raw_connection(path)?;
+    initialize_connection(&mut connection, version)
+}
+
+fn initialize_in_memory() -> Result<Connection, StoreError> {
+    let mut connection = Connection::open_in_memory()?;
+    initialize_connection(&mut connection, 0)?;
+    Ok(connection)
+}
+
+fn initialize_connection(connection: &mut Connection, version: i64) -> Result<(), StoreError> {
+    configure_connection(connection)?;
+    // This is the only path that changes journal mode, after schema preflight.
     connection.pragma_update(None, "journal_mode", "WAL")?;
-    connection.pragma_update(None, "synchronous", "FULL")?;
-    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version > SCHEMA_VERSION {
         return Err(StoreError(
             "Conversation database is newer than this EggUI version.".into(),
@@ -13644,6 +13851,10 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
         if migrated == 0 {
             transaction.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
             migrated = 1;
+            #[cfg(test)]
+            if FAIL_MIGRATION_AFTER_FIRST_STEP.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                return Err(StoreError("Injected migration failure.".into()));
+            }
         }
         if migrated == 1 {
             transaction.execute_batch(include_str!("../migrations/0002_message_branches.sql"))?;
@@ -14038,11 +14249,14 @@ fn strip_widget_fences(text: &str) -> String {
     output
 }
 
-fn open_connection(path: &Path) -> Result<Connection, StoreError> {
-    let connection = Connection::open(path)?;
-    connection.busy_timeout(std::time::Duration::from_secs(5))?;
-    connection.pragma_update(None, "foreign_keys", "ON")?;
-    connection.pragma_update(None, "secure_delete", "ON")?;
+fn open_raw_connection(path: &Path) -> Result<Connection, StoreError> {
+    Ok(Connection::open(path)?)
+}
+
+/// Register the deterministic SQL functions that EggUI's schema triggers call.
+/// Any connection outside the store's pool that writes messages must call this
+/// first; connections opened through `Store` do so automatically.
+pub fn register_sql_functions(connection: &Connection) -> Result<(), StoreError> {
     // Widget fences carry JSON that must never become search terms. The
     // migration and insert triggers call this deterministic function, so it
     // has to exist on every connection that can write messages.
@@ -14055,7 +14269,187 @@ fn open_connection(path: &Path) -> Result<Connection, StoreError> {
             Ok(text.map(|text| strip_widget_fences(&text)))
         },
     )?;
+    Ok(())
+}
+
+fn configure_connection(connection: &Connection) -> Result<(), StoreError> {
+    connection.busy_timeout(Duration::from_secs(5))?;
+    connection.pragma_update(None, "synchronous", "FULL")?;
+    connection.pragma_update(None, "foreign_keys", "ON")?;
+    connection.pragma_update(None, "secure_delete", "ON")?;
+    register_sql_functions(connection)?;
+    Ok(())
+}
+
+fn open_connection(path: &Path) -> Result<Connection, StoreError> {
+    let connection = open_raw_connection(path)?;
+    configure_connection(&connection)?;
+    #[cfg(test)]
+    CONNECTION_OPEN_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(connection)
+}
+
+/// Reads the committed schema version from the database header and WAL before
+/// opening SQLite. A normal read-only SQLite open can create or update WAL
+/// shared-memory sidecars, so newer schemas must be detected first.
+pub fn preflight_schema(path: &Path) -> Result<i64, StoreError> {
+    let disk_version = read_committed_user_version(path)?;
+    if disk_version > SCHEMA_VERSION {
+        return Err(StoreError(
+            "Conversation database is newer than this EggUI version.".into(),
+        ));
+    }
+
+    let connection = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(StoreError(
+            "Conversation database is newer than this EggUI version.".into(),
+        ));
+    }
+    let integrity: String = connection.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+    if integrity != "ok" {
+        return Err(StoreError("Conversation database is corrupt.".into()));
+    }
+    Ok(version)
+}
+
+fn read_committed_user_version(path: &Path) -> Result<i64, StoreError> {
+    let corrupt = || StoreError("Conversation database is corrupt.".into());
+    let mut database = File::open(path).map_err(|_| corrupt())?;
+    let database_len = database.metadata().map_err(|_| corrupt())?.len();
+    let (mut version, database_page_size) = if database_len == 0 {
+        // SQLite treats a zero-byte file as a new database. It is the one
+        // existing-file state that initialization may legitimately populate.
+        (0, None)
+    } else {
+        let mut header = [0u8; 100];
+        database.read_exact(&mut header).map_err(|_| corrupt())?;
+        if &header[..16] != b"SQLite format 3\0" {
+            return Err(corrupt());
+        }
+        let encoded_page_size = u16::from_be_bytes([header[16], header[17]]) as u32;
+        let page_size = if encoded_page_size == 1 {
+            65_536
+        } else {
+            encoded_page_size
+        };
+        if !(512..=65_536).contains(&page_size)
+            || !page_size.is_power_of_two()
+            || database_len < page_size as u64
+        {
+            return Err(corrupt());
+        }
+        (
+            i32::from_be_bytes(header[60..64].try_into().unwrap()) as i64,
+            Some(page_size),
+        )
+    };
+
+    let mut wal_path = path.as_os_str().to_os_string();
+    wal_path.push("-wal");
+    let mut wal = match File::open(PathBuf::from(wal_path)) {
+        Ok(wal) => wal,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(version),
+        Err(_) => return Err(corrupt()),
+    };
+    let wal_len = wal.metadata().map_err(|_| corrupt())?.len();
+    if wal_len == 0 {
+        return Ok(version);
+    }
+    if wal_len < 32 {
+        return Err(corrupt());
+    }
+
+    let mut wal_header = [0u8; 32];
+    wal.read_exact(&mut wal_header).map_err(|_| corrupt())?;
+    let magic = u32::from_be_bytes(wal_header[..4].try_into().unwrap());
+    let little_endian = match magic {
+        0x377f_0682 => true,
+        0x377f_0683 => false,
+        _ => return Err(corrupt()),
+    };
+    if u32::from_be_bytes(wal_header[4..8].try_into().unwrap()) != 3_007_000 {
+        return Err(corrupt());
+    }
+    let wal_page_size = u32::from_be_bytes(wal_header[8..12].try_into().unwrap());
+    let wal_page_size = if wal_page_size == 1 {
+        65_536
+    } else {
+        wal_page_size
+    };
+    if !(512..=65_536).contains(&wal_page_size) || !wal_page_size.is_power_of_two() {
+        return Err(corrupt());
+    }
+    if database_page_size.is_some_and(|page_size| page_size != wal_page_size) {
+        return Err(corrupt());
+    }
+    let page_size = wal_page_size;
+    let expected = (
+        u32::from_be_bytes(wal_header[24..28].try_into().unwrap()),
+        u32::from_be_bytes(wal_header[28..32].try_into().unwrap()),
+    );
+    let mut checksum = wal_checksum(&wal_header[..24], little_endian, (0, 0));
+    if checksum != expected {
+        return Err(corrupt());
+    }
+
+    let frame_size = 24 + page_size as u64;
+    let frame_count = (wal_len - 32) / frame_size;
+    let mut pending_version = None;
+    for _ in 0..frame_count {
+        let mut frame_header = [0u8; 24];
+        wal.read_exact(&mut frame_header).map_err(|_| corrupt())?;
+        let mut page = vec![0u8; page_size as usize];
+        wal.read_exact(&mut page).map_err(|_| corrupt())?;
+        if frame_header[8..16] != wal_header[16..24] {
+            return Err(corrupt());
+        }
+        checksum = wal_checksum(&frame_header[..8], little_endian, checksum);
+        checksum = wal_checksum(&page, little_endian, checksum);
+        let expected = (
+            u32::from_be_bytes(frame_header[16..20].try_into().unwrap()),
+            u32::from_be_bytes(frame_header[20..24].try_into().unwrap()),
+        );
+        if checksum != expected {
+            return Err(corrupt());
+        }
+        let page_number = u32::from_be_bytes(frame_header[..4].try_into().unwrap());
+        if page_number == 0 {
+            return Err(corrupt());
+        }
+        if page_number == 1 {
+            pending_version = Some(i32::from_be_bytes(page[60..64].try_into().unwrap()) as i64);
+        }
+        let database_pages = u32::from_be_bytes(frame_header[4..8].try_into().unwrap());
+        if database_pages != 0
+            && let Some(committed_version) = pending_version.take()
+        {
+            version = committed_version;
+        }
+    }
+    Ok(version)
+}
+
+fn wal_checksum(bytes: &[u8], little_endian: bool, mut checksum: (u32, u32)) -> (u32, u32) {
+    for words in bytes.chunks_exact(8) {
+        let first = if little_endian {
+            u32::from_le_bytes(words[..4].try_into().unwrap())
+        } else {
+            u32::from_be_bytes(words[..4].try_into().unwrap())
+        };
+        let second = if little_endian {
+            u32::from_le_bytes(words[4..8].try_into().unwrap())
+        } else {
+            u32::from_be_bytes(words[4..8].try_into().unwrap())
+        };
+        checksum.0 = checksum.0.wrapping_add(first).wrapping_add(checksum.1);
+        checksum.1 = checksum.1.wrapping_add(second).wrapping_add(checksum.0);
+    }
+    checksum
 }
 
 fn max_event_bytes(event: &GenerationEventKind) -> usize {
@@ -14290,10 +14684,10 @@ fn should_checkpoint(
     event: &GenerationEvent,
     output_bytes: usize,
 ) -> Result<bool, StoreError> {
-    let (checkpoint_sequence, partial_bytes): (i64, usize) = transaction.query_row("SELECT checkpoint_sequence,length(CAST(partial_text AS BLOB))+length(CAST(partial_reasoning AS BLOB)) FROM runs WHERE id=?1", [&event.run_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let (checkpoint_sequence, partial_bytes): (i64, i64) = transaction.query_row("SELECT checkpoint_sequence,length(CAST(partial_text AS BLOB))+length(CAST(partial_reasoning AS BLOB)) FROM runs WHERE id=?1", [&event.run_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
     Ok(
         event.sequence.saturating_sub(checkpoint_sequence as u64) >= 16
-            || output_bytes.saturating_sub(partial_bytes) >= CHECKPOINT_BYTES,
+            || output_bytes.saturating_sub(partial_bytes.max(0) as usize) >= CHECKPOINT_BYTES,
     )
 }
 
@@ -18153,6 +18547,7 @@ mod tests {
     use eggui_core::{
         BundleClaim, BundleCoverage, BundleSource, BundleUsage, ResearchPaperVerification,
     };
+    use std::fs;
 
     async fn new_store() -> (tempfile::TempDir, Store) {
         let directory = tempfile::tempdir().unwrap();
@@ -18160,6 +18555,282 @@ mod tests {
             .await
             .unwrap();
         (directory, store)
+    }
+
+    fn sqlite_sidecars(path: &Path) -> Vec<(String, Vec<u8>)> {
+        ["-wal", "-shm", "-journal"]
+            .into_iter()
+            .filter_map(|suffix| {
+                let mut name = path.as_os_str().to_os_string();
+                name.push(suffix);
+                let sidecar = PathBuf::from(name);
+                fs::read(&sidecar)
+                    .ok()
+                    .map(|bytes| (sidecar.to_string_lossy().into_owned(), bytes))
+            })
+            .collect()
+    }
+
+    fn make_newer_database(path: &Path, journal_mode: &str) {
+        let connection = Connection::open(path).unwrap();
+        let mode: String = connection
+            .query_row(&format!("PRAGMA journal_mode={journal_mode}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), journal_mode.to_ascii_lowercase());
+        connection
+            .execute_batch(
+                "CREATE TABLE marker(value TEXT); INSERT INTO marker VALUES('leave unchanged');",
+            )
+            .unwrap();
+        connection
+            .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        drop(connection);
+    }
+
+    #[tokio::test]
+    async fn newer_schema_refusal_keeps_rollback_journal_and_wal_files_unchanged() {
+        for mode in ["DELETE", "WAL"] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join(format!("future-{mode}.sqlite3"));
+            make_newer_database(&path, mode);
+            let before = fs::read(&path).unwrap();
+            let sidecars_before = sqlite_sidecars(&path);
+            let error = Store::open(&path).await.unwrap_err();
+            assert_eq!(
+                error.0,
+                "Conversation database is newer than this EggUI version."
+            );
+            assert_eq!(fs::read(&path).unwrap(), before, "{mode} main file bytes");
+            assert_eq!(sqlite_sidecars(&path), sidecars_before, "{mode} sidecars");
+        }
+    }
+
+    #[tokio::test]
+    async fn newer_schema_in_uncheckpointed_wal_is_refused_without_side_effects() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("future-active-wal.sqlite3");
+        let writer = Connection::open(&path).unwrap();
+        let mode: String = writer
+            .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        writer
+            .execute_batch(
+                "CREATE TABLE marker(value TEXT); INSERT INTO marker VALUES('leave unchanged');",
+            )
+            .unwrap();
+        writer
+            .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        let before = fs::read(&path).unwrap();
+        let sidecars_before = sqlite_sidecars(&path);
+        assert!(
+            sidecars_before
+                .iter()
+                .any(|(name, _)| name.ends_with("-wal"))
+        );
+
+        let error = preflight_schema(&path).unwrap_err();
+        assert_eq!(
+            error.0,
+            "Conversation database is newer than this EggUI version."
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(sqlite_sidecars(&path), sidecars_before);
+
+        let error = Store::open(&path).await.unwrap_err();
+        assert_eq!(
+            error.0,
+            "Conversation database is newer than this EggUI version."
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(sqlite_sidecars(&path), sidecars_before);
+        drop(writer);
+    }
+
+    #[tokio::test]
+    async fn corrupt_database_refusal_does_not_modify_file_or_create_sidecars() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("corrupt.sqlite3");
+        let bytes = b"not a SQLite database";
+        fs::write(&path, bytes).unwrap();
+        assert!(Store::open(&path).await.is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(sqlite_sidecars(&path).is_empty());
+    }
+
+    #[tokio::test]
+    async fn operational_connections_have_explicit_pragmas_and_scalar_function() {
+        let (_directory, store) = new_store().await;
+        assert_eq!(store.test_pragma_values().await.unwrap(), (2, 5_000, 1, 1));
+        let scalar: String =
+            store
+                .call(|connection| {
+                    Ok(connection.query_row(
+                        "SELECT strip_widget_fences('plain text')",
+                        [],
+                        |row| row.get(0),
+                    )?)
+                })
+                .await
+                .unwrap();
+        assert_eq!(scalar, "plain text");
+        let journal_mode: String = store
+            .call(|connection| {
+                Ok(connection.pragma_query_value(None, "journal_mode", |row| row.get(0))?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+    }
+
+    #[tokio::test]
+    async fn store_connection_cache_is_reused_and_bounded_under_concurrency() {
+        let (_directory, store) = new_store().await;
+        {
+            let mut state = store.connections.state.lock().unwrap();
+            state.idle.clear();
+            state.open = 0;
+        }
+        CONNECTION_OPEN_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..40 {
+            let value: i64 = store
+                .call(|connection| Ok(connection.query_row("SELECT 1", [], |row| row.get(0))?))
+                .await
+                .unwrap();
+            assert_eq!(value, 1);
+        }
+        assert_eq!(
+            CONNECTION_OPEN_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        {
+            let mut state = store.connections.state.lock().unwrap();
+            state.idle.clear();
+            state.open = 0;
+        }
+        CONNECTION_OPEN_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let store = store.clone();
+            tasks.spawn(async move {
+                store
+                    .call(|connection| {
+                        let value: i64 = connection.query_row("SELECT 1", [], |row| row.get(0))?;
+                        std::thread::sleep(Duration::from_millis(20));
+                        Ok(value)
+                    })
+                    .await
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            assert_eq!(result.unwrap().unwrap(), 1);
+        }
+        let opened = CONNECTION_OPEN_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            (2..=MAX_CACHED_CONNECTIONS).contains(&opened),
+            "opened {opened}"
+        );
+        assert!(store.connections.state.lock().unwrap().open <= MAX_CACHED_CONNECTIONS);
+    }
+
+    #[tokio::test]
+    async fn store_discards_error_and_open_transaction_connections() {
+        let (_directory, store) = new_store().await;
+        {
+            let mut state = store.connections.state.lock().unwrap();
+            state.idle.clear();
+            state.open = 0;
+        }
+        CONNECTION_OPEN_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            store
+                .call::<(), _>(|_| Err(StoreError("injected operation failure".into())))
+                .await
+                .is_err()
+        );
+        store
+            .call(|connection| {
+                connection.execute_batch("BEGIN")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let value: i64 = store
+            .call(|connection| Ok(connection.query_row("SELECT 1", [], |row| row.get(0))?))
+            .await
+            .unwrap();
+        assert_eq!(value, 1);
+        assert_eq!(
+            CONNECTION_OPEN_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+            3
+        );
+        assert!(store.connections.state.lock().unwrap().open <= 1);
+    }
+
+    #[tokio::test]
+    async fn store_ping_is_read_only_and_reports_healthy_missing_and_corrupt_files() {
+        let (_directory, healthy) = new_store().await;
+        healthy.ping().await.unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing.sqlite3");
+        let missing_store = Store {
+            path: missing.clone(),
+            connections: Arc::new(ConnectionPool::default()),
+        };
+        assert!(missing_store.ping().await.is_err());
+        assert!(!missing.exists());
+
+        let corrupt = directory.path().join("corrupt.sqlite3");
+        fs::write(&corrupt, b"not sqlite").unwrap();
+        let corrupt_store = Store {
+            path: corrupt.clone(),
+            connections: Arc::new(ConnectionPool::default()),
+        };
+        assert!(corrupt_store.ping().await.is_err());
+        assert_eq!(fs::read(corrupt).unwrap(), b"not sqlite");
+    }
+
+    #[test]
+    fn failed_migration_rolls_back_schema_and_data_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("failed-migration.sqlite3");
+        Connection::open(&path).unwrap();
+        FAIL_MIGRATION_AFTER_FIRST_STEP.store(true, std::sync::atomic::Ordering::Relaxed);
+        let error = initialize(&path).unwrap_err();
+        assert_eq!(error.0, "Injected migration failure.");
+        let connection =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        let has_conversations: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversations')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 0);
+        assert!(!has_conversations);
+    }
+
+    #[tokio::test]
+    async fn in_memory_store_keeps_its_database_between_calls() {
+        let store = Store::open(":memory:").await.unwrap();
+        let conversation = store.create_conversation().await.unwrap();
+        assert!(
+            store
+                .get_conversation(conversation.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     fn event(run_id: &str, sequence: u64, event: GenerationEventKind) -> GenerationEvent {

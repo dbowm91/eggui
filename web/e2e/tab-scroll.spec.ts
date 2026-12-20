@@ -164,7 +164,7 @@ test('the agents, owner queue, library and scheduled tabs scroll inside their ow
   ]);
   await expect(page.locator('.library-card', { hasText: `scroll-note-${run}.md` })).toBeVisible({ timeout: 60_000 });
   await expect(page.locator('.library-card', { hasText: `scroll-other-${run}.md` })).toBeVisible({ timeout: 60_000 });
-  await scrollProof(page, '.library-page', 'the library tab');
+  await scrollProof(page, '.library-scroll', 'the library tab');
   await page.screenshot({ path: resolve(evidence, '05-library-scroll.png') });
 
   await page.goto('/#/scheduled');

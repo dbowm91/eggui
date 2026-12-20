@@ -12,6 +12,7 @@ use eggui_store::{
 };
 
 use super::{brief, budget};
+use crate::locks::RecoverPoison as _;
 use crate::{AppState, now_ms};
 
 /// Bots M009: how often a live dispatch extends its wake lease.
@@ -401,7 +402,7 @@ pub(crate) async fn watchdog(state: &AppState) {
                     if let Some(cancel) = state
                         .cancellations
                         .lock()
-                        .expect("cancel map poisoned")
+                        .recover("run cancellation map")
                         .get(&run_id)
                     {
                         let _ = cancel.send(true);

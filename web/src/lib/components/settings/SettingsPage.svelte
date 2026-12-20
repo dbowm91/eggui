@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { Download, Globe2, Upload } from '@lucide/svelte';
   import type { AttachmentCapabilityValue, CodingNetworkMode, WebSearchTier } from '../../api';
   import { app } from '../../app-state.svelte';
@@ -27,6 +27,7 @@
   import ToolsSettings from './ToolsSettings.svelte';
   import { router } from '../../router.svelte';
 
+  let sectionItems = $state<Array<{ id: string; label: string }>>([]);
   let customCapabilityKey = $state('');
   let customCapabilityValue = $state<AttachmentCapabilityValue>('images_allowed');
 
@@ -251,6 +252,28 @@
     if (!Object.keys(patch).length) return;
     await app.updateCodingDelegationSettings(patch, 'Coding settings saved.');
   }
+  function refreshSettingsSections() {
+    sectionItems = Array.from(document.querySelectorAll<HTMLHeadingElement>('.settings-section h2[id]'))
+      .map(heading => ({ id: heading.id, label: heading.textContent?.trim() ?? '' }))
+      .filter(section => section.label.length > 0);
+  }
+
+  function jumpToSection(id: string) {
+    const heading = document.getElementById(id);
+    if (!heading) return;
+    heading.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    heading.focus({ preventScroll: true });
+  }
+
+  $effect(() => {
+    const routeSection = router.route.name === 'settings' ? router.route.section : null;
+    if (router.route.name !== 'settings') return;
+    void tick().then(() => {
+      if (router.route.name === 'settings' && router.route.section === routeSection) {
+        refreshSettingsSections();
+      }
+    });
+  });
 </script>
 
 <div class="page-scroll">
@@ -270,10 +293,16 @@
       </nav>
     </header>
 
+    <nav class="settings-index" aria-label="Jump to a settings section">
+      {#each sectionItems as section (section.id)}
+        <button type="button" onclick={() => jumpToSection(section.id)}>{section.label}</button>
+      {/each}
+    </nav>
+
     <div class="settings-grid">
       {#if router.route.name === 'settings' && router.route.section === 'tools'}
         <section class="card settings-section" aria-labelledby="tool-catalog-title">
-          <h2 id="tool-catalog-title">Tool catalog</h2>
+          <h2 tabindex="-1" id="tool-catalog-title">Tool catalog</h2>
           <p>
             Every tool the model can be offered. A tool that is off is absent from the run's
             schema and refused if a model still calls it.
@@ -283,7 +312,7 @@
       {/if}
 
       <section class="card settings-section" aria-labelledby="appearance-title">
-        <h2 id="appearance-title">Appearance</h2>
+        <h2 tabindex="-1" id="appearance-title">Appearance</h2>
         <p>Choose an appearance theme. Your selection is saved in this browser.</p>
         <div class="settings-row">
           <div class="settings-row-label">
@@ -295,7 +324,7 @@
       </section>
 
       <section class="card settings-section" aria-labelledby="tools-title">
-        <h2 id="tools-title">Tools</h2>
+        <h2 tabindex="-1" id="tools-title">Tools</h2>
         <p>Model capabilities available across conversations.</p>
         <div class="settings-row">
           <div class="settings-row-label">
@@ -603,7 +632,7 @@
       </section>
 
       <section class="card settings-section" aria-labelledby="attachments-title">
-        <h2 id="attachments-title">Attachments</h2>
+        <h2 tabindex="-1" id="attachments-title">Attachments</h2>
         <p>Image sending is resolved per connection and model. Provider metadata and <code>EGGUI_VISION_MODELS</code> are used when present; an override here wins. Unknown blocks image attachment rather than failing after upload.</p>
         {#each capabilityRows as row (row.key)}
           <div class="settings-row">
@@ -641,7 +670,7 @@
       </section>
 
       <section class="card settings-section" aria-labelledby="coding-title">
-        <h2 id="coding-title">Coding</h2>
+        <h2 tabindex="-1" id="coding-title">Coding</h2>
         <p>Coding runs in a local Linux VM on this Mac, started by EggUI's own runtime. Generated code can read files inside its own workspace VM; it cannot read the rest of your machine. Network access is allowed by default.</p>
         <label class="check-row">
           <input
@@ -1030,7 +1059,7 @@
 
       <!-- Integration M014: ordinary chat only; every value defaults off. -->
       <section class="card settings-section" aria-labelledby="browser-title">
-        <h2 id="browser-title">Browser</h2>
+        <h2 tabindex="-1" id="browser-title">Browser</h2>
         <p>
           An accessibility-first browser for pages that need JavaScript, a click or a login. It is ordinary-chat only
           and never a deep-research, scheduled or bot tool.
@@ -1039,7 +1068,7 @@
       </section>
 
       <section class="card settings-section" aria-labelledby="storage-title">
-        <h2 id="storage-title">Storage</h2>
+        <h2 tabindex="-1" id="storage-title">Storage</h2>
         <p>Files live outside the web root in the local data directory. A message can include eight files; each file is limited to 25 MiB.</p>
         {#if app.attachmentStorage}
           <div class="settings-row">
@@ -1063,7 +1092,7 @@
       </section>
 
       <section class="card settings-section" aria-labelledby="scheduled-title">
-        <h2 id="scheduled-title">Scheduled tasks</h2>
+        <h2 tabindex="-1" id="scheduled-title">Scheduled tasks</h2>
         <p>Tasks run only while the EggUI server is running. No browser or system notification is delivered while this page is closed; the result and notification are waiting in the app and in the bell when you return.</p>
         <label class="check-row">
           <input
@@ -1143,7 +1172,7 @@
       </section>
 
       <section class="card settings-section" aria-labelledby="bots-title">
-        <h2 id="bots-title">Bots</h2>
+        <h2 tabindex="-1" id="bots-title">Bots</h2>
         <p>Bots are named assistants with their own conversation, memory and coding workspace. Up to three can be active at once; retiring keeps everything until you delete it.</p>
         <BotsSettings />
       </section>
@@ -1151,13 +1180,13 @@
       <MemoryManager />
 
       <section class="card settings-section" aria-labelledby="plugins-title">
-        <h2 id="plugins-title">Plugins</h2>
+        <h2 tabindex="-1" id="plugins-title">Plugins</h2>
         <p>Loopback MCP Apps servers can offer tools and sandboxed widgets inside chats. Plugins are opt-in per conversation.</p>
         <PluginSettings />
       </section>
 
       <section class="card settings-section" aria-labelledby="data-title">
-        <h2 id="data-title">Local data</h2>
+        <h2 tabindex="-1" id="data-title">Local data</h2>
         <p>Conversations, runs, drafts, and attachments live in the local EggUI data directory. Provider configuration is excluded from exports.</p>
         <div class="settings-row">
           <div class="settings-row-label">
@@ -1210,7 +1239,7 @@
       </section>
 
       <section class="card settings-section" aria-labelledby="shortcuts-title">
-        <h2 id="shortcuts-title">Keyboard shortcuts</h2>
+        <h2 tabindex="-1" id="shortcuts-title">Keyboard shortcuts</h2>
         <ul class="shortcut-list">
           <li><span>Open command palette</span><kbd class="kbd">⌘K / Ctrl K</kbd></li>
           <li><span>Close a dialog or panel</span><kbd class="kbd">Escape</kbd></li>
@@ -1220,7 +1249,7 @@
       </section>
 
       <section class="card settings-section" aria-labelledby="about-title">
-        <h2 id="about-title">About</h2>
+        <h2 tabindex="-1" id="about-title">About</h2>
         <p>EggUI is a local-first, single-owner chat workspace. The Rust server serves this compiled browser application on loopback; provider keys remain server-side.</p>
         <p><a href="/third-party-notices.txt" target="_blank" rel="noopener noreferrer">Third-party notices</a></p>
         <div class="settings-row">
@@ -1236,6 +1265,38 @@
 </div>
 
 <style>
+  .settings-index {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 0 0 12px;
+    padding: 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--surface);
+  }
+
+  .settings-index button {
+    padding: 6px 9px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+  }
+
+  .settings-index button:hover,
+  .settings-index button:focus-visible {
+    border-color: var(--border-strong);
+    color: var(--text);
+  }
+
+  .settings-section h2[tabindex='-1']:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 4px;
+    border-radius: 2px;
+  }
+
   .settings-links {
     display: flex;
     gap: 12px;
@@ -1255,7 +1316,8 @@
   }
 
   .research-depth-select {
-    min-width: 210px;
+    min-width: min(210px, 100%);
+    max-width: 100%;
   }
 
   .deadline-controls {
@@ -1267,12 +1329,14 @@
   }
 
   .deadline-controls .field {
-    min-width: 190px;
+    min-width: min(190px, 100%);
+    max-width: 100%;
     flex: 1;
   }
 
   .resolver-domains-field {
-    min-width: 320px;
+    min-width: min(320px, 100%);
+    max-width: 100%;
   }
 
   .research-depth-note {
@@ -1294,12 +1358,13 @@
 
   .subagent-model-controls .field {
     flex: 1;
-    min-width: 240px;
+    min-width: min(240px, 100%);
   }
 
   .subagent-concurrency-controls .field {
-    min-width: 170px;
-    flex: 1;
+    min-width: min(170px, 100%);
+    max-width: 100%;
+    flex: 1 1 170px;
   }
 
   .subagent-note {
@@ -1311,8 +1376,9 @@
   }
 
   .coding-workspaces-settings .field {
-    min-width: 170px;
-    flex: 1;
+    min-width: min(170px, 100%);
+    max-width: 100%;
+    flex: 1 1 170px;
   }
 
   .coding-workspaces-settings .field > span.is-error {
@@ -1323,14 +1389,21 @@
     margin: 12px 0 0;
   }
 
+  .coding-delegation-form > * {
+    min-width: 0;
+  }
+
   .coding-delegation-form {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    min-width: 0;
     gap: 12px;
     margin-top: 12px;
   }
 
   .coding-model-field {
-    max-width: 460px;
+    min-width: 0;
+    max-width: min(460px, 100%);
   }
 
   .coding-network-row {
@@ -1338,18 +1411,20 @@
   }
 
   .coding-proxy-field {
-    max-width: 460px;
+    min-width: 0;
+    max-width: min(460px, 100%);
   }
 
   .coding-number-row {
-    display: flex;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
+    min-width: 0;
     gap: 12px;
-    flex-wrap: wrap;
   }
 
   .coding-number-row .field {
-    min-width: 210px;
-    flex: 1;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .coding-advanced {
@@ -1373,16 +1448,35 @@
 
   .coding-advanced-body {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    min-width: 0;
     gap: 10px;
     margin-top: 8px;
   }
 
+  .coding-advanced-body > * {
+    min-width: 0;
+  }
+
   .coding-advanced-body .field {
-    max-width: 460px;
+    min-width: 0;
+    max-width: min(460px, 100%);
   }
 
   .coding-image-row {
+    min-width: 0;
+    flex-wrap: wrap;
     margin-top: 0;
+  }
+
+  .coding-image-row > * {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .coding-image-row code {
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }
 
   .coding-image-row h4 {

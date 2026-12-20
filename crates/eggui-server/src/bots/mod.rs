@@ -16,6 +16,7 @@ use serde::{Deserialize, Deserializer};
 use std::collections::HashMap;
 
 use crate::coding::WorkspaceError;
+use crate::locks::RecoverPoison as _;
 use crate::{AppState, api_error, now_ms, store_error};
 
 pub(crate) mod brief;
@@ -575,7 +576,7 @@ pub(crate) async fn stop_bot(
             if let Some(cancel) = state
                 .cancellations
                 .lock()
-                .expect("cancel map poisoned")
+                .recover("run cancellation map")
                 .get(&run.id)
             {
                 let _ = cancel.send(true);

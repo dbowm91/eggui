@@ -33,7 +33,7 @@ Scheduled tasks and bots run inside the EggUI server process. They do not run wh
 
 ## Build from source
 
-Requirements: Rust 1.89.0, Node.js 20.19.1, and npm. Build instructions and operational details are in [Local operations](docs/local-operations.md).
+Requirements: Rust 1.89.0, Node.js 22.23.5, and npm. Build instructions and operational details are in [Local operations](docs/local-operations.md).
 
 For frontend development, run `npm ci --prefix web` and `npm --prefix web run dev`. In a second terminal, run:
 
@@ -42,3 +42,14 @@ cargo run -p eggui-server -- serve --bind 127.0.0.1:4173
 ```
 
 Open `http://127.0.0.1:5173` for the Vite development UI. The packaged binary serves frontend files embedded at build time.
+
+## Verify a release
+
+Release archives include CycloneDX SBOMs for the Rust server and the embedded web UI. On a public release, verify provenance and the SBOM with GitHub CLI:
+
+```sh
+gh attestation verify ./eggui-<release>-<target>.tar.gz --repo dbowm91/eggui
+shasum -a 256 -c ./eggui-<release>-<target>.tar.gz.sha256
+```
+
+The checksum file detects accidental download or storage changes, but it is not independent verification because it is published beside the archive. The macOS binary is not Developer ID signed or notarized; macOS may warn on first run. See [Release verification](docs/local-operations.md#release-verification) for the audit policy and limitations.

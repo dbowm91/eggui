@@ -21,6 +21,7 @@ use eggui_store::{
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::lifecycle::sleep_or_shutdown;
 use crate::{AppState, api_error, now_ms, store_error};
 
 /// The maintenance tick is deliberately coarse: trash retention is 30 days and
@@ -405,10 +406,15 @@ async fn purge_expired(state: &AppState) {
     }
 }
 
-pub(crate) fn spawn(state: AppState) {
+pub(crate) fn spawn(
+    state: AppState,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(MAINTENANCE_TICK).await;
+            if sleep_or_shutdown(MAINTENANCE_TICK, &mut shutdown).await {
+                break;
+            }
             purge_expired(&state).await;
             if let Ok(inserted) = state.store.ensure_library_message_backfill().await
                 && inserted > 0
@@ -416,7 +422,7 @@ pub(crate) fn spawn(state: AppState) {
                 tracing::info!(inserted, "Library maintenance repaired assets");
             }
         }
-    });
+    })
 }
 
 /// Shared by the import handler: a bundle carries messages and events, so the

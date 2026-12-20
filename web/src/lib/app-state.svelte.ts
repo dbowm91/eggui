@@ -394,6 +394,8 @@ class AppState {
   online = $state(false);
   booting = $state(true);
   bootError = $state('');
+  offlineReason = $state<'browser-offline' | 'server-unavailable' | ''>('');
+  retrying = $state(false);
 
   connections = $state<Connection[]>([]);
   modelsByConnection = $state<Record<string, Model[]>>({});
@@ -657,8 +659,19 @@ class AppState {
   private memoryLoadToken = 0;
   private memoryStatusToken = 0;
   private started = false;
+  private bootLoaded = false;
+  private retryPromise: Promise<void> | null = null;
   private workspaceSubscription: (() => void) | null = null;
   private focusReturn: HTMLElement | null = null;
+
+  private onBrowserOffline = () => {
+    this.online = false;
+    this.offlineReason = 'browser-offline';
+  };
+
+  private onBrowserOnline = () => {
+    void this.retryConnection();
+  };
 
   get isGenerating(): boolean {
     return Boolean(this.activeRun && !terminalStatuses.includes(this.activeRun.status));
@@ -1127,6 +1140,8 @@ class AppState {
     petState.init();
     document.addEventListener('click', this.onDocumentClick);
     document.addEventListener('keydown', this.onGlobalKeydown);
+    window.addEventListener('online', this.onBrowserOnline);
+    window.addEventListener('offline', this.onBrowserOffline);
     this.defaultModel = this.readStorage('eggui.defaultModel') ?? '';
     try {
       const storedFavorites = this.readStorage('eggui.favoriteModels');
@@ -1134,33 +1149,63 @@ class AppState {
     } catch {
       this.favoriteModels = [];
     }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) this.onBrowserOffline();
+    await this.connectAndLoad();
+  }
+
+  async retryConnection(): Promise<void> {
+    if (this.retryPromise) return this.retryPromise;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      this.onBrowserOffline();
+      return;
+    }
+    this.retrying = true;
+    this.retryPromise = this.connectAndLoad().finally(() => {
+      this.retrying = false;
+      this.retryPromise = null;
+    });
+    return this.retryPromise;
+  }
+
+  private async connectAndLoad(): Promise<void> {
     try {
       await health();
       this.online = true;
-      this.generationPollTimer = setInterval(() => {
-        if (this.conversations.some(item => item.generating)) void this.loadConversationList();
-      }, 3_000);
-      void scheduledState.loadNotifications();
-      this.workspaceSubscription = subscribeToWorkspaceEvents(scope => {
-        scheduledState.onWorkspaceChanged(scope);
-        botsState.onWorkspaceChanged(scope);
-        petState.notifyWorkspaceChanged();
-      });
-      await Promise.all([
-        this.loadConnections(),
-        this.loadConversationList(),
-        this.loadFolders(),
-        this.loadPlugins(),
-        botsState.load(),
-        eggsearchStatus().then(status => this.applyEggsearchStatus(status)).catch(() => {
-          this.eggsearchEnabled = false;
-          this.eggsearchConfigured = false;
-          this.eggsearchMessage = 'Web search status could not be checked.';
-        }),
-        appSettings().then(settings => this.applyAppSettings(settings)).catch(() => {})
-      ]);
+      this.offlineReason = '';
+      this.bootError = '';
+      if (!this.bootLoaded) {
+        if (!this.generationPollTimer) {
+          this.generationPollTimer = setInterval(() => {
+            if (this.conversations.some(item => item.generating)) void this.loadConversationList();
+          }, 3_000);
+        }
+        void scheduledState.loadNotifications();
+        this.workspaceSubscription ??= subscribeToWorkspaceEvents(scope => {
+          scheduledState.onWorkspaceChanged(scope);
+          botsState.onWorkspaceChanged(scope);
+          petState.notifyWorkspaceChanged();
+        });
+        await Promise.all([
+          this.loadConnections(),
+          this.loadConversationList(),
+          this.loadFolders(),
+          this.loadPlugins(),
+          botsState.load(),
+          eggsearchStatus().then(status => this.applyEggsearchStatus(status)).catch(() => {
+            this.eggsearchEnabled = false;
+            this.eggsearchConfigured = false;
+            this.eggsearchMessage = 'Web search status could not be checked.';
+          }),
+          appSettings().then(settings => this.applyAppSettings(settings)).catch(() => {})
+        ]);
+        this.bootLoaded = true;
+      }
     } catch (cause) {
-      this.bootError = this.message(cause);
+      this.online = false;
+      this.offlineReason = typeof navigator !== 'undefined' && !navigator.onLine
+        ? 'browser-offline'
+        : 'server-unavailable';
+      this.bootError = this.bootLoaded ? '' : this.message(cause);
     } finally {
       this.booting = false;
     }
@@ -2359,6 +2404,8 @@ class AppState {
   dispose() {
     document.removeEventListener('click', this.onDocumentClick);
     document.removeEventListener('keydown', this.onGlobalKeydown);
+    window.removeEventListener('online', this.onBrowserOnline);
+    window.removeEventListener('offline', this.onBrowserOffline);
     theme.dispose();
     router.dispose();
     if (this.generationPollTimer) clearInterval(this.generationPollTimer);

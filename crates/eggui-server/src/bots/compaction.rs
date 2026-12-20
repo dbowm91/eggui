@@ -8,6 +8,7 @@ use eggui_core::MessageRecord;
 use eggui_store::{BotRecord, ConversationSummaryRecord, SummaryUpdate};
 
 use super::brief::is_wake_brief;
+use crate::locks::RecoverPoison as _;
 use crate::{AppState, message_text};
 
 /// The message count since the installed summary that triggers compaction.
@@ -32,14 +33,15 @@ struct CompactionLock(String);
 
 impl Drop for CompactionLock {
     fn drop(&mut self) {
-        if let Ok(mut set) = compacting().lock() {
-            set.remove(&self.0);
-        }
+        compacting()
+            .lock()
+            .recover("bot compaction set")
+            .remove(&self.0);
     }
 }
 
 fn try_lock(bot_id: &str) -> Option<CompactionLock> {
-    let mut set = compacting().lock().expect("compaction lock poisoned");
+    let mut set = compacting().lock().recover("bot compaction set");
     set.insert(bot_id.to_owned())
         .then(|| CompactionLock(bot_id.to_owned()))
 }

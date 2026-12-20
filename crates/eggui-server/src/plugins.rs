@@ -43,6 +43,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use url::{Host, Url};
 
+use crate::locks::RecoverPoison as _;
 use crate::{AppState, store_error};
 
 pub const MAX_PLUGIN_CALLS_PER_RUN: u32 = 2;
@@ -1465,7 +1466,7 @@ impl PluginHost {
         self.inner
             .state
             .read()
-            .expect("plugin registry poisoned")
+            .recover("plugin registry")
             .plugins
             .iter()
             .any(|plugin| plugin.entry.enabled)
@@ -1478,16 +1479,12 @@ impl PluginHost {
     /// Replace the preview registry before the sandbox listener starts. The
     /// app returns a new host handle; cloned hosts share the inner state.
     pub fn attach_previews(self, previews: crate::coding::PreviewRegistry) -> Self {
-        *self.inner.previews.write().expect("preview lock poisoned") = previews;
+        *self.inner.previews.write().recover("preview lock") = previews;
         self
     }
 
     pub fn has_sandbox(&self) -> bool {
-        self.inner
-            .sandbox
-            .read()
-            .expect("sandbox lock poisoned")
-            .is_some()
+        self.inner.sandbox.read().recover("sandbox lock").is_some()
     }
 
     /// Bind the sandbox listener if it is not running yet. Called at startup
@@ -1499,12 +1496,7 @@ impl PluginHost {
         let Some(bind) = self.inner.widget_bind else {
             return Err("no widget sandbox port is configured".into());
         };
-        let previews = self
-            .inner
-            .previews
-            .read()
-            .expect("preview lock poisoned")
-            .clone();
+        let previews = self.inner.previews.read().recover("preview lock").clone();
         let listener = crate::sandbox::start(
             bind,
             self.inner.sessions.clone(),
@@ -1512,8 +1504,7 @@ impl PluginHost {
             self.inner.app_origin.clone(),
         )
         .await?;
-        *self.inner.sandbox.write().expect("sandbox lock poisoned") =
-            Some(SandboxRuntime { listener });
+        *self.inner.sandbox.write().recover("sandbox lock") = Some(SandboxRuntime { listener });
         Ok(())
     }
 
@@ -1521,7 +1512,7 @@ impl PluginHost {
         self.inner
             .state
             .read()
-            .expect("plugin registry poisoned")
+            .recover("plugin registry")
             .plugins
             .iter()
             .find(|plugin| plugin.entry.id == id)
@@ -1532,7 +1523,7 @@ impl PluginHost {
         self.inner
             .state
             .read()
-            .expect("plugin registry poisoned")
+            .recover("plugin registry")
             .plugins
             .iter()
             .map(|plugin| plugin.entry.clone())
@@ -1550,7 +1541,7 @@ impl PluginHost {
         self.inner
             .state
             .read()
-            .expect("plugin registry poisoned")
+            .recover("plugin registry")
             .plugins
             .iter()
             .map(|plugin| PluginSummary {
@@ -1603,7 +1594,7 @@ impl PluginHost {
         self.inner
             .state
             .write()
-            .expect("plugin registry poisoned")
+            .recover("plugin registry")
             .plugins
             .push(PluginState {
                 entry,
@@ -1645,7 +1636,7 @@ impl PluginHost {
         // HTML; the next widget load reads the current resource.
         self.invalidate_resources(id, "patch");
         {
-            let mut state = self.inner.state.write().expect("plugin registry poisoned");
+            let mut state = self.inner.state.write().recover("plugin registry");
             let Some(slot) = state
                 .plugins
                 .iter_mut()
@@ -1680,7 +1671,7 @@ impl PluginHost {
         self.inner
             .state
             .write()
-            .expect("plugin registry poisoned")
+            .recover("plugin registry")
             .plugins
             .retain(|plugin| plugin.entry.id != id);
         self.invalidate_resources(id, "delete");
@@ -1693,7 +1684,7 @@ impl PluginHost {
             .inner
             .resources
             .write()
-            .expect("resource cache poisoned")
+            .recover("resource cache")
             .invalidate_plugin(id);
         if removed > 0 {
             tracing::info!(
@@ -1739,7 +1730,7 @@ impl PluginHost {
             Err(_) => Err(PluginError::Timeout),
         };
         let outcome = {
-            let mut state = self.inner.state.write().expect("plugin registry poisoned");
+            let mut state = self.inner.state.write().recover("plugin registry");
             let Some(slot) = state
                 .plugins
                 .iter_mut()
@@ -1786,7 +1777,7 @@ impl PluginHost {
     /// never fail the run.
     pub async fn ensure_enabled_connected(&self) {
         let pending = {
-            let state = self.inner.state.read().expect("plugin registry poisoned");
+            let state = self.inner.state.read().recover("plugin registry");
             state
                 .plugins
                 .iter()
@@ -1802,7 +1793,7 @@ impl PluginHost {
 
     /// Model-visible tools from enabled, connected plugins.
     pub fn model_tools(&self) -> Vec<ModelTool> {
-        let state = self.inner.state.read().expect("plugin registry poisoned");
+        let state = self.inner.state.read().recover("plugin registry");
         let mut out = Vec::new();
         let mut names = HashSet::new();
         for plugin in &state.plugins {
@@ -1832,7 +1823,7 @@ impl PluginHost {
     }
 
     pub fn public_tools(&self, id: &str) -> Result<Vec<DiscoveredTool>, PluginError> {
-        let state = self.inner.state.read().expect("plugin registry poisoned");
+        let state = self.inner.state.read().recover("plugin registry");
         let Some(plugin) = state.plugins.iter().find(|plugin| plugin.entry.id == id) else {
             return Err(PluginError::NotFound);
         };
@@ -1869,7 +1860,7 @@ impl PluginHost {
             return Err(PluginError::ArgumentsTooLarge);
         }
         let (tool, missing_connection) = {
-            let state = self.inner.state.read().expect("plugin registry poisoned");
+            let state = self.inner.state.read().recover("plugin registry");
             let Some(plugin) = state
                 .plugins
                 .iter()
@@ -1944,7 +1935,7 @@ impl PluginHost {
         arguments: Value,
     ) -> Result<Value, PluginError> {
         let (client, session) = {
-            let state = self.inner.state.read().expect("plugin registry poisoned");
+            let state = self.inner.state.read().recover("plugin registry");
             let Some(plugin) = state
                 .plugins
                 .iter()
@@ -1973,7 +1964,7 @@ impl PluginHost {
             return Err(PluginError::NotFound);
         }
         let resource_uri = {
-            let state = self.inner.state.read().expect("plugin registry poisoned");
+            let state = self.inner.state.read().recover("plugin registry");
             let Some(plugin) = state
                 .plugins
                 .iter()
@@ -1989,12 +1980,12 @@ impl PluginHost {
             };
             resolve_resource_uri(discovered, resource_id).ok_or(PluginError::NotFound)?
         };
-        let lookup = self
-            .inner
-            .resources
-            .write()
-            .expect("resource cache poisoned")
-            .get(plugin_id, resource_id, &resource_uri, now_ms());
+        let lookup = self.inner.resources.write().recover("resource cache").get(
+            plugin_id,
+            resource_id,
+            &resource_uri,
+            now_ms(),
+        );
         match lookup {
             CacheLookup::Hit(html) => {
                 tracing::debug!(action = "hit", plugin_id, "ui resource");
@@ -2016,7 +2007,7 @@ impl PluginHost {
             }
         }
         let (client, session) = {
-            let state = self.inner.state.read().expect("plugin registry poisoned");
+            let state = self.inner.state.read().recover("plugin registry");
             let Some(plugin) = state
                 .plugins
                 .iter()
@@ -2034,7 +2025,7 @@ impl PluginHost {
         self.inner
             .resources
             .write()
-            .expect("resource cache poisoned")
+            .recover("resource cache")
             .insert(plugin_id, resource_id, &resource_uri, &html, now_ms());
         Ok(html)
     }
@@ -2054,12 +2045,12 @@ impl PluginHost {
             .inner
             .sandbox
             .read()
-            .expect("sandbox lock poisoned")
+            .recover("sandbox lock")
             .as_ref()
             .map(|runtime| runtime.listener.addr)
             .ok_or(PluginError::SandboxUnavailable)?;
         let (mut permissions, csp, resource_id) = {
-            let state = self.inner.state.read().expect("plugin registry poisoned");
+            let state = self.inner.state.read().recover("plugin registry");
             let Some(plugin) = state
                 .plugins
                 .iter()

@@ -969,8 +969,11 @@ pub(crate) async fn archive_agent(
     };
     for run_id in run_ids {
         let _ = state.store.cancel_run(run_id.clone()).await;
-        if let Ok(cancellations) = state.cancellations.lock()
-            && let Some(sender) = cancellations.get(&run_id)
+        if let Some(sender) = state
+            .cancellations
+            .lock()
+            .recover("run cancellation map")
+            .get(&run_id)
         {
             let _ = sender.send(true);
         }
@@ -1185,8 +1188,11 @@ pub(crate) async fn cancel_task_group(
         Ok(Some((group, run_ids))) => {
             for run_id in run_ids {
                 let _ = state.store.cancel_run(run_id.clone()).await;
-                if let Ok(cancellations) = state.cancellations.lock()
-                    && let Some(sender) = cancellations.get(&run_id)
+                if let Some(sender) = state
+                    .cancellations
+                    .lock()
+                    .recover("run cancellation map")
+                    .get(&run_id)
                 {
                     let _ = sender.send(true);
                 }
@@ -1581,8 +1587,11 @@ async fn reconcile_inner(state: &AppState) {
                 continue;
             }
             let _ = state.store.cancel_run(run_id.clone()).await;
-            if let Ok(cancellations) = state.cancellations.lock()
-                && let Some(sender) = cancellations.get(&run_id)
+            if let Some(sender) = state
+                .cancellations
+                .lock()
+                .recover("run cancellation map")
+                .get(&run_id)
             {
                 let _ = sender.send(true);
             }
@@ -1915,8 +1924,11 @@ async fn reconcile_inner(state: &AppState) {
                                 .await
                             {
                                 let _ = state.store.cancel_run(run_id.clone()).await;
-                                if let Ok(cancellations) = state.cancellations.lock()
-                                    && let Some(sender) = cancellations.get(&run_id)
+                                if let Some(sender) = state
+                                    .cancellations
+                                    .lock()
+                                    .recover("run cancellation map")
+                                    .get(&run_id)
                                 {
                                     let _ = sender.send(true);
                                 }
@@ -2830,7 +2842,7 @@ async fn handle_ask_parent(
     state
         .agent_questions
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .recover("agent question map")
         .insert(message.id.clone(), sender);
     if !wake_parent(
         state,
@@ -2843,7 +2855,7 @@ async fn handle_ask_parent(
         state
             .agent_questions
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .recover("agent question map")
             .remove(&message.id);
         let _ = state
             .store
@@ -2872,7 +2884,7 @@ async fn handle_ask_parent(
     state
         .agent_questions
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .recover("agent question map")
         .remove(&message.id);
     match outcome {
         Outcome::Answer(Some(answer)) => super::success_tool_message(
@@ -2909,8 +2921,11 @@ async fn handle_ask_parent(
                     .close_agent_message(report.id, "closed".into())
                     .await;
             }
-            if let Ok(cancel_sender) = state.cancellations.lock()
-                && let Some(sender) = cancel_sender.get(&run.id)
+            if let Some(sender) = state
+                .cancellations
+                .lock()
+                .recover("run cancellation map")
+                .get(&run.id)
             {
                 let _ = sender.send(true);
             }
@@ -2958,7 +2973,7 @@ async fn handle_answer_agent(
             let sender = state
                 .agent_questions
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .recover("agent question map")
                 .remove(message_id);
             let resumed = sender.is_some_and(|sender| sender.send(Some(answer.to_owned())).is_ok());
             if !resumed
@@ -3885,8 +3900,11 @@ fn tree_contains(nodes: &[eggui_store::AgentTreeNode], id: &str) -> bool {
 async fn cancel_agent_runs(state: &AppState, run_ids: Vec<String>) {
     for run_id in run_ids {
         let _ = state.store.cancel_run(run_id.clone()).await;
-        if let Ok(cancellations) = state.cancellations.lock()
-            && let Some(sender) = cancellations.get(&run_id)
+        if let Some(sender) = state
+            .cancellations
+            .lock()
+            .recover("run cancellation map")
+            .get(&run_id)
         {
             let _ = sender.send(true);
         }

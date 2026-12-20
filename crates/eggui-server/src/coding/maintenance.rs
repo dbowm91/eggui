@@ -8,6 +8,7 @@
 use std::time::Duration;
 
 use crate::AppState;
+use crate::lifecycle::sleep_or_shutdown;
 
 /// Idle stop cadence.
 pub const TICK: Duration = Duration::from_secs(5 * 60);
@@ -44,14 +45,19 @@ pub fn ttl_cutoff_ms(now_ms: i64, days: u64) -> Option<i64> {
     Some(now_ms.saturating_sub((days.min(3_650) as i64).saturating_mul(DAY_MS)))
 }
 
-pub(crate) fn spawn(state: AppState) {
+pub(crate) fn spawn(
+    state: AppState,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         state.coding_workspaces.reap_exited_helpers().await;
         run_idle(&state).await;
         run_ttl(&state).await;
         let mut last_ttl = now_ms();
         loop {
-            tokio::time::sleep(TICK).await;
+            if sleep_or_shutdown(TICK, &mut shutdown).await {
+                break;
+            }
             state.coding_workspaces.reap_exited_helpers().await;
             run_idle(&state).await;
             if now_ms().saturating_sub(last_ttl) >= TTL_INTERVAL_MS {
@@ -59,7 +65,7 @@ pub(crate) fn spawn(state: AppState) {
                 last_ttl = now_ms();
             }
         }
-    });
+    })
 }
 
 async fn run_idle(state: &AppState) {

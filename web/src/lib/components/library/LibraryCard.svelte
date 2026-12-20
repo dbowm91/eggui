@@ -32,10 +32,10 @@
   <button
     class="library-card-open"
     type="button"
-    aria-label="Open {asset.title}"
     aria-current={focused ? 'true' : undefined}
     onclick={() => onOpen(asset)}
   >
+    <span class="sr-only">Open</span>
     <span class="library-card-preview">
       {#if libraryAssetIsImage(asset)}
         <img

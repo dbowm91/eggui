@@ -207,7 +207,7 @@
     border-radius: 999px;
     padding: 0 6px;
     color: var(--accent-text);
-    font-size: 10px;
+    font-size: 12px;
     font-weight: 650;
     letter-spacing: 0.02em;
     line-height: 1.6;
@@ -226,7 +226,7 @@
   .work-subsection-label {
     margin: 0;
     color: var(--muted);
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 650;
   }
 

@@ -7,6 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
 use super::runtime_manager::CONTAINERIZATION_COMMIT;
 
 /// How the fake guest process behaves after reporting readiness.
@@ -97,7 +99,7 @@ pub(crate) fn install_fake_runtime(runtime_root: &Path, behavior: FakeBehavior) 
         boot = boot,
     );
     let helper = version.join("eggui-vm");
-    std::fs::write(&helper, script).unwrap();
+    std::fs::write(&helper, &script).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -109,9 +111,11 @@ pub(crate) fn install_fake_runtime(runtime_root: &Path, behavior: FakeBehavior) 
         br#"{"reference":"fake.invalid/initfs:1","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","version":"1","license":"Apache-2.0","source_url":"https://example.invalid"}"#,
     )
     .unwrap();
+    let helper_sha256 = format!("{:x}", Sha256::digest(script.as_bytes()));
     let manifest = format!(
-        "{{\"manifest\":{{\"format_version\":1,\"helper_version\":\"0.1.0\",\"containerization_commit\":\"{commit}\",\"kernel\":{{\"url\":\"https://example.invalid/kernel\",\"archive_sha256\":\"0\",\"member\":\"kernel\",\"sha256\":\"0\",\"size_bytes\":0,\"version\":\"fake\",\"license\":\"GPL-2.0-only\",\"source_url\":\"https://example.invalid\"}},\"initfs\":{{\"reference\":\"fake.invalid/initfs:1\",\"digest\":\"sha256:0\",\"version\":\"1\",\"license\":\"Apache-2.0\",\"source_url\":\"https://example.invalid\"}}}},\"installed_at_ms\":0,\"helper_sha256\":\"\",\"helper_signed\":false}}",
+        "{{\"manifest\":{{\"format_version\":1,\"helper_version\":\"0.1.0\",\"containerization_commit\":\"{commit}\",\"kernel\":{{\"url\":\"https://example.invalid/kernel\",\"archive_sha256\":\"0\",\"member\":\"kernel\",\"sha256\":\"0\",\"size_bytes\":0,\"version\":\"fake\",\"license\":\"GPL-2.0-only\",\"source_url\":\"https://example.invalid\"}},\"initfs\":{{\"reference\":\"fake.invalid/initfs:1\",\"digest\":\"sha256:0\",\"version\":\"1\",\"license\":\"Apache-2.0\",\"source_url\":\"https://example.invalid\"}}}},\"installed_at_ms\":0,\"helper_sha256\":\"{helper_sha256}\",\"helper_signed\":false}}",
         commit = CONTAINERIZATION_COMMIT,
+        helper_sha256 = helper_sha256,
     );
     std::fs::write(version.join("manifest.json"), manifest).unwrap();
     std::fs::write(runtime_root.join("current"), "0.1.0\n").unwrap();
