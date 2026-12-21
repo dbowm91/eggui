@@ -1,8 +1,8 @@
 # Bots M031 — Wake retry policy reconciliation
 
 Status: **closed** (2026-12-21); [closure record](../../closure/bots/031-status.md).
-Implemented on the working tree from base `59706e9`; no commit or push was
-created without the owner's request. The audit findings below describe the
+Implemented in commit `5d9039d` from base `59706e9` and pushed to
+`origin/reconcile/space-main-20261220`. The audit findings below describe the
 pre-corrective tree. No schema, API, event or export change is required.
 
 Corrective pass for [Bots M023](023-wake-supervision-and-failure-legibility.md),

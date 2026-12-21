@@ -1,10 +1,11 @@
 # Bots M031 — closure record
 
-Status: **closed** on the working tree (2026-12-21). No commit or push was
-created because the corrective plan forbids both without the owner's request.
+Status: **closed** (2026-12-21).
 
-Implementation base `59706e9aed00231bea091aebf56e5c99da559f5a`; the changes
-listed below are uncommitted in the main-line worktree
+Implementation commit `5d9039d` on branch `reconcile/space-main-20261220`,
+pushed to `origin/reconcile/space-main-20261220` after the owner's request.
+The implementation base is `59706e9aed00231bea091aebf56e5c99da559f5a` in the
+main-line worktree
 `.worktrees/feat-auto-20261217-5706c8ba/.worktrees/reconcile-space-main-20261220`.
 Schema stays 78, export format 13, `MEMORY_RETRIEVAL_VERSION = 4` and Rust MSRV
 1.89.0. No migration, API, export-format or web file changed.
@@ -71,6 +72,7 @@ continuity assertions above.
 
 ## Limits
 
-- No commit or push was created; the owner has not requested one.
+- The owner requested the commit and push after implementation passed; no CI
+  completion was awaited.
 - No schema migration, live server, data directory, browser gate or web unit gate
   was used; the plan changes no web file.
