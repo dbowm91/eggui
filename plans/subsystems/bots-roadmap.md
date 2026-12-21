@@ -73,13 +73,18 @@ requires a second task to add a line instead of displacing one, and makes a refu
 delegation visible from `agent_delegation_events`. See
 [the M022 plan](../implementation/bots/022-orchestrator-steering.md).
 
-**M023 — Wake supervision and failure legibility** (corrective; ready; schema 60).
-**Ready** under ADR-0036, accepted on 2026-11-30. A failed wake settled and scheduled
-nothing, so one bad provider answer ended a line for eleven hours. The plan adds a retryable
-classification, a bounded backoff, a single owner notice per episode, a stall
-detector for an active bot with live work and no open wake, and a re-arm for the
-work an owner message preempts. It records `invalid_connection` as a class rather
-than one cause. See [the M023 plan](../implementation/bots/023-wake-supervision-and-failure-legibility.md).
+**M023 — Wake supervision and failure legibility** (corrective; closed; schema 60).
+**Closed**, with the [M023 closure record](../closure/bots/023-status.md); the
+earlier **ready** status predated the closure record and the 2026-12-21 merge.
+Under ADR-0036, accepted on 2026-11-30, a failed wake settled and scheduled
+nothing, so one bad provider answer ended a line for eleven hours. The plan adds a
+retryable classification, a bounded backoff, a single owner notice per episode, a
+stall detector for an active bot with live work and no open wake, and a re-arm
+for the work an owner message preempts. The reconciled retry policy is four
+automatic retries with 60 s, 5 min, 30 min and 2 h backoff
+([Bots M031 plan](../implementation/bots/031-wake-retry-policy-reconciliation.md)).
+It records `invalid_connection` as a class rather than one cause. See [the M023
+plan](../implementation/bots/023-wake-supervision-and-failure-legibility.md).
 
 **M024 — Surface run budgets for bot wakes and agent runs** (capability; closed; no
 schema). **Closed**; hard dependencies none. The 2026-12-01 audit found every

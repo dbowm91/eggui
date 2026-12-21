@@ -628,6 +628,8 @@ mod tests {
     fn wake_retry_helpers_classify_and_bound_reasons() {
         assert_eq!(retry_delay_ms(0), 0);
         assert_eq!(retry_delay_ms(1), 60_000);
+        assert_eq!(retry_delay_ms(2), 300_000);
+        assert_eq!(retry_delay_ms(3), 1_800_000);
         assert_eq!(retry_delay_ms(4), 7_200_000);
         assert_eq!(retry_delay_ms(5), 0);
         assert!(is_transient_wake_failure(Some("TIMEOUT"), None));

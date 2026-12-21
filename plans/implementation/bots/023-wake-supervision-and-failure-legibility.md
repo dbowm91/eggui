@@ -1,6 +1,14 @@
 # Bots M023 — Wake supervision and failure legibility
 
 Status: **ready** (2026-11-30). SQL migration 60, additive.
+
+> **Reconciliation note (2026-12-21):** WP3's backoff and cap were superseded by
+> [Agents 004](../agents/004-long-horizon-continuity-and-wake-resilience.md) and
+> [Agents 005](../agents/005-agents-003-004-audit-corrective.md) in merge
+> `59706e9`: four automatic retries with 60 s, 5 min, 30 min and 2 h backoff.
+> The original text below is preserved as written; see
+> [Bots M031](031-wake-retry-policy-reconciliation.md).
+
 The steering plan [Bots M022](022-orchestrator-steering.md) assumes a pending line
 survives an owner interruption and that a failed wake is noticed. Neither is true
 today, so this plan is the mechanical half. Its only hard dependency was

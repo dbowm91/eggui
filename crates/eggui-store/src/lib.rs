@@ -40549,7 +40549,12 @@ mod tests {
         let bot = wake_bot(&store, "Retry").await;
         let (mut current, mut run) = start_running_wake(&store, &bot, "timer").await;
 
-        for (failure, delay_ms) in [(1i64, 60_000i64), (2, 120_000), (3, 240_000)] {
+        for (failure, delay_ms) in [
+            (1i64, 60_000i64),
+            (2, 300_000),
+            (3, 1_800_000),
+            (4, 7_200_000),
+        ] {
             let before = now_ms();
             store
                 .append_event(event(
@@ -40575,7 +40580,12 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            let after = now_ms();
             assert!(settled.applied);
+            assert_eq!(
+                delay_ms,
+                continuity::retry_delay_ms(u32::try_from(failure).unwrap())
+            );
 
             let retry = store
                 .list_bot_wakes(bot.id.clone(), 20)
@@ -40587,6 +40597,7 @@ mod tests {
             assert_eq!(retry.trigger, "timer");
             assert!(retry.reason.contains(&format!("retry:{failure}")));
             assert!(retry.scheduled_for_ms >= before + delay_ms);
+            assert!(retry.scheduled_for_ms <= after + delay_ms);
             let after_failure = store.get_bot(bot.id.clone()).await.unwrap().unwrap();
             assert_eq!(after_failure.wake_consecutive_failures, failure);
             assert_eq!(
@@ -40674,6 +40685,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            let after = now_ms();
             let updated = store.get_bot(bot.id.clone()).await.unwrap().unwrap();
             assert_eq!(updated.wake_consecutive_failures, failure);
 
@@ -40686,10 +40698,9 @@ mod tests {
                     .into_iter()
                     .find(|wake| wake.id != current.id && wake.state == "queued")
                     .expect("each permitted retry has one successor");
-                assert!(
-                    retry.scheduled_for_ms
-                        >= before + crate::bot_wake_retry::retry_delay_ms(failure)
-                );
+                let delay_ms = continuity::retry_delay_ms(u32::try_from(failure).unwrap());
+                assert!(retry.scheduled_for_ms >= before + delay_ms);
+                assert!(retry.scheduled_for_ms <= after + delay_ms);
                 let (next, next_run) = start_due_queued_wake(&store, &bot, &retry.id).await;
                 current = next;
                 run = next_run;
