@@ -208,6 +208,6 @@
   .space-tree-item:hover :global(.space-tree-actions-trigger),
   .space-tree-item:focus-within :global(.space-tree-actions-trigger) { opacity: 1; }
   @media (max-width: 640px) { .space-tree-item :global(.space-tree-actions-trigger) { opacity: 1; } }
-  .space-tree-archived { margin-left: auto; color: var(--text-muted, #888); font-size: var(--fs-sm); }
+  .space-tree-archived { margin-left: auto; color: var(--text-muted, #888); font-size: var(--fs-md); }
   .space-empty-hint { padding: .75rem; color: var(--text-muted, #888); }
 </style>

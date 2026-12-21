@@ -213,7 +213,7 @@
   }
 
   .bell-item-time {
-    font-size: var(--fs-sm);
+    font-size: var(--fs-md);
     color: var(--text-muted);
     flex: 0 0 auto;
   }
@@ -235,7 +235,7 @@
   }
 
   .bell-item-task {
-    font-size: var(--fs-sm);
+    font-size: var(--fs-md);
     color: var(--text-muted);
   }
 </style>

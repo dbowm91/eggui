@@ -46,4 +46,4 @@ CREATE TRIGGER memory_entities_fts_v5_update AFTER UPDATE ON memory_entities BEG
   UPDATE memory_fts_v5 SET entities=coalesce((SELECT group_concat(entity,' ') FROM memory_entities WHERE memory_id=old.memory_id),'')
   WHERE memory_id=old.memory_id AND old.memory_id!=new.memory_id;
 END;
-PRAGMA user_version=48;
+PRAGMA user_version=73;

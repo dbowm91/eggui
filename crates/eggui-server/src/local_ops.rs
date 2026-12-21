@@ -1,4 +1,4 @@
-use eggui_store::SCHEMA_VERSION;
+use eggui_store::{ATTACHMENT_MAX_OBJECTS, SCHEMA_VERSION};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use fs2::FileExt;
 use rusqlite::{Connection, OptionalExtension, backup::Backup};
@@ -17,6 +17,56 @@ use uuid::Uuid;
 
 const FORMAT_VERSION: u32 = 1;
 const MAX_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// 512 attachment objects contribute two files each, plus the database, manifest,
+/// and 30 entries of forward-compatible headroom.
+const MAX_RESTORE_ENTRIES: usize = ATTACHMENT_MAX_OBJECTS as usize * 2 + 2 + 30;
+const RESTORE_JOURNAL_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum RestoreState {
+    Prepared,
+    OldMoved,
+    Installed,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RestoreJournal {
+    version: u32,
+    state: RestoreState,
+    token: String,
+    staging: String,
+    rollback: String,
+    had_target: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestoreHookPoint {
+    PreparedJournal,
+    OldMovedRename,
+    OldMovedJournal,
+    InstallRename,
+    InstalledJournal,
+    DirectorySync,
+}
+
+struct BackupArtifacts {
+    snapshot_dir: PathBuf,
+    temp_archive: PathBuf,
+}
+
+impl BackupArtifacts {
+    fn cleanup(&self) {
+        let _ = fs::remove_file(&self.temp_archive);
+        let _ = fs::remove_dir_all(&self.snapshot_dir);
+    }
+}
+
+impl Drop for BackupArtifacts {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct Manifest {
@@ -129,6 +179,13 @@ pub async fn lock_attachments_async(data_dir: &Path, shared: bool) -> Result<Fil
 }
 
 pub fn backup(data_dir: &Path, archive_path: &Path) -> Result<(), String> {
+    backup_with_hook(data_dir, archive_path, |_, _| Ok(()))
+}
+
+fn backup_with_hook<F>(data_dir: &Path, archive_path: &Path, mut hook: F) -> Result<(), String>
+where
+    F: FnMut(&Path, &Path) -> Result<(), String>,
+{
     let data_meta =
         fs::symlink_metadata(data_dir).map_err(|_| "Local data directory was not found.")?;
     if data_meta.file_type().is_symlink() || !data_meta.is_dir() {
@@ -152,7 +209,14 @@ pub fn backup(data_dir: &Path, archive_path: &Path) -> Result<(), String> {
     let scratch = parent.join(format!(".eggui-snapshot-{token}"));
     let temp_archive = parent.join(format!(".eggui-backup-{token}.tmp"));
     fs::create_dir(&scratch).map_err(|_| "Database snapshot directory could not be created.")?;
-    set_private_dir(&scratch)?;
+    if let Err(error) = set_private_dir(&scratch) {
+        let _ = fs::remove_dir_all(&scratch);
+        return Err(error);
+    }
+    let artifacts = BackupArtifacts {
+        snapshot_dir: scratch.clone(),
+        temp_archive: temp_archive.clone(),
+    };
 
     let result = (|| {
         let mut payloads = BTreeMap::<String, PathBuf>::new();
@@ -307,12 +371,18 @@ pub fn backup(data_dir: &Path, archive_path: &Path) -> Result<(), String> {
             directories,
         };
 
-        let mut output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_archive)
-            .map_err(|_| "Temporary backup archive could not be created.")?;
-        set_private(&output)?;
+        let mut output = create_private_new(&temp_archive)?;
+        let hook_snapshot = payloads
+            .get("eggui.sqlite3")
+            .or_else(|| payloads.get("control.sqlite3"))
+            .or_else(|| {
+                payloads
+                    .iter()
+                    .find(|(name, _)| name.ends_with(".sqlite3"))
+                    .map(|(_, path)| path)
+            })
+            .ok_or_else(|| "Backup database snapshot was not created.".to_owned())?;
+        hook(hook_snapshot, &temp_archive)?;
         let encoder = GzEncoder::new(&mut output, Compression::default());
         let mut tar = tar::Builder::new(encoder);
         append_bytes(
@@ -350,13 +420,10 @@ pub fn backup(data_dir: &Path, archive_path: &Path) -> Result<(), String> {
             let _ = fs::remove_file(archive_path);
             return Err("Backup temporary link could not be removed.".into());
         }
-        sync_directory(parent);
+        sync_directory(parent)?;
         Ok(())
     })();
-    let _ = fs::remove_dir_all(&scratch);
-    if result.is_err() {
-        let _ = fs::remove_file(&temp_archive);
-    }
+    artifacts.cleanup();
     result
 }
 
@@ -795,9 +862,7 @@ fn snapshot_database(
         scrub_snapshot_mcp_state(&snapshot_db)?;
     }
     drop(snapshot_db);
-    set_private(
-        &File::open(snapshot_path).map_err(|_| "Database snapshot could not be secured.")?,
-    )?;
+    set_snapshot_files_private(snapshot_path)?;
     Ok(schema)
 }
 
@@ -1129,6 +1194,7 @@ fn add_content_database(
     sequence: &mut usize,
     validate_attachments: bool,
 ) -> Result<(i64, BTreeSet<String>), String> {
+    preflight_backup_schema(source)?;
     let snapshot = scratch.join(format!("content-db-{}.sqlite3", *sequence));
     *sequence += 1;
     let schema = snapshot_database(source, &snapshot, SCHEMA_VERSION, true)?;
@@ -1200,6 +1266,26 @@ fn scrub_provider_file(source: &Path, destination: &Path) -> Result<(), String> 
 }
 
 pub fn restore(archive_path: &Path, data_dir: &Path) -> Result<PathBuf, String> {
+    restore_inner(archive_path, data_dir, |_| Ok(()), true)
+}
+
+#[cfg(test)]
+fn restore_with_hook<F>(archive_path: &Path, data_dir: &Path, hook: F) -> Result<PathBuf, String>
+where
+    F: FnMut(RestoreHookPoint) -> Result<(), String>,
+{
+    restore_inner(archive_path, data_dir, hook, false)
+}
+
+fn restore_inner<F>(
+    archive_path: &Path,
+    data_dir: &Path,
+    mut hook: F,
+    recover_on_error: bool,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(RestoreHookPoint) -> Result<(), String>,
+{
     let archive_meta =
         fs::symlink_metadata(archive_path).map_err(|_| "Backup archive could not be read.")?;
     if archive_meta.file_type().is_symlink() || !archive_meta.is_file() {
@@ -1210,44 +1296,90 @@ pub fn restore(archive_path: &Path, data_dir: &Path) -> Result<PathBuf, String> 
     let lock = server_lock(data_dir)?;
     lock.try_lock_exclusive()
         .map_err(|_| "EggUI is running against this data directory; stop it before restoring.")?;
-    let stage = parent.join(format!(".eggui-restore-{}", Uuid::new_v4()));
+    recover_interrupted_restore(data_dir)?;
+
+    let token = Uuid::new_v4().to_string();
+    let stage = parent.join(format!(
+        "{}{token}",
+        restore_artifact_prefix(data_dir, "restore")
+    ));
+    let rollback = parent.join(format!(
+        "{}{token}",
+        restore_artifact_prefix(data_dir, "rollback")
+    ));
     fs::create_dir(&stage).map_err(|_| "Restore staging directory could not be created.")?;
-    set_private_dir(&stage)?;
+    if let Err(error) = set_private_dir(&stage) {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(error);
+    }
+    let journal_path = restore_journal_path(data_dir);
     let result = (|| {
         extract_archive(archive_path, &stage)?;
         validate_staged(&stage)?;
         fs::remove_file(stage.join("manifest.json"))
             .map_err(|_| "Validated backup manifest could not be removed from restored data.")?;
-        let rollback = parent.join(format!(".eggui-rollback-{}", Uuid::new_v4()));
-        let had_target = data_dir.exists();
-        if had_target {
-            let meta = fs::symlink_metadata(data_dir)
-                .map_err(|_| "Restore destination could not be inspected.")?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
+        hook(RestoreHookPoint::DirectorySync)?;
+        sync_staged_tree(&stage)?;
+
+        let had_target = match fs::symlink_metadata(data_dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
                 return Err("Restore destination must be a real directory.".into());
             }
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return Err("Restore destination could not be inspected.".into()),
+        };
+        let mut journal = RestoreJournal {
+            version: RESTORE_JOURNAL_VERSION,
+            state: RestoreState::Prepared,
+            token: token.clone(),
+            staging: stage.file_name().unwrap().to_string_lossy().into_owned(),
+            rollback: rollback.file_name().unwrap().to_string_lossy().into_owned(),
+            had_target,
+        };
+        write_restore_journal(&journal_path, &journal, true)?;
+        hook(RestoreHookPoint::PreparedJournal)?;
+
+        if had_target {
             fs::rename(data_dir, &rollback)
-                .map_err(|_| "Existing data could not be preserved before restore.")?;
+                .map_err(|_| "Existing data could not be preserved before restore.".to_owned())?;
+            set_private_dir(&rollback)?;
+            hook(RestoreHookPoint::OldMovedRename)?;
+            sync_directory(parent)?;
         }
-        if fs::rename(&stage, data_dir).is_err() {
-            if had_target {
-                let _ = fs::rename(&rollback, data_dir);
-            }
-            return Err(
-                "Validated restore could not be installed; previous data was preserved.".into(),
-            );
-        }
-        sync_directory(parent);
+        journal.state = RestoreState::OldMoved;
+        write_restore_journal(&journal_path, &journal, false)?;
+        hook(RestoreHookPoint::OldMovedJournal)?;
+
+        fs::rename(&stage, data_dir).map_err(|_| {
+            "Validated restore could not be installed; previous data was preserved.".to_owned()
+        })?;
+        sync_directory(parent)?;
+        hook(RestoreHookPoint::InstallRename)?;
+        journal.state = RestoreState::Installed;
+        write_restore_journal(&journal_path, &journal, false)?;
+        hook(RestoreHookPoint::InstalledJournal)?;
+        remove_restore_journal(&journal_path, parent)?;
         if had_target {
             Ok(rollback)
         } else {
             Ok(PathBuf::new())
         }
     })();
-    if stage.exists() {
-        let _ = fs::remove_dir_all(&stage);
+
+    match result {
+        Ok(rollback) => Ok(rollback),
+        Err(original) => {
+            if journal_path.exists() && recover_on_error {
+                if let Err(recovery) = recover_interrupted_restore(data_dir) {
+                    return Err(format!("{original} Recovery is still required: {recovery}"));
+                }
+            } else if !journal_path.exists() && stage.exists() {
+                let _ = fs::remove_dir_all(&stage);
+            }
+            Err(original)
+        }
     }
-    result
 }
 
 /// Verify all S3-backed attachment references after restoring a data directory.
@@ -1399,6 +1531,26 @@ pub fn doctor_with_hosting(
     } else {
         failures.push("compiled web assets are missing from this binary".into());
     }
+    let journal_path = restore_journal_path(data_dir);
+    match restore_artifacts(data_dir) {
+        Ok(artifacts) => {
+            for artifact in artifacts {
+                if artifact == journal_path {
+                    println!(
+                        "warning  interrupted restore journal at {} (serve or restore will reconcile it)",
+                        artifact.display()
+                    );
+                    failures.push("interrupted restore journal needs reconciliation".into());
+                } else {
+                    println!(
+                        "warning  preserved restore rollback at {}; verify restored data before manual removal",
+                        artifact.display()
+                    );
+                }
+            }
+        }
+        Err(_) => failures.push("restore recovery artifacts could not be inspected".into()),
+    }
     let shared_control = matches!(control, DoctorControl::Shared(_));
     if shared_control
         || data_dir.join("control.sqlite3").exists()
@@ -1408,6 +1560,7 @@ pub fn doctor_with_hosting(
     } else {
         let database = data_dir.join("eggui.sqlite3");
         if database.exists() {
+            let version = eggui_store::preflight_schema(&database);
             match Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             {
                 Ok(connection) => {
@@ -1418,8 +1571,6 @@ pub fn doctor_with_hosting(
                         Ok(result) if result == "ok" => println!("ok  database integrity"),
                         _ => failures.push("database integrity check failed".into()),
                     }
-                    let version = connection
-                        .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0));
                     match &version {
                         Ok(version) if *version > SCHEMA_VERSION => {
                             failures.push("database schema is newer than this EggUI version".into())
@@ -1807,7 +1958,7 @@ fn doctor_hosting(
 
     match std::process::Command::new("df")
         .arg("-Pk")
-        .arg(data_dir)
+        .arg(nearest_existing_path(data_dir))
         .output()
     {
         Ok(output) if output.status.success() => {
@@ -1837,6 +1988,276 @@ fn doctor_hosting(
         _ => failures.push(
             "disk headroom could not be measured; remedy: install or restore the POSIX df utility and rerun doctor.".into(),
         ),
+    }
+}
+
+fn preflight_backup_schema(path: &Path) -> Result<i64, String> {
+    eggui_store::preflight_schema(path).map_err(|error| {
+        if error.0 == "Conversation database is newer than this EggUI version." {
+            "Database schema is newer than this EggUI backup tool supports.".into()
+        } else {
+            "Conversation database could not be opened for backup.".into()
+        }
+    })
+}
+
+fn preflight_restore_schema(path: &Path) -> Result<i64, String> {
+    eggui_store::preflight_schema(path).map_err(|error| {
+        if error.0 == "Conversation database is newer than this EggUI version." {
+            "Backup format or database schema is not supported by this EggUI version.".into()
+        } else {
+            "Restored database schema could not be read.".into()
+        }
+    })
+}
+
+fn create_private_new(path: &Path) -> Result<File, String> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(path)
+        .map_err(|_| "Private temporary file could not be created.")?;
+    set_private(&file)?;
+    Ok(file)
+}
+
+fn set_snapshot_files_private(snapshot: &Path) -> Result<(), String> {
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        let mut name = snapshot.as_os_str().to_os_string();
+        name.push(suffix);
+        let path = PathBuf::from(name);
+        if path.exists() {
+            let file =
+                File::open(path).map_err(|_| "Database snapshot file could not be secured.")?;
+            set_private(&file)?;
+        }
+    }
+    Ok(())
+}
+
+fn sync_extracted_file(path: &Path) -> Result<(), String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|_| "Restored file could not be opened for sync.")?;
+    set_private(&file)?;
+    file.sync_all()
+        .map_err(|_| "Restored file could not be synced to storage.".to_owned())
+}
+
+fn sync_staged_tree(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|_| "Restore staging directory could not be inspected.")?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("Restore staging path is not a real directory.".into());
+    }
+    for entry in
+        fs::read_dir(path).map_err(|_| "Restore staging directory could not be scanned.")?
+    {
+        let entry = entry.map_err(|_| "Restore staging entry could not be inspected.")?;
+        let entry_path = entry.path();
+        let meta = fs::symlink_metadata(&entry_path)
+            .map_err(|_| "Restore staging entry could not be inspected.")?;
+        if meta.file_type().is_symlink() {
+            return Err("Restore staging contains a symbolic link.".into());
+        }
+        if meta.is_dir() {
+            sync_staged_tree(&entry_path)?;
+        } else if meta.is_file() {
+            sync_extracted_file(&entry_path)?;
+        } else {
+            return Err("Restore staging contains a non-regular entry.".into());
+        }
+    }
+    sync_directory(path)
+}
+
+fn restore_artifact_prefix(data_dir: &Path, kind: &str) -> String {
+    let name = data_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("eggui-data");
+    format!(".eggui-{kind}-{name}-")
+}
+
+fn restore_journal_path(data_dir: &Path) -> PathBuf {
+    let name = data_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("eggui-data");
+    parent_or_dot(data_dir).join(format!(".{name}.restore-journal.json"))
+}
+
+/// Caller must hold the exclusive server lock for this data directory.
+pub fn recover_interrupted_restore(data_dir: &Path) -> Result<(), String> {
+    let journal_path = restore_journal_path(data_dir);
+    match fs::symlink_metadata(&journal_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("Restore journal could not be inspected.".into()),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(
+                "Restore journal is not a regular file; refusing ambiguous recovery.".into(),
+            );
+        }
+        Ok(_) => {}
+    }
+    let journal: RestoreJournal = serde_json::from_slice(
+        &fs::read(&journal_path).map_err(|_| "Restore journal could not be read.".to_owned())?,
+    )
+    .map_err(|_| "Restore journal is invalid; refusing ambiguous recovery.".to_owned())?;
+    let token = Uuid::parse_str(&journal.token)
+        .map_err(|_| "Restore journal token is invalid; refusing ambiguous recovery.".to_owned())?;
+    if journal.version != RESTORE_JOURNAL_VERSION
+        || journal.staging != format!("{}{}", restore_artifact_prefix(data_dir, "restore"), token)
+        || journal.rollback != format!("{}{}", restore_artifact_prefix(data_dir, "rollback"), token)
+    {
+        return Err(
+            "Restore journal version or paths are unsupported; refusing ambiguous recovery.".into(),
+        );
+    }
+    let parent = parent_or_dot(data_dir);
+    let stage = parent.join(&journal.staging);
+    let rollback = parent.join(&journal.rollback);
+    let target_exists = real_directory_or_absent(data_dir)?;
+    let stage_exists = real_directory_or_absent(&stage)?;
+    let rollback_exists = real_directory_or_absent(&rollback)?;
+
+    let finish = |remove_stage: bool| -> Result<(), String> {
+        if remove_stage && stage_exists {
+            fs::remove_dir_all(&stage)
+                .map_err(|_| "Restore staging directory could not be removed during recovery.")?;
+        }
+        remove_restore_journal(&journal_path, parent)
+    };
+    let restore_rollback = || -> Result<(), String> {
+        fs::rename(&rollback, data_dir).map_err(|_| {
+            "Previous data could not be restored from rollback; recovery remains pending."
+                .to_owned()
+        })?;
+        sync_directory(parent)?;
+        finish(true)
+    };
+    let install_stage = || -> Result<(), String> {
+        fs::rename(&stage, data_dir).map_err(|_| {
+            "Validated staging directory could not be installed during recovery.".to_owned()
+        })?;
+        sync_directory(parent)?;
+        remove_restore_journal(&journal_path, parent)
+    };
+
+    match journal.state {
+        RestoreState::Prepared if journal.had_target => match (target_exists, rollback_exists, stage_exists) {
+            (true, false, true) => finish(true),
+            (false, true, true) | (false, true, false) => restore_rollback(),
+            _ => Err("Restore journal and directory state are ambiguous; preserve all paths and inspect them manually.".into()),
+        },
+        RestoreState::Prepared if !journal.had_target => match (target_exists, rollback_exists, stage_exists) {
+            (false, false, true) => install_stage(),
+            (true, false, false) => remove_restore_journal(&journal_path, parent),
+            _ => Err("Restore journal and directory state are ambiguous; preserve all paths and inspect them manually.".into()),
+        },
+        RestoreState::OldMoved if journal.had_target => match (target_exists, rollback_exists, stage_exists) {
+            (false, true, true) | (false, true, false) => restore_rollback(),
+            (true, true, false) => remove_restore_journal(&journal_path, parent),
+            _ => Err("Restore journal and directory state are ambiguous; preserve all paths and inspect them manually.".into()),
+        },
+        RestoreState::OldMoved if !journal.had_target => match (target_exists, rollback_exists, stage_exists) {
+            (false, false, true) => install_stage(),
+            (true, false, false) => remove_restore_journal(&journal_path, parent),
+            _ => Err("Restore journal and directory state are ambiguous; preserve all paths and inspect them manually.".into()),
+        },
+        RestoreState::Installed => match (target_exists, rollback_exists, stage_exists) {
+            (true, _, false) => remove_restore_journal(&journal_path, parent),
+            (false, true, _) => restore_rollback(),
+            _ => Err("Restore journal and directory state are ambiguous; preserve all paths and inspect them manually.".into()),
+        },
+        RestoreState::Prepared | RestoreState::OldMoved => Err(
+            "Restore journal and directory state are ambiguous; preserve all paths and inspect them manually.".into(),
+        ),
+    }
+}
+
+fn real_directory_or_absent(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => Err(format!(
+            "Restore path {} is not a real directory; refusing ambiguous recovery.",
+            path.display()
+        )),
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(format!(
+            "Restore path {} could not be inspected.",
+            path.display()
+        )),
+    }
+}
+
+fn restore_artifacts(data_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let parent = parent_or_dot(data_dir);
+    let journal = restore_journal_path(data_dir);
+    let rollback_prefix = restore_artifact_prefix(data_dir, "rollback");
+    let mut artifacts = Vec::new();
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(artifacts),
+        Err(_) => return Err("Restore artifacts could not be inspected.".into()),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|_| "Restore artifact could not be inspected.")?;
+        let path = entry.path();
+        let name = entry.file_name();
+        if path == journal || name.to_string_lossy().starts_with(&rollback_prefix) {
+            artifacts.push(path);
+        }
+    }
+    artifacts.sort();
+    Ok(artifacts)
+}
+
+fn write_restore_journal(
+    journal_path: &Path,
+    journal: &RestoreJournal,
+    create: bool,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec(journal).map_err(|_| "Restore journal could not be encoded.")?;
+    let parent = parent_or_dot(journal_path);
+    let temp = parent.join(format!(".eggui-restore-journal-{}.tmp", journal.token));
+    let mut file = create_private_new(&temp)
+        .map_err(|_| "Restore journal temporary file could not be created.")?;
+    let result = (|| {
+        file.write_all(&bytes)
+            .map_err(|_| "Restore journal could not be written.")?;
+        file.sync_all()
+            .map_err(|_| "Restore journal could not be synced to storage.")?;
+        drop(file);
+        if create {
+            fs::hard_link(&temp, journal_path)
+                .map_err(|_| "Restore journal could not be published safely.")?;
+            fs::remove_file(&temp)
+                .map_err(|_| "Restore journal temporary file could not be removed.")?;
+        } else {
+            fs::rename(&temp, journal_path)
+                .map_err(|_| "Restore journal update could not be published.")?;
+        }
+        sync_directory(parent)
+    })();
+    if temp.exists() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn remove_restore_journal(journal_path: &Path, parent: &Path) -> Result<(), String> {
+    match fs::remove_file(journal_path) {
+        Ok(()) => sync_directory(parent),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("Restore journal could not be removed.".into()),
     }
 }
 
@@ -1874,8 +2295,8 @@ fn extract_archive(archive_path: &Path, stage: &Path) -> Result<(), String> {
         total = total.saturating_add(entry.size());
         count += 1;
         if total > MAX_ARCHIVE_BYTES
-            || count > 100_000
-            || (name == "manifest.json" && entry.size() > 32 * 1024 * 1024)
+            || count > MAX_RESTORE_ENTRIES
+            || (name == "manifest.json" && entry.size() > 4 * 1024 * 1024)
         {
             return Err("Backup archive exceeds the restore limits.".into());
         }
@@ -1885,6 +2306,7 @@ fn extract_archive(archive_path: &Path, stage: &Path) -> Result<(), String> {
         {
             return Err("Backup archive path escaped its staging directory.".into());
         }
+        sync_extracted_file(&stage.join(&name))?;
     }
     Ok(())
 }
@@ -1967,12 +2389,13 @@ fn validate_staged(stage: &Path) -> Result<(), String> {
             return Err("Backup manifest does not match archive contents.".into());
         }
         let database = stage.join("eggui.sqlite3");
+        let preflight = preflight_restore_schema(&database)?;
         let connection =
             Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .map_err(|_| "Restored database could not be opened.")?;
         let schema =
             validate_database_connection(&connection, manifest.schema_version, SCHEMA_VERSION)?;
-        if schema != manifest.schema_version {
+        if preflight != manifest.schema_version || schema != manifest.schema_version {
             return Err("Backup manifest and database schema do not match.".into());
         }
         let ids = referenced_ids(&connection)?;
@@ -2160,6 +2583,7 @@ fn validate_new_layout(
             continue;
         }
         require_regular_file(&database, "Restored account database")?;
+        preflight_restore_schema(&database)?;
         let connection =
             Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .map_err(|_| format!("Restored account {id} database could not be opened."))?;
@@ -2187,6 +2611,7 @@ fn validate_new_layout(
     if layout.legacy_root {
         let database = stage.join("eggui.sqlite3");
         if database.exists() {
+            preflight_restore_schema(&database)?;
             let connection =
                 Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                     .map_err(|_| "Restored legacy database could not be opened.")?;
@@ -2381,6 +2806,20 @@ fn parent_or_dot(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
+fn nearest_existing_path(path: &Path) -> &Path {
+    let mut current = path;
+    while !current.exists() {
+        let Some(parent) = current.parent() else {
+            return Path::new(".");
+        };
+        if parent.as_os_str().is_empty() || parent == current {
+            return Path::new(".");
+        }
+        current = parent;
+    }
+    current
+}
+
 fn set_private(file: &File) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -2457,10 +2896,15 @@ fn check_private_file(path: &Path, failures: &mut Vec<String>) {
     }
 }
 
-fn sync_directory(path: &Path) {
-    if let Ok(file) = File::open(path) {
-        let _ = file.sync_all();
-    }
+fn sync_directory(path: &Path) -> Result<(), String> {
+    let file = File::open(path).map_err(|error| {
+        format!(
+            "Directory {} could not be opened for sync: {error}",
+            path.display()
+        )
+    })?;
+    file.sync_all()
+        .map_err(|error| format!("Directory {} could not be synced: {error}", path.display()))
 }
 
 fn now_ms() -> i64 {
@@ -2531,6 +2975,75 @@ mod tests {
         );
     }
 
+    fn write_test_archive(archive_path: &Path, payloads: &BTreeMap<String, Vec<u8>>) {
+        let files = payloads
+            .iter()
+            .map(|(name, bytes)| {
+                (
+                    name.clone(),
+                    FileRecord {
+                        size: bytes.len() as u64,
+                        sha256: format!("{:x}", Sha256::digest(bytes)),
+                    },
+                )
+            })
+            .collect();
+        let manifest = Manifest {
+            format_version: FORMAT_VERSION,
+            app_version: "test".into(),
+            schema_version: SCHEMA_VERSION,
+            created_at_ms: 0,
+            files,
+            attachment_summaries: BTreeMap::new(),
+            layout: None,
+            directories: BTreeSet::new(),
+        };
+        let encoder = GzEncoder::new(File::create(archive_path).unwrap(), Compression::default());
+        let mut archive = tar::Builder::new(encoder);
+        append_bytes(
+            &mut archive,
+            "manifest.json",
+            &serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        for (name, bytes) in payloads {
+            append_bytes(&mut archive, name, bytes).unwrap();
+        }
+        archive.finish().unwrap();
+        archive.into_inner().unwrap().finish().unwrap();
+    }
+
+    async fn restore_fixture() -> (tempfile::TempDir, PathBuf, PathBuf, String) {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let store = Store::open(source.join("eggui.sqlite3")).await.unwrap();
+        let conversation = store.create_conversation().await.unwrap();
+        drop(store);
+        let archive = root.path().join("backup.tar.gz");
+        backup(&source, &archive).unwrap();
+        let data = root.path().join("target");
+        fs::create_dir(&data).unwrap();
+        fs::write(data.join("sentinel"), b"old-data").unwrap();
+        (root, archive, data, conversation.id)
+    }
+
+    fn recover_restore_for_test(data_dir: &Path) {
+        let lock = server_lock(data_dir).unwrap();
+        lock.lock_exclusive().unwrap();
+        recover_interrupted_restore(data_dir).unwrap();
+    }
+
+    fn assert_no_restore_staging(data_dir: &Path) {
+        let prefix = restore_artifact_prefix(data_dir, "restore");
+        for entry in fs::read_dir(parent_or_dot(data_dir)).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(&prefix),
+                "staging artifact remains: {name}"
+            );
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn waiting_for_attachment_lock_does_not_block_the_runtime() {
         let root = tempfile::tempdir().unwrap();
@@ -2548,6 +3061,53 @@ mod tests {
             .expect("the lock waiter should not panic")
             .expect("the lock should be acquired after the holder releases it");
         drop(acquired);
+    }
+
+    #[tokio::test]
+    async fn backup_failure_cleans_private_snapshot_and_archive_temporaries() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let store = Store::open(data.join("eggui.sqlite3")).await.unwrap();
+        store.create_conversation().await.unwrap();
+        drop(store);
+        let archive = root.path().join("failed.tar.gz");
+        let mut artifacts = None;
+        let error = backup_with_hook(&data, &archive, |snapshot, temp_archive| {
+            assert!(snapshot.is_file());
+            assert!(temp_archive.is_file());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    fs::metadata(snapshot).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+                assert_eq!(
+                    fs::metadata(temp_archive).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+            artifacts = Some((snapshot.to_path_buf(), temp_archive.to_path_buf()));
+            Err("injected backup failure".into())
+        })
+        .unwrap_err();
+        assert_eq!(error, "injected backup failure");
+        let (snapshot, temp_archive) = artifacts.expect("the hook ran after creating both files");
+        assert!(!snapshot.exists());
+        assert!(!snapshot.parent().unwrap().exists());
+        assert!(!temp_archive.exists());
+        assert!(!archive.exists());
+        for entry in fs::read_dir(root.path()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".eggui-snapshot-"),
+                "snapshot remains: {name}"
+            );
+            assert!(
+                !name.starts_with(".eggui-backup-"),
+                "archive temp remains: {name}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2598,6 +3158,115 @@ mod tests {
             fs::read(restored_dir.join("attachments").join(format!("{id}.blob"))).unwrap(),
             bytes
         );
+    }
+
+    #[tokio::test]
+    async fn near_quota_archive_restores_all_attachment_pairs() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let database_path = data.join("eggui.sqlite3");
+        let store = Store::open(&database_path).await.unwrap();
+        let conversation = store.create_conversation().await.unwrap();
+        drop(store);
+
+        let attachment_dir = data.join("attachments");
+        fs::create_dir_all(&attachment_dir).unwrap();
+        let mut database = Connection::open(&database_path).unwrap();
+        eggui_store::register_sql_functions(&database).unwrap();
+        let transaction = database.transaction().unwrap();
+        let mut attachments = Vec::new();
+        for index in 0..ATTACHMENT_MAX_OBJECTS as usize {
+            let id = Uuid::new_v4().to_string();
+            let message_id = Uuid::new_v4().to_string();
+            let name = format!("quota-{index}.txt");
+            let bytes = format!("payload-{index}").into_bytes();
+            let hash = format!("{:x}", Sha256::digest(&bytes));
+            let metadata = serde_json::json!({
+                "id": id,
+                "name": name,
+                "media_type": "text/plain",
+                "bytes": bytes.len(),
+                "sha256": hash,
+            });
+            let metadata_bytes = serde_json::to_vec(&metadata).unwrap();
+            fs::write(attachment_dir.join(format!("{id}.blob")), &bytes).unwrap();
+            fs::write(attachment_dir.join(format!("{id}.json")), &metadata_bytes).unwrap();
+            transaction
+                .execute(
+                    "INSERT INTO attachments(id,name,media_type,byte_length,sha256,created_at_ms,kind) VALUES(?1,?2,'text/plain',?3,?4,?5,'text')",
+                    rusqlite::params![id, name, bytes.len() as i64, hash, index as i64],
+                )
+                .unwrap();
+            transaction
+                .execute(
+                    "INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES(?1,?2,?3,NULL,'user','[]',?4)",
+                    rusqlite::params![message_id, conversation.id, conversation.selected_branch_id, index as i64],
+                )
+                .unwrap();
+            transaction
+                .execute(
+                    "INSERT INTO message_attachments(message_id,attachment_id) VALUES(?1,?2)",
+                    rusqlite::params![message_id, id],
+                )
+                .unwrap();
+            attachments.push((id, bytes, metadata_bytes));
+        }
+        transaction.commit().unwrap();
+        drop(database);
+
+        let archive = root.path().join("near-quota.tar.gz");
+        backup(&data, &archive).unwrap();
+        let mut tar = tar::Archive::new(GzDecoder::new(File::open(&archive).unwrap()));
+        let entries = tar.entries().unwrap().count();
+        assert_eq!(entries, ATTACHMENT_MAX_OBJECTS as usize * 2 + 2);
+        assert_eq!(
+            MAX_RESTORE_ENTRIES,
+            ATTACHMENT_MAX_OBJECTS as usize * 2 + 32
+        );
+
+        let restored = root.path().join("restored");
+        restore(&archive, &restored).unwrap();
+        let restored_store = Store::open(restored.join("eggui.sqlite3")).await.unwrap();
+        assert!(restored_store.integrity_check().await.unwrap());
+        assert_eq!(
+            restored_store
+                .list_conversations(10, 0)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        drop(restored_store);
+        for (id, bytes, metadata) in attachments {
+            assert_eq!(
+                fs::read(restored.join("attachments").join(format!("{id}.blob"))).unwrap(),
+                bytes
+            );
+            assert_eq!(
+                fs::read(restored.join("attachments").join(format!("{id}.json"))).unwrap(),
+                metadata
+            );
+        }
+    }
+
+    #[test]
+    fn archive_above_derived_restore_entry_limit_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("too-many.tar.gz");
+        let mut payloads = BTreeMap::from([("eggui.sqlite3".into(), b"not a database".to_vec())]);
+        for index in 0..MAX_RESTORE_ENTRIES {
+            payloads.insert(format!("attachments/{index}.blob"), vec![0]);
+        }
+        write_test_archive(&archive, &payloads);
+        let target = root.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("sentinel"), b"preserve").unwrap();
+
+        let error = restore(&archive, &target).unwrap_err();
+        assert!(error.contains("restore limits"), "{error}");
+        assert_eq!(fs::read(target.join("sentinel")).unwrap(), b"preserve");
+        assert_no_restore_staging(&target);
+        assert!(!restore_journal_path(&target).exists());
     }
 
     /// Coding M004 backup closure: a standalone generated Library asset and a
@@ -2963,6 +3632,93 @@ mod tests {
         assert!(store.integrity_check().await.unwrap());
         let count = store.list_conversations(100, 0).await.unwrap().len();
         assert!((1..=41).contains(&count));
+    }
+
+    #[tokio::test]
+    async fn restore_orders_sync_and_journal_transitions_and_retains_rollback() {
+        let (_root, archive, data, conversation_id) = restore_fixture().await;
+        let mut points = Vec::new();
+        let rollback = restore_with_hook(&archive, &data, |point| {
+            points.push(point);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            points,
+            [
+                RestoreHookPoint::DirectorySync,
+                RestoreHookPoint::PreparedJournal,
+                RestoreHookPoint::OldMovedRename,
+                RestoreHookPoint::OldMovedJournal,
+                RestoreHookPoint::InstallRename,
+                RestoreHookPoint::InstalledJournal,
+            ]
+        );
+        assert!(rollback.is_dir());
+        assert_eq!(fs::read(rollback.join("sentinel")).unwrap(), b"old-data");
+        let artifacts = restore_artifacts(&data).unwrap();
+        assert_eq!(artifacts, [rollback]);
+        let restored = Store::open(data.join("eggui.sqlite3")).await.unwrap();
+        assert_eq!(
+            restored.list_conversations(10, 0).await.unwrap()[0].id,
+            conversation_id
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_failure_boundaries_reconcile_to_old_or_complete_new_data() {
+        let failure_points = [
+            RestoreHookPoint::DirectorySync,
+            RestoreHookPoint::PreparedJournal,
+            RestoreHookPoint::OldMovedRename,
+            RestoreHookPoint::OldMovedJournal,
+            RestoreHookPoint::InstallRename,
+            RestoreHookPoint::InstalledJournal,
+        ];
+        for failure_point in failure_points {
+            let (_root, archive, data, conversation_id) = restore_fixture().await;
+            let error = restore_with_hook(&archive, &data, |point| {
+                if point == failure_point {
+                    Err("injected restore failure".into())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert_eq!(error, "injected restore failure");
+
+            if failure_point == RestoreHookPoint::DirectorySync {
+                assert_eq!(fs::read(data.join("sentinel")).unwrap(), b"old-data");
+                assert!(!restore_journal_path(&data).exists());
+                assert_no_restore_staging(&data);
+                continue;
+            }
+
+            assert!(restore_journal_path(&data).exists());
+            recover_restore_for_test(&data);
+            assert!(!restore_journal_path(&data).exists());
+            assert_no_restore_staging(&data);
+            let installed_new = matches!(
+                failure_point,
+                RestoreHookPoint::InstallRename | RestoreHookPoint::InstalledJournal
+            );
+            if installed_new {
+                let restored = Store::open(data.join("eggui.sqlite3")).await.unwrap();
+                assert_eq!(
+                    restored.list_conversations(10, 0).await.unwrap()[0].id,
+                    conversation_id
+                );
+                let artifacts = restore_artifacts(&data).unwrap();
+                assert_eq!(artifacts.len(), 1);
+                assert_eq!(
+                    fs::read(artifacts[0].join("sentinel")).unwrap(),
+                    b"old-data"
+                );
+            } else {
+                assert_eq!(fs::read(data.join("sentinel")).unwrap(), b"old-data");
+                assert!(restore_artifacts(&data).unwrap().is_empty());
+            }
+        }
     }
 
     #[tokio::test]
@@ -3741,6 +4497,14 @@ api_key = "sk-backup-secret"
         assert!(entries.contains_key("accounts/adopted-one/eggui.sqlite3"));
         assert!(!entries.contains_key("eggui.sqlite3"));
         assert!(!entries.contains_key("providers.toml"));
+    }
+
+    #[test]
+    fn disk_headroom_walks_to_the_nearest_existing_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("not-yet").join("data");
+        assert_eq!(nearest_existing_path(&missing), root.path());
+        assert_eq!(nearest_existing_path(root.path()), root.path());
     }
 
     #[test]

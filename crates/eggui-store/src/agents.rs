@@ -4096,6 +4096,7 @@ mod tests {
 
         std::fs::copy(&source_path, &copy_path).unwrap();
         let copy = Connection::open(&copy_path).unwrap();
+        crate::remove_merged_migration_objects(&copy).unwrap();
         copy.execute_batch(
             "DROP TABLE agent_delegation_events;
              ALTER TABLE task_items DROP COLUMN budget_percent;

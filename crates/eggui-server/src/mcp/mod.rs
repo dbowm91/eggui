@@ -35,6 +35,7 @@ use std::{
     time::Duration,
 };
 
+use crate::locks::RecoverPoison as _;
 use eggui_store::{McpToolMetadataRow, Store, StoreError};
 use serde::Serialize;
 use serde_json::Value;
@@ -272,8 +273,9 @@ impl std::fmt::Debug for McpHost {
                     .inner
                     .config
                     .read()
-                    .map(|c| c.servers().len())
-                    .unwrap_or(0),
+                    .recover("mcp host config")
+                    .servers()
+                    .len(),
             )
             .finish()
     }
@@ -349,16 +351,18 @@ impl McpHost {
         self.inner
             .config
             .read()
-            .map(|config| config.servers().to_vec())
-            .unwrap_or_default()
+            .recover("mcp host config")
+            .servers()
+            .to_vec()
     }
 
     pub fn entry(&self, id: &str) -> Option<ServerEntry> {
         self.inner
             .config
             .read()
-            .ok()
-            .and_then(|config| config.get(id).cloned())
+            .recover("mcp host config")
+            .get(id)
+            .cloned()
     }
 
     /// Writes a new or replaced server definition. The runtime for that id is
@@ -366,11 +370,7 @@ impl McpHost {
     pub async fn upsert(&self, entry: ServerEntry) -> Result<(), ConfigError> {
         let id = entry.id.clone();
         {
-            let mut config = self
-                .inner
-                .config
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut config = self.inner.config.write().recover("mcp host config");
             config.upsert(entry)?;
         }
         self.reset_runtime(&id).await;
@@ -382,11 +382,7 @@ impl McpHost {
     /// gone from the config first.
     pub async fn remove(&self, id: &str) -> Result<bool, HostError> {
         let removed = {
-            let mut config = self
-                .inner
-                .config
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut config = self.inner.config.write().recover("mcp host config");
             config.remove(id).map_err(|error| {
                 HostError::Store(format!("mcp.toml could not be updated: {}", error.code))
             })?
@@ -928,11 +924,7 @@ impl McpHost {
             }
         }
         {
-            let mut runs = self
-                .inner
-                .active_runs
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut runs = self.inner.active_runs.lock().recover("mcp active runs");
             for server in &unique {
                 *runs.entry(server.clone()).or_default() += 1;
             }
@@ -945,11 +937,7 @@ impl McpHost {
 
     async fn end_run(&self, servers: &[String]) {
         let finished: Vec<String> = {
-            let mut runs = self
-                .inner
-                .active_runs
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut runs = self.inner.active_runs.lock().recover("mcp active runs");
             let mut finished = Vec::new();
             for server in servers {
                 let Some(count) = runs.get_mut(server) else {

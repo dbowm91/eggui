@@ -128,7 +128,7 @@
 
   .run-row-code {
     font-family: var(--font-mono, monospace);
-    font-size: var(--fs-sm);
+    font-size: var(--fs-md);
     color: var(--text-muted);
   }
 

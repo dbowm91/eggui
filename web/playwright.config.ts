@@ -40,7 +40,10 @@ export default defineConfig({
   projects: [
     { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
     // A014: the owner task queue also passes the gate at a second viewport.
-    { name: 'chromium-mobile', use: { ...devices['Pixel 7'] }, testMatch: /tasks\.spec\.ts/ }
+    { name: 'chromium-mobile', use: { ...devices['Pixel 7'] }, testMatch: /tasks\.spec\.ts/ },
+    { name: 'firefox', testMatch: '**/responsive-a11y.spec.ts', use: { ...devices['Desktop Firefox'] } },
+    { name: 'webkit', testMatch: '**/responsive-a11y.spec.ts', use: { ...devices['Desktop Safari'] } }
+
   ],
   webServer: [
     {

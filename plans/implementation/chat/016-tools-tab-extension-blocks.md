@@ -1,5 +1,7 @@
 # Chat M016 — The Tools & extensions tab's extension blocks: a panel that fits the ceiling
 
+> **Reconciliation note (2026-12-21):** the merged Space memory line adds Memory M014's **Memory health** row to the Memory tab, so the merged authored inventory is **2 / 6 / 6 / 11 / 2 / 5 / 7 = 39** (11 Memory rows). The 38-row figures below record this milestone at its own closure; the rendered-count formula and every ID-ownership rule are unchanged.
+
 Status: **closed** (2026-12-04, [closure record](../../closure/chat/016-status.md)).
 The owner approved the shape recorded in §5 on 2026-12-04, so WP0 is complete, and the
 implementation matches it. The Tools & extensions panel now measures **644 pixels** at

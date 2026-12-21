@@ -35,6 +35,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::due_work;
+use crate::lifecycle::sleep_or_shutdown;
+use crate::locks::RecoverPoison as _;
 use crate::schedule::{self, ScheduleRequest};
 use crate::{AppState, api_error, now_ms, rate_limit_response, spawn_dispatch_run, store_error};
 
@@ -49,7 +51,10 @@ pub(crate) const BOT_MAINTENANCE_INTERVAL_MS: i64 = 5 * 60 * 1000;
 const MAX_FINDINGS_CHARS: usize = 8 * 1024;
 const TRIGGER_PREFIX: &str = "Scheduled run";
 
-pub(crate) fn spawn(state: AppState) {
+pub(crate) fn spawn(
+    state: AppState,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         // H002: the tick visits every account that may serve content. The
         // maintenance cadences are per account, so a busy account never
@@ -58,8 +63,8 @@ pub(crate) fn spawn(state: AppState) {
         let mut cadences: HashMap<String, (i64, i64)> = HashMap::new();
         let mut first = true;
         loop {
-            if !first {
-                tokio::time::sleep(TICK).await;
+            if !first && sleep_or_shutdown(TICK, &mut shutdown).await {
+                break;
             }
             first = false;
             for visit in state.due_visits(due_work::KIND_TASKS).await {
@@ -93,7 +98,7 @@ pub(crate) fn spawn(state: AppState) {
                 visit.finish(next).await;
             }
         }
-    });
+    })
 }
 
 pub(crate) async fn tick(
@@ -383,7 +388,7 @@ pub(crate) async fn watchdog(state: &AppState) {
         if let Some(cancel) = state
             .cancellations
             .lock()
-            .expect("cancel map poisoned")
+            .recover("cancel map")
             .get(&run_id)
         {
             let _ = cancel.send(true);
@@ -1616,7 +1621,7 @@ pub(crate) async fn delete_task(state: AppState, AxumPath(id): AxumPath<String>)
                 if let Some(cancel) = state
                     .cancellations
                     .lock()
-                    .expect("cancel map poisoned")
+                    .recover("cancel map")
                     .get(&run_id)
                 {
                     let _ = cancel.send(true);
@@ -1811,7 +1816,7 @@ pub(crate) async fn cancel_task_run(state: AppState, AxumPath(id): AxumPath<Stri
             if let Some(cancel) = state
                 .cancellations
                 .lock()
-                .expect("cancel map poisoned")
+                .recover("cancel map")
                 .get(&run_id)
             {
                 let _ = cancel.send(true);

@@ -2,6 +2,8 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    fs::File,
+    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -94,6 +96,96 @@ pub use proposal_batch::{MemoryProposalBatchItemError, MemoryProposalBatchOutcom
 pub use work_items::OwnerWorkItemRow;
 
 pub const SCHEMA_VERSION: i64 = 78;
+#[cfg(test)]
+static FAIL_MIGRATION_AFTER_FIRST_STEP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// Test-only downgrade past the merged migrations 0072-0078 so a fixture that
+/// reconstructs an older schema shape can replay the full chain. Every object
+/// those migrations add is removed with IF EXISTS; the columns are present on a
+/// freshly opened current-schema database.
+#[cfg(test)]
+pub(crate) fn remove_merged_migration_objects(connection: &Connection) -> rusqlite::Result<()> {
+    connection.execute_batch(
+        r#"DROP TRIGGER IF EXISTS awareness_memories_insert;
+DROP TRIGGER IF EXISTS awareness_memories_delete;
+DROP TRIGGER IF EXISTS awareness_memories_update;
+DROP TRIGGER IF EXISTS awareness_episodes_insert;
+DROP TRIGGER IF EXISTS awareness_episodes_delete;
+DROP TRIGGER IF EXISTS awareness_episodes_update;
+DROP TRIGGER IF EXISTS awareness_summaries_insert;
+DROP TRIGGER IF EXISTS awareness_summaries_delete;
+DROP TRIGGER IF EXISTS awareness_summaries_update;
+DROP TRIGGER IF EXISTS awareness_entities_insert;
+DROP TRIGGER IF EXISTS awareness_entities_delete;
+DROP TRIGGER IF EXISTS awareness_entities_update;
+DROP TRIGGER IF EXISTS awareness_folder_delete;
+DROP TRIGGER IF EXISTS memories_fts_v5_insert;
+DROP TRIGGER IF EXISTS memories_fts_v5_update;
+DROP TRIGGER IF EXISTS memories_fts_v5_delete;
+DROP TRIGGER IF EXISTS memory_entities_fts_v5_insert;
+DROP TRIGGER IF EXISTS memory_entities_fts_v5_delete;
+DROP TRIGGER IF EXISTS memory_entities_fts_v5_update;
+DROP TRIGGER IF EXISTS memory_unified_mapping_delete;
+DROP TRIGGER IF EXISTS memory_unified_fact_insert;
+DROP TRIGGER IF EXISTS memory_unified_fact_update;
+DROP TRIGGER IF EXISTS memory_unified_fact_delete;
+DROP TRIGGER IF EXISTS memory_unified_episode_insert;
+DROP TRIGGER IF EXISTS memory_unified_episode_update;
+DROP TRIGGER IF EXISTS memory_unified_episode_delete;
+DROP TRIGGER IF EXISTS memory_unified_summary_insert;
+DROP TRIGGER IF EXISTS memory_unified_summary_update;
+DROP TRIGGER IF EXISTS memory_unified_summary_delete;
+DROP TRIGGER IF EXISTS memory_unified_entities_insert;
+DROP TRIGGER IF EXISTS memory_unified_entities_delete;
+DROP TRIGGER IF EXISTS memory_unified_entities_update;
+DROP INDEX IF EXISTS memory_awareness_scope_lookup;
+DROP INDEX IF EXISTS memory_awareness_facets_top;
+DROP INDEX IF EXISTS memories_recent_important;
+DROP INDEX IF EXISTS memory_entities_entity_memory;
+DROP INDEX IF EXISTS memory_unified_subject_page;
+DROP INDEX IF EXISTS memory_unified_folder_page;
+DROP INDEX IF EXISTS memories_cold_scan;
+DROP INDEX IF EXISTS memory_episodes_cold_scan;
+DROP INDEX IF EXISTS memory_summary_cold_scan;
+DROP INDEX IF EXISTS memories_cold_eligibility;
+DROP INDEX IF EXISTS memory_episodes_cold_eligibility;
+DROP INDEX IF EXISTS memory_summary_cold_eligibility;
+DROP INDEX IF EXISTS memories_cold_title_exact;
+DROP INDEX IF EXISTS memory_episodes_cold_title_exact;
+DROP INDEX IF EXISTS memory_maintenance_runs_recent;
+DROP INDEX IF EXISTS run_tool_evidence_agent_run_created;
+DROP INDEX IF EXISTS run_tool_evidence_expiry;
+DROP INDEX IF EXISTS bot_wakes_bot_created_fairness;
+DROP INDEX IF EXISTS bot_questions_bot_status_created;
+DROP INDEX IF EXISTS bot_questions_conversation_status;
+DROP INDEX IF EXISTS bot_questions_one_pending_per_bot;
+DROP INDEX IF EXISTS memory_compaction_spans_agent_created;
+DROP INDEX IF EXISTS memories_awareness_upper;
+DROP INDEX IF EXISTS memory_episodes_awareness_upper;
+DROP INDEX IF EXISTS memory_summary_awareness_upper;
+DROP TABLE IF EXISTS memory_fts_v5;
+DROP TABLE IF EXISTS memory_unified_fts;
+DROP TABLE IF EXISTS memory_unified_index;
+DROP TABLE IF EXISTS memory_maintenance_runs;
+DROP TABLE IF EXISTS run_tool_evidence;
+DROP TABLE IF EXISTS bot_questions;
+DROP TABLE IF EXISTS memory_compaction_spans;
+DROP TABLE IF EXISTS memory_awareness_facets;
+DROP TABLE IF EXISTS memory_awareness_cursors;
+DROP TABLE IF EXISTS memory_awareness_state;
+DROP TABLE IF EXISTS memory_awareness_scopes;
+ALTER TABLE memories DROP COLUMN last_cited_at_ms;
+ALTER TABLE memories DROP COLUMN citation_count;
+ALTER TABLE memories DROP COLUMN injection_count;
+ALTER TABLE memories DROP COLUMN cold_at_ms;
+ALTER TABLE memory_episodes DROP COLUMN cold_at_ms;
+ALTER TABLE memory_summary_nodes DROP COLUMN cold_at_ms;
+ALTER TABLE bot_wakes DROP COLUMN retry_of;
+ALTER TABLE bot_wakes DROP COLUMN attempt;
+"#,
+    )
+}
+
 const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
@@ -2915,22 +3007,30 @@ impl std::fmt::Debug for Store {
 impl Store {
     pub async fn open(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let path = path.into();
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            ensure_private_dir(parent)
-                .map_err(|_| StoreError("Cannot prepare private data directory.".into()))?;
-        }
-        let migration_path = path.clone();
-        task::spawn_blocking(move || initialize(&migration_path))
-            .await
-            .map_err(|_| StoreError("Store initialization task failed.".into()))??;
-        set_private_file(&path)
-            .map_err(|_| StoreError("Cannot secure conversation database.".into()))?;
-        // H007: the pool is built after the migration above, so no pooled
-        // connection can observe a half-built schema.
-        let pool = pool::ConnectionPool::open(&path, pool::configured_pool_size())?;
+        let in_memory = path == Path::new(":memory:");
+        let pool = if in_memory {
+            let connection = task::spawn_blocking(initialize_in_memory)
+                .await
+                .map_err(|_| StoreError("Store initialization task failed.".into()))??;
+            pool::ConnectionPool::in_memory(connection)
+        } else {
+            if let Some(parent) = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                ensure_private_dir(parent)
+                    .map_err(|_| StoreError("Cannot prepare private data directory.".into()))?;
+            }
+            let migration_path = path.clone();
+            task::spawn_blocking(move || initialize(&migration_path))
+                .await
+                .map_err(|_| StoreError("Store initialization task failed.".into()))??;
+            set_private_file(&path)
+                .map_err(|_| StoreError("Cannot secure conversation database.".into()))?;
+            // H007: the pool is built after the migration above, so no pooled
+            // connection can observe a half-built schema.
+            pool::ConnectionPool::open(&path, pool::configured_pool_size())?
+        };
         let store = Self {
             inner: Arc::new(StoreInner {
                 path,
@@ -2974,6 +3074,63 @@ impl Store {
             .coding_workspace_quota
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = limit;
+    }
+
+    /// A bounded, read-only liveness check; it does not configure write pragmas.
+    pub async fn ping(&self) -> Result<(), StoreError> {
+        if self.inner.path == Path::new(":memory:") {
+            return self
+                .call(|connection| {
+                    let value: i64 = connection.query_row("SELECT 1", [], |row| row.get(0))?;
+                    if value == 1 {
+                        Ok(())
+                    } else {
+                        Err(StoreError(
+                            "Store ping returned an unexpected value.".into(),
+                        ))
+                    }
+                })
+                .await;
+        }
+        let path = self.inner.path.clone();
+        let work = task::spawn_blocking(move || {
+            let connection = Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            connection.busy_timeout(Duration::from_secs(5))?;
+            // Reading the schema forces SQLite to validate the file header, so
+            // a corrupt file fails the probe without modifying anything.
+            connection.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+                row.get::<_, i64>(0)
+            })?;
+            let value: i64 = connection.query_row("SELECT 1", [], |row| row.get(0))?;
+            if value == 1 {
+                Ok(())
+            } else {
+                Err(StoreError(
+                    "Store ping returned an unexpected value.".into(),
+                ))
+            }
+        });
+        match tokio::time::timeout(Duration::from_secs(5), work).await {
+            Ok(joined) => joined.map_err(|_| StoreError("Store ping task failed.".into()))?,
+            Err(_) => Err(StoreError("Store ping timed out.".into())),
+        }
+    }
+
+    #[cfg(test)]
+    async fn test_pragma_values(&self) -> Result<(i64, i64, i64, i64), StoreError> {
+        self.call(|connection| {
+            Ok((
+                connection.pragma_query_value(None, "synchronous", |row| row.get(0))?,
+                connection.pragma_query_value(None, "busy_timeout", |row| row.get(0))?,
+                connection.pragma_query_value(None, "foreign_keys", |row| row.get(0))?,
+                connection.pragma_query_value(None, "secure_delete", |row| row.get(0))?,
+            ))
+        })
+        .await
     }
 
     pub async fn integrity_check(&self) -> Result<bool, StoreError> {
@@ -5061,6 +5218,33 @@ impl Store {
         .map(|(scores, _)| scores)
     }
 
+    /// M013/M015 agent context retrieval: the persistent agent's own folder
+    /// is ranked against goal, acceptance and recent terms even when a matching
+    /// row would be skipped as unused by ordinary prompt retrieval. Episodes
+    /// and summary nodes are appended by the agent context builder.
+    pub async fn retrieve_memories_for_agent_context(
+        &self,
+        folder_id: Option<String>,
+        inherit_global: bool,
+        prompt: String,
+        recent_turns: Vec<String>,
+        limit: usize,
+    ) -> Result<Vec<MemoryScore>, StoreError> {
+        self.retrieve_memories_with_policy_parts_and_controls_eligibility(
+            folder_id,
+            inherit_global,
+            prompt,
+            recent_turns,
+            limit.clamp(1, 32),
+            MemoryWeights::default(),
+            MEMORY_UNUSED_RETENTION_DAYS,
+            true,
+            false,
+        )
+        .await
+        .map(|(scores, _)| scores)
+    }
+
     /// M018 retrieval entry point. The old entry point above keeps the same
     /// defaults, while bot composition can supply its resolved, bounded overlay.
     #[allow(clippy::too_many_arguments)]
@@ -5152,6 +5336,36 @@ impl Store {
         unused_retention_days: i64,
         query_expansion_enabled: bool,
     ) -> Result<(Vec<MemoryScore>, u32), StoreError> {
+        self.retrieve_memories_with_policy_parts_and_controls_eligibility(
+            folder_id,
+            inherit_global,
+            prompt,
+            recent_turns,
+            limit,
+            weights,
+            unused_retention_days,
+            query_expansion_enabled,
+            true,
+        )
+        .await
+    }
+
+    /// Shared retrieval pipeline with an explicit M013 unused-eligibility
+    /// switch: ordinary prompt retrieval keeps the filter, while agent goal
+    /// context opts out so an older matching row still competes.
+    #[allow(clippy::too_many_arguments)]
+    async fn retrieve_memories_with_policy_parts_and_controls_eligibility(
+        &self,
+        folder_id: Option<String>,
+        inherit_global: bool,
+        prompt: String,
+        recent_turns: Vec<String>,
+        limit: usize,
+        weights: MemoryWeights,
+        unused_retention_days: i64,
+        query_expansion_enabled: bool,
+        exclude_unused: bool,
+    ) -> Result<(Vec<MemoryScore>, u32), StoreError> {
         let terms = memory_terms_parts(&prompt, &recent_turns);
         let fts = memory_fts_query_with_expansion(&terms, query_expansion_enabled);
         let temporal =
@@ -5187,11 +5401,11 @@ impl Store {
             now,
             weights,
             unused_retention_days.clamp(1, 730),
+            exclude_unused,
         )
         .await
         .map(|scores| (scores, MEMORY_RETRIEVAL_VERSION))
     }
-
 
     /// Explicit v5 retrieval for evaluation and internal callers; errors are returned to the caller.
     pub async fn retrieve_memories_with_policy_v5(
@@ -5289,6 +5503,7 @@ impl Store {
         now: i64,
         weights: MemoryWeights,
         unused_retention_days: i64,
+        exclude_unused: bool,
     ) -> Result<Vec<MemoryScore>, StoreError> {
         self.call(move |connection| {
             let mut candidates = Vec::new();
@@ -5300,7 +5515,7 @@ impl Store {
                     now,
                     temporal,
                     window.as_ref(),
-                    true,
+                    exclude_unused,
                     true,
                     limit,
                     unused_retention_days,
@@ -5313,7 +5528,7 @@ impl Store {
                         now,
                         temporal,
                         window.as_ref(),
-                        true,
+                        exclude_unused,
                         false,
                         limit,
                         unused_retention_days,
@@ -5327,7 +5542,7 @@ impl Store {
                     now,
                     temporal,
                     window.as_ref(),
-                    true,
+                    exclude_unused,
                     false,
                     limit,
                     unused_retention_days,
@@ -8707,53 +8922,6 @@ impl Store {
                     )?;
                     let _ = agent_memory::insert_bot_wake_episode(&transaction, &wake_id, now)?;
                 }
-                materialize_wake_plan(&transaction, &wake_id)?;
-                if state == "failed"
-                    && continuity::is_transient_wake_failure(error_code.as_deref(), error_message.as_deref())
-                {
-                    let failed:Option<(String,String,String,i64)>=transaction.query_row(
-                        "SELECT bot_id,trigger,COALESCE(error_message,''),attempt FROM bot_wakes WHERE id=?1",
-                        [&wake_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-                    if let Some((bot_id,trigger,original,attempt))=failed.filter(|(_,_,_,attempt)|*attempt<i64::from(continuity::BOT_WAKE_MAX_RETRIES)) {
-                        let has_open:bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM bot_wakes WHERE bot_id=?1 AND state IN ('queued','claimed','running'))",[&bot_id],|r|r.get(0))?;
-                        let ready:bool=transaction.query_row(
-                            "SELECT b.state='active' AND b.budget_paused=0 AND b.retired_at_ms IS NULL
-                               AND b.model_connection_id IS NOT NULL AND trim(b.model_connection_id)<>''
-                               AND b.model_id IS NOT NULL AND trim(b.model_id)<>''
-                               AND b.daily_token_budget+CASE WHEN b.temp_budget_until_ms IS NOT NULL AND b.temp_budget_until_ms>?2 THEN b.temp_budget_extra ELSE 0 END
-                                 -COALESCE((SELECT u.input_tokens+u.output_tokens FROM bot_usage_days u WHERE u.bot_id=b.id AND u.day=strftime('%Y-%m-%d',?2/1000,'unixepoch')),0)>0
-                             FROM bots b WHERE b.id=?1",
-                            params![bot_id,now],|r|r.get(0))?;
-                        let (cap, created_today): (i64, i64) = if day_end_ms > day_start_ms {
-                            transaction.query_row(
-                                "SELECT b.wake_cap_per_day,
-                                        (SELECT count(*) FROM bot_wakes w
-                                         WHERE w.bot_id=b.id AND w.created_at_ms>=?2 AND w.created_at_ms<?3)
-                                 FROM bots b WHERE b.id=?1",
-                                params![bot_id, day_start_ms, day_end_ms],
-                                |row| Ok((row.get(0)?, row.get(1)?)),
-                            )?
-                        } else {
-                            (0, 0)
-                        };
-                        let cap_reached = day_end_ms <= day_start_ms || created_today >= cap;
-                        if !has_open && ready && !cap_reached {
-                            let next_attempt=(attempt+1) as u32;
-                            let code=error_code.as_deref().unwrap_or("transient_failure");
-                            let reason=continuity::retry_reason(next_attempt,code,&original);
-                            transaction.execute(
-                                "INSERT INTO bot_wakes(id,bot_id,trigger,reason,state,scheduled_for_ms,created_at_ms,retry_of,attempt)
-                                 VALUES(?1,?2,?3,?4,'queued',?5,?6,?7,?8)",
-                                params![Uuid::new_v4().to_string(),bot_id,trigger,reason,now.saturating_add(continuity::retry_delay_ms(next_attempt)),now,wake_id,next_attempt],
-                            )?;
-                        } else if !has_open && ready {
-                            transaction.execute(
-                                "UPDATE bot_wakes SET error_message=COALESCE(error_message,'') || ?2 WHERE id=?1",
-                                params![wake_id, " The bot's daily wake cap was reached, so no retry was scheduled."],
-                            )?;
-                        }
-                    }
-                }
                 if state == "completed" {
                     transaction.execute(
                         "UPDATE bots SET wake_consecutive_failures=0,
@@ -8797,6 +8965,9 @@ impl Store {
                         &wake_id,
                         now,
                         error_code.as_deref(),
+                        error_message.as_deref(),
+                        day_start_ms,
+                        day_end_ms,
                     )?
                 } else {
                     WakeRetrySettlement::NotRetryable
@@ -18347,10 +18518,25 @@ fn chunk_texts_overlap(left: &str, right: &str) -> bool {
 }
 
 fn initialize(path: &Path) -> Result<(), StoreError> {
-    let mut connection = open_connection(path)?;
+    let version = if path.exists() {
+        preflight_schema(path)?
+    } else {
+        0
+    };
+    let mut connection = open_raw_connection(path)?;
+    initialize_connection(&mut connection, version)
+}
+
+fn initialize_in_memory() -> Result<Connection, StoreError> {
+    let mut connection = Connection::open_in_memory()?;
+    initialize_connection(&mut connection, 0)?;
+    Ok(connection)
+}
+
+fn initialize_connection(connection: &mut Connection, version: i64) -> Result<(), StoreError> {
+    configure_connection(connection)?;
+    // This is the only path that changes journal mode, after schema preflight.
     connection.pragma_update(None, "journal_mode", "WAL")?;
-    connection.pragma_update(None, "synchronous", "FULL")?;
-    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version > SCHEMA_VERSION {
         return Err(StoreError(
             "Conversation database is newer than this EggUI version.".into(),
@@ -18362,6 +18548,10 @@ fn initialize(path: &Path) -> Result<(), StoreError> {
         if migrated == 0 {
             transaction.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
             migrated = 1;
+            #[cfg(test)]
+            if FAIL_MIGRATION_AFTER_FIRST_STEP.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                return Err(StoreError("Injected migration failure.".into()));
+            }
         }
         if migrated == 1 {
             transaction.execute_batch(include_str!("../migrations/0002_message_branches.sql"))?;
@@ -19003,24 +19193,14 @@ pub(crate) fn initialize_for_test(path: &Path) -> Result<(), StoreError> {
     initialize(path)
 }
 
-fn open_connection(path: &Path) -> Result<Connection, StoreError> {
-    open_connection_with_cache_size_kib(path, pool::configured_cache_size_kib())
+fn open_raw_connection(path: &Path) -> Result<Connection, StoreError> {
+    Ok(Connection::open(path)?)
 }
 
-fn open_connection_with_cache_size_kib(
-    path: &Path,
-    cache_size_kib: usize,
-) -> Result<Connection, StoreError> {
-    let cache_size_kib = cache_size_kib.clamp(pool::MIN_CACHE_SIZE_KIB, pool::MAX_CACHE_SIZE_KIB);
-    let connection = Connection::open(path)?;
-    connection.busy_timeout(std::time::Duration::from_secs(5))?;
-    connection.pragma_update(None, "foreign_keys", "ON")?;
-    connection.pragma_update(None, "secure_delete", "ON")?;
-    connection.pragma_update(None, "synchronous", "FULL")?;
-    // A negative cache size is KiB, so it remains bounded independently of
-    // the database's page size. Temporary tables stay in memory.
-    connection.pragma_update(None, "cache_size", -(cache_size_kib as i64))?;
-    connection.pragma_update(None, "temp_store", "MEMORY")?;
+/// Register the deterministic SQL functions that EggUI's schema triggers call.
+/// Any connection outside the store's pool that writes messages must call this
+/// first; connections opened through `Store` do so automatically.
+pub fn register_sql_functions(connection: &Connection) -> Result<(), StoreError> {
     // Widget fences carry JSON that must never become search terms. The
     // migration and insert triggers call this deterministic function, so it
     // has to exist on every connection that can write messages.
@@ -19033,7 +19213,204 @@ fn open_connection_with_cache_size_kib(
             Ok(text.map(|text| strip_widget_fences(&text)))
         },
     )?;
+    Ok(())
+}
+
+fn configure_connection_with_cache_size_kib(
+    connection: &Connection,
+    cache_size_kib: usize,
+) -> Result<(), StoreError> {
+    let cache_size_kib = cache_size_kib.clamp(pool::MIN_CACHE_SIZE_KIB, pool::MAX_CACHE_SIZE_KIB);
+    connection.busy_timeout(Duration::from_secs(5))?;
+    connection.pragma_update(None, "foreign_keys", "ON")?;
+    connection.pragma_update(None, "secure_delete", "ON")?;
+    connection.pragma_update(None, "synchronous", "FULL")?;
+    // A negative cache size is KiB, so it remains bounded independently of
+    // the database's page size. Temporary tables stay in memory.
+    connection.pragma_update(None, "cache_size", -(cache_size_kib as i64))?;
+    connection.pragma_update(None, "temp_store", "MEMORY")?;
+    register_sql_functions(connection)?;
+    Ok(())
+}
+
+fn configure_connection(connection: &Connection) -> Result<(), StoreError> {
+    configure_connection_with_cache_size_kib(connection, pool::configured_cache_size_kib())
+}
+
+fn open_connection_with_cache_size_kib(
+    path: &Path,
+    cache_size_kib: usize,
+) -> Result<Connection, StoreError> {
+    let connection = open_raw_connection(path)?;
+    configure_connection_with_cache_size_kib(&connection, cache_size_kib)?;
     Ok(connection)
+}
+
+fn open_connection(path: &Path) -> Result<Connection, StoreError> {
+    open_connection_with_cache_size_kib(path, pool::configured_cache_size_kib())
+}
+
+/// Reads the committed schema version from the database header and WAL before
+/// opening SQLite. A normal read-only SQLite open can create or update WAL
+/// shared-memory sidecars, so newer schemas must be detected first.
+pub fn preflight_schema(path: &Path) -> Result<i64, StoreError> {
+    let disk_version = read_committed_user_version(path)?;
+    if disk_version > SCHEMA_VERSION {
+        return Err(StoreError(
+            "Conversation database is newer than this EggUI version.".into(),
+        ));
+    }
+
+    let connection = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(StoreError(
+            "Conversation database is newer than this EggUI version.".into(),
+        ));
+    }
+    let integrity: String = connection.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+    if integrity != "ok" {
+        return Err(StoreError("Conversation database is corrupt.".into()));
+    }
+    Ok(version)
+}
+
+fn read_committed_user_version(path: &Path) -> Result<i64, StoreError> {
+    let corrupt = || StoreError("Conversation database is corrupt.".into());
+    let mut database = File::open(path).map_err(|_| corrupt())?;
+    let database_len = database.metadata().map_err(|_| corrupt())?.len();
+    let (mut version, database_page_size) = if database_len == 0 {
+        // SQLite treats a zero-byte file as a new database. It is the one
+        // existing-file state that initialization may legitimately populate.
+        (0, None)
+    } else {
+        let mut header = [0u8; 100];
+        database.read_exact(&mut header).map_err(|_| corrupt())?;
+        if &header[..16] != b"SQLite format 3\0" {
+            return Err(corrupt());
+        }
+        let encoded_page_size = u16::from_be_bytes([header[16], header[17]]) as u32;
+        let page_size = if encoded_page_size == 1 {
+            65_536
+        } else {
+            encoded_page_size
+        };
+        if !(512..=65_536).contains(&page_size)
+            || !page_size.is_power_of_two()
+            || database_len < page_size as u64
+        {
+            return Err(corrupt());
+        }
+        (
+            i32::from_be_bytes(header[60..64].try_into().unwrap()) as i64,
+            Some(page_size),
+        )
+    };
+
+    let mut wal_path = path.as_os_str().to_os_string();
+    wal_path.push("-wal");
+    let mut wal = match File::open(PathBuf::from(wal_path)) {
+        Ok(wal) => wal,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(version),
+        Err(_) => return Err(corrupt()),
+    };
+    let wal_len = wal.metadata().map_err(|_| corrupt())?.len();
+    if wal_len == 0 {
+        return Ok(version);
+    }
+    if wal_len < 32 {
+        return Err(corrupt());
+    }
+
+    let mut wal_header = [0u8; 32];
+    wal.read_exact(&mut wal_header).map_err(|_| corrupt())?;
+    let magic = u32::from_be_bytes(wal_header[..4].try_into().unwrap());
+    let little_endian = match magic {
+        0x377f_0682 => true,
+        0x377f_0683 => false,
+        _ => return Err(corrupt()),
+    };
+    if u32::from_be_bytes(wal_header[4..8].try_into().unwrap()) != 3_007_000 {
+        return Err(corrupt());
+    }
+    let wal_page_size = u32::from_be_bytes(wal_header[8..12].try_into().unwrap());
+    let wal_page_size = if wal_page_size == 1 {
+        65_536
+    } else {
+        wal_page_size
+    };
+    if !(512..=65_536).contains(&wal_page_size) || !wal_page_size.is_power_of_two() {
+        return Err(corrupt());
+    }
+    if database_page_size.is_some_and(|page_size| page_size != wal_page_size) {
+        return Err(corrupt());
+    }
+    let page_size = wal_page_size;
+    let expected = (
+        u32::from_be_bytes(wal_header[24..28].try_into().unwrap()),
+        u32::from_be_bytes(wal_header[28..32].try_into().unwrap()),
+    );
+    let mut checksum = wal_checksum(&wal_header[..24], little_endian, (0, 0));
+    if checksum != expected {
+        return Err(corrupt());
+    }
+
+    let frame_size = 24 + page_size as u64;
+    let frame_count = (wal_len - 32) / frame_size;
+    let mut pending_version = None;
+    for _ in 0..frame_count {
+        let mut frame_header = [0u8; 24];
+        wal.read_exact(&mut frame_header).map_err(|_| corrupt())?;
+        let mut page = vec![0u8; page_size as usize];
+        wal.read_exact(&mut page).map_err(|_| corrupt())?;
+        if frame_header[8..16] != wal_header[16..24] {
+            return Err(corrupt());
+        }
+        checksum = wal_checksum(&frame_header[..8], little_endian, checksum);
+        checksum = wal_checksum(&page, little_endian, checksum);
+        let expected = (
+            u32::from_be_bytes(frame_header[16..20].try_into().unwrap()),
+            u32::from_be_bytes(frame_header[20..24].try_into().unwrap()),
+        );
+        if checksum != expected {
+            return Err(corrupt());
+        }
+        let page_number = u32::from_be_bytes(frame_header[..4].try_into().unwrap());
+        if page_number == 0 {
+            return Err(corrupt());
+        }
+        if page_number == 1 {
+            pending_version = Some(i32::from_be_bytes(page[60..64].try_into().unwrap()) as i64);
+        }
+        let database_pages = u32::from_be_bytes(frame_header[4..8].try_into().unwrap());
+        if database_pages != 0
+            && let Some(committed_version) = pending_version.take()
+        {
+            version = committed_version;
+        }
+    }
+    Ok(version)
+}
+
+fn wal_checksum(bytes: &[u8], little_endian: bool, mut checksum: (u32, u32)) -> (u32, u32) {
+    for words in bytes.chunks_exact(8) {
+        let first = if little_endian {
+            u32::from_le_bytes(words[..4].try_into().unwrap())
+        } else {
+            u32::from_be_bytes(words[..4].try_into().unwrap())
+        };
+        let second = if little_endian {
+            u32::from_le_bytes(words[4..8].try_into().unwrap())
+        } else {
+            u32::from_be_bytes(words[4..8].try_into().unwrap())
+        };
+        checksum.0 = checksum.0.wrapping_add(first).wrapping_add(checksum.1);
+        checksum.1 = checksum.1.wrapping_add(second).wrapping_add(checksum.0);
+    }
+    checksum
 }
 
 fn max_event_bytes(event: &GenerationEventKind) -> usize {
@@ -19382,10 +19759,10 @@ fn should_checkpoint(
     event: &GenerationEvent,
     output_bytes: usize,
 ) -> Result<bool, StoreError> {
-    let (checkpoint_sequence, partial_bytes): (i64, usize) = transaction.query_row("SELECT checkpoint_sequence,length(CAST(partial_text AS BLOB))+length(CAST(partial_reasoning AS BLOB)) FROM runs WHERE id=?1", [&event.run_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let (checkpoint_sequence, partial_bytes): (i64, i64) = transaction.query_row("SELECT checkpoint_sequence,length(CAST(partial_text AS BLOB))+length(CAST(partial_reasoning AS BLOB)) FROM runs WHERE id=?1", [&event.run_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
     Ok(
         event.sequence.saturating_sub(checkpoint_sequence as u64) >= 16
-            || output_bytes.saturating_sub(partial_bytes) >= CHECKPOINT_BYTES,
+            || output_bytes.saturating_sub(partial_bytes.max(0) as usize) >= CHECKPOINT_BYTES,
     )
 }
 
@@ -20576,7 +20953,6 @@ fn apply_conversation_summary_tx(
     Ok(SummaryUpdate::Written(record))
 }
 
-
 fn dropped_known_summary_tokens(
     connection: &Connection,
     previous: &str,
@@ -21662,19 +22038,18 @@ fn collect_memory_candidates_v5(
 
     let mut pinned_count = 0;
     for (folder, boost) in &scopes {
-        let rows =
-            collect_memory_candidates(
-                connection,
-                folder.as_deref(),
-                None,
-                now,
-                temporal,
-                None,
-                false,
-                *boost,
-                MEMORY_PINNED_CANDIDATES * 4,
-                MEMORY_UNUSED_RETENTION_DAYS,
-            )?;
+        let rows = collect_memory_candidates(
+            connection,
+            folder.as_deref(),
+            None,
+            now,
+            temporal,
+            None,
+            false,
+            *boost,
+            MEMORY_PINNED_CANDIDATES * 4,
+            MEMORY_UNUSED_RETENTION_DAYS,
+        )?;
         for candidate in rows
             .into_iter()
             .filter(|row| row.item.pinned || row.item.kind == "profile")
@@ -23454,6 +23829,7 @@ fn materialize_wake_plan(
 struct BotWakeRetryState {
     bot_state: String,
     budget_paused: i64,
+    ready: bool,
     previous_failures: i64,
     planned_at: Option<i64>,
     planned_reason: Option<String>,
@@ -23479,13 +23855,16 @@ fn schedule_automatic_wake_retry(
     wake_id: &str,
     now: i64,
     error_code: Option<&str>,
+    error_message: Option<&str>,
+    day_start_ms: i64,
+    day_end_ms: i64,
 ) -> Result<WakeRetrySettlement, StoreError> {
+    if !continuity::is_transient_wake_failure(error_code, error_message) {
+        return Ok(WakeRetrySettlement::NotRetryable);
+    }
     let Some(code) = error_code else {
         return Ok(WakeRetrySettlement::NotRetryable);
     };
-    if bot_wake_retry::retryable_wake_error(code) != Some(true) {
-        return Ok(WakeRetrySettlement::NotRetryable);
-    }
     let (bot_id, trigger, original_reason): (String, String, String) = transaction.query_row(
         "SELECT bot_id,trigger,reason FROM bot_wakes WHERE id=?1",
         [wake_id],
@@ -23497,6 +23876,7 @@ fn schedule_automatic_wake_retry(
     let BotWakeRetryState {
         bot_state,
         budget_paused,
+        ready,
         previous_failures,
         planned_at,
         planned_reason,
@@ -23505,22 +23885,32 @@ fn schedule_automatic_wake_retry(
         conversation_id,
         bot_name,
     } = transaction.query_row(
-        "SELECT state,budget_paused,wake_consecutive_failures,
-                next_wake_at_ms,next_wake_reason,next_wake_trigger,
-                wake_notice_at_ms,conversation_id,name
-         FROM bots WHERE id=?1",
-        [&bot_id],
+        "SELECT b.state,b.budget_paused,
+                (b.state='active' AND b.retired_at_ms IS NULL
+                 AND b.model_connection_id IS NOT NULL AND trim(b.model_connection_id)<>''
+                 AND b.model_id IS NOT NULL AND trim(b.model_id)<>''
+                 AND b.daily_token_budget
+                     + CASE WHEN b.temp_budget_until_ms IS NOT NULL AND b.temp_budget_until_ms>?2
+                            THEN b.temp_budget_extra ELSE 0 END
+                     - COALESCE((SELECT u.input_tokens+u.output_tokens FROM bot_usage_days u
+                                 WHERE u.bot_id=b.id AND u.day=strftime('%Y-%m-%d',?2/1000,'unixepoch')),0)>0),
+                b.wake_consecutive_failures,
+                b.next_wake_at_ms,b.next_wake_reason,b.next_wake_trigger,
+                b.wake_notice_at_ms,b.conversation_id,b.name
+         FROM bots b WHERE b.id=?1",
+        params![&bot_id, now],
         |row| {
             Ok(BotWakeRetryState {
                 bot_state: row.get(0)?,
                 budget_paused: row.get(1)?,
-                previous_failures: row.get(2)?,
-                planned_at: row.get(3)?,
-                planned_reason: row.get(4)?,
-                planned_trigger: row.get(5)?,
-                notice_at: row.get(6)?,
-                conversation_id: row.get(7)?,
-                bot_name: row.get(8)?,
+                ready: row.get(2)?,
+                previous_failures: row.get(3)?,
+                planned_at: row.get(4)?,
+                planned_reason: row.get(5)?,
+                planned_trigger: row.get(6)?,
+                notice_at: row.get(7)?,
+                conversation_id: row.get(8)?,
+                bot_name: row.get(9)?,
             })
         },
     )?;
@@ -23529,6 +23919,9 @@ fn schedule_automatic_wake_retry(
     }
     if budget_paused != 0 {
         return Ok(WakeRetrySettlement::Deferred);
+    }
+    if !ready {
+        return Ok(WakeRetrySettlement::NotRetryable);
     }
     let failures = previous_failures.saturating_add(1);
     if failures > BOT_WAKE_MAX_AUTOMATIC_RETRIES {
@@ -23567,7 +23960,31 @@ fn schedule_automatic_wake_retry(
     if has_open_wake {
         return Ok(WakeRetrySettlement::NotRetryable);
     }
-    let backoff_at = now.saturating_add(bot_wake_retry::retry_delay_ms(failures));
+    let (cap, created_today): (i64, i64) = if day_end_ms > day_start_ms {
+        transaction.query_row(
+            "SELECT b.wake_cap_per_day,
+                    (SELECT count(*) FROM bot_wakes w
+                     WHERE w.bot_id=b.id AND w.created_at_ms>=?2 AND w.created_at_ms<?3)
+             FROM bots b WHERE b.id=?1",
+            params![&bot_id, day_start_ms, day_end_ms],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?
+    } else {
+        (0, 0)
+    };
+    if day_end_ms <= day_start_ms || created_today >= cap {
+        transaction.execute(
+            "UPDATE bot_wakes SET error_message=COALESCE(error_message,'') || ?2 WHERE id=?1",
+            params![
+                wake_id,
+                " The bot's daily wake cap was reached, so no retry was scheduled."
+            ],
+        )?;
+        return Ok(WakeRetrySettlement::NotRetryable);
+    }
+    let backoff_at = now.saturating_add(continuity::retry_delay_ms(
+        u32::try_from(failures).unwrap_or(u32::MAX),
+    ));
     let scheduled_at = planned_at.map_or(backoff_at, |at| at.max(backoff_at));
     let mut reason = format!("retry:{failures} after {code}; {original_reason}");
     if let (Some(plan), Some(_)) = (planned_reason.as_deref(), planned_trigger.as_deref())
@@ -23579,9 +23996,18 @@ fn schedule_automatic_wake_retry(
     let reason: String = reason.chars().take(2_000).collect();
     let successor_id = Uuid::new_v4().to_string();
     transaction.execute(
-        "INSERT INTO bot_wakes(id,bot_id,trigger,reason,state,scheduled_for_ms,created_at_ms)
-         VALUES(?1,?2,?3,?4,'queued',?5,?6)",
-        params![successor_id, bot_id, trigger, reason, scheduled_at, now],
+        "INSERT INTO bot_wakes(id,bot_id,trigger,reason,state,scheduled_for_ms,created_at_ms,retry_of,attempt)
+         VALUES(?1,?2,?3,?4,'queued',?5,?6,?7,?8)",
+        params![
+            successor_id,
+            bot_id,
+            trigger,
+            reason,
+            scheduled_at,
+            now,
+            wake_id,
+            failures
+        ],
     )?;
     // The retry row carries the continuation so normal materialization cannot
     // merge it back at an earlier instant and bypass the retry delay.
@@ -23955,6 +24381,7 @@ mod tests {
     use eggui_core::{
         BundleClaim, BundleCoverage, BundleSource, BundleUsage, ResearchPaperVerification,
     };
+    use std::fs;
 
     async fn new_store() -> (tempfile::TempDir, Store) {
         let directory = tempfile::tempdir().unwrap();
@@ -23962,6 +24389,298 @@ mod tests {
             .await
             .unwrap();
         (directory, store)
+    }
+
+    fn sqlite_sidecars(path: &Path) -> Vec<(String, Vec<u8>)> {
+        ["-wal", "-shm", "-journal"]
+            .into_iter()
+            .filter_map(|suffix| {
+                let mut name = path.as_os_str().to_os_string();
+                name.push(suffix);
+                let sidecar = PathBuf::from(name);
+                fs::read(&sidecar)
+                    .ok()
+                    .map(|bytes| (sidecar.to_string_lossy().into_owned(), bytes))
+            })
+            .collect()
+    }
+
+    fn make_newer_database(path: &Path, journal_mode: &str) {
+        let connection = Connection::open(path).unwrap();
+        let mode: String = connection
+            .query_row(&format!("PRAGMA journal_mode={journal_mode}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), journal_mode.to_ascii_lowercase());
+        connection
+            .execute_batch(
+                "CREATE TABLE marker(value TEXT); INSERT INTO marker VALUES('leave unchanged');",
+            )
+            .unwrap();
+        connection
+            .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        drop(connection);
+    }
+
+    #[tokio::test]
+    async fn newer_schema_refusal_keeps_rollback_journal_and_wal_files_unchanged() {
+        for mode in ["DELETE", "WAL"] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join(format!("future-{mode}.sqlite3"));
+            make_newer_database(&path, mode);
+            let before = fs::read(&path).unwrap();
+            let sidecars_before = sqlite_sidecars(&path);
+            let error = Store::open(&path).await.unwrap_err();
+            assert_eq!(
+                error.0,
+                "Conversation database is newer than this EggUI version."
+            );
+            assert_eq!(fs::read(&path).unwrap(), before, "{mode} main file bytes");
+            assert_eq!(sqlite_sidecars(&path), sidecars_before, "{mode} sidecars");
+        }
+    }
+
+    #[tokio::test]
+    async fn newer_schema_in_uncheckpointed_wal_is_refused_without_side_effects() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("future-active-wal.sqlite3");
+        let writer = Connection::open(&path).unwrap();
+        let mode: String = writer
+            .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        writer
+            .execute_batch(
+                "CREATE TABLE marker(value TEXT); INSERT INTO marker VALUES('leave unchanged');",
+            )
+            .unwrap();
+        writer
+            .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        let before = fs::read(&path).unwrap();
+        let sidecars_before = sqlite_sidecars(&path);
+        assert!(
+            sidecars_before
+                .iter()
+                .any(|(name, _)| name.ends_with("-wal"))
+        );
+
+        let error = preflight_schema(&path).unwrap_err();
+        assert_eq!(
+            error.0,
+            "Conversation database is newer than this EggUI version."
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(sqlite_sidecars(&path), sidecars_before);
+
+        let error = Store::open(&path).await.unwrap_err();
+        assert_eq!(
+            error.0,
+            "Conversation database is newer than this EggUI version."
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(sqlite_sidecars(&path), sidecars_before);
+        drop(writer);
+    }
+
+    #[tokio::test]
+    async fn corrupt_database_refusal_does_not_modify_file_or_create_sidecars() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("corrupt.sqlite3");
+        let bytes = b"not a SQLite database";
+        fs::write(&path, bytes).unwrap();
+        assert!(Store::open(&path).await.is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(sqlite_sidecars(&path).is_empty());
+    }
+
+    #[tokio::test]
+    async fn operational_connections_have_explicit_pragmas_and_scalar_function() {
+        let (_directory, store) = new_store().await;
+        assert_eq!(store.test_pragma_values().await.unwrap(), (2, 5_000, 1, 1));
+        let scalar: String =
+            store
+                .call(|connection| {
+                    Ok(connection.query_row(
+                        "SELECT strip_widget_fences('plain text')",
+                        [],
+                        |row| row.get(0),
+                    )?)
+                })
+                .await
+                .unwrap();
+        assert_eq!(scalar, "plain text");
+        let journal_mode: String = store
+            .call(|connection| {
+                Ok(connection.pragma_query_value(None, "journal_mode", |row| row.get(0))?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+    }
+
+    #[tokio::test]
+    async fn store_connection_cache_is_reused_and_bounded_under_concurrency() {
+        let (_directory, store) = new_store().await;
+        let opens_before = store.inner.pool.opens();
+        for _ in 0..40 {
+            let value: i64 = store
+                .call(|connection| Ok(connection.query_row("SELECT 1", [], |row| row.get(0))?))
+                .await
+                .unwrap();
+            assert_eq!(value, 1);
+        }
+        assert_eq!(
+            store.inner.pool.opens(),
+            opens_before,
+            "sequential operations must reuse the opened pool"
+        );
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let store = store.clone();
+            tasks.spawn(async move {
+                store
+                    .call(|connection| {
+                        let value: i64 = connection.query_row("SELECT 1", [], |row| row.get(0))?;
+                        std::thread::sleep(Duration::from_millis(20));
+                        Ok(value)
+                    })
+                    .await
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            assert_eq!(result.unwrap().unwrap(), 1);
+        }
+        let opened = store.inner.pool.opens();
+        assert_eq!(
+            opened, opens_before,
+            "concurrent operations must stay within the bounded pool"
+        );
+        assert!(
+            (1..=pool::MAX_POOL_SIZE).contains(&store.pool_size()),
+            "pool size {}",
+            store.pool_size()
+        );
+    }
+
+    #[tokio::test]
+    async fn store_discards_error_and_open_transaction_connections() {
+        let (_directory, store) = new_store().await;
+        let size = store.pool_size();
+        assert!((1..=pool::MAX_POOL_SIZE).contains(&size));
+        let opens_before = store.inner.pool.opens();
+        for _ in 0..size {
+            assert!(
+                store
+                    .call::<(), _>(|_| Err(StoreError("injected operation failure".into())))
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            store.inner.pool.opens(),
+            opens_before,
+            "a failed operation must discard its connection without reopening it immediately"
+        );
+        for _ in 0..size {
+            store
+                .call(|connection| {
+                    connection.execute_batch("BEGIN")?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store.inner.pool.opens(),
+            opens_before + size as u64,
+            "an open transaction must be rolled back and its connection discarded"
+        );
+        for _ in 0..size {
+            let value: i64 = store
+                .call(|connection| Ok(connection.query_row("SELECT 1", [], |row| row.get(0))?))
+                .await
+                .unwrap();
+            assert_eq!(value, 1);
+        }
+        assert_eq!(
+            store.inner.pool.opens(),
+            opens_before + 2 * size as u64,
+            "every discarded slot reopens exactly once on its next use"
+        );
+        assert_eq!(store.pool_size(), size);
+    }
+
+    fn store_with_path(path: &Path) -> Store {
+        let placeholder = Connection::open_in_memory().unwrap();
+        Store {
+            inner: Arc::new(StoreInner {
+                path: path.to_path_buf(),
+                pool: pool::ConnectionPool::in_memory(placeholder),
+                coding_workspace_quota: Mutex::new(None),
+                metrics: eggui_core::metrics::global(),
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn store_ping_is_read_only_and_reports_healthy_missing_and_corrupt_files() {
+        let (_directory, healthy) = new_store().await;
+        healthy.ping().await.unwrap();
+        let memory = Store::open(":memory:").await.unwrap();
+        memory.ping().await.unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing.sqlite3");
+        let missing_store = store_with_path(&missing);
+        assert!(missing_store.ping().await.is_err());
+        assert!(!missing.exists());
+
+        let corrupt = directory.path().join("corrupt.sqlite3");
+        fs::write(&corrupt, b"not sqlite").unwrap();
+        let corrupt_store = store_with_path(&corrupt);
+        assert!(corrupt_store.ping().await.is_err());
+        assert_eq!(fs::read(corrupt).unwrap(), b"not sqlite");
+    }
+
+    #[test]
+    fn failed_migration_rolls_back_schema_and_data_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("failed-migration.sqlite3");
+        Connection::open(&path).unwrap();
+        FAIL_MIGRATION_AFTER_FIRST_STEP.store(true, std::sync::atomic::Ordering::Relaxed);
+        let error = initialize(&path).unwrap_err();
+        assert_eq!(error.0, "Injected migration failure.");
+        let connection =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        let has_conversations: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversations')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 0);
+        assert!(!has_conversations);
+    }
+
+    #[tokio::test]
+    async fn in_memory_store_keeps_its_database_between_calls() {
+        let store = Store::open(":memory:").await.unwrap();
+        let conversation = store.create_conversation().await.unwrap();
+        assert!(
+            store
+                .get_conversation(conversation.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     fn event(run_id: &str, sequence: u64, event: GenerationEventKind) -> GenerationEvent {
@@ -31832,6 +32551,7 @@ mod tests {
                     now,
                     MemoryWeights::default(),
                     MEMORY_UNUSED_RETENTION_DAYS,
+                    true,
                 )
                 .await
                 .unwrap();
@@ -38520,6 +39240,7 @@ mod tests {
         let original = store.create_bot(Some("Legacy".into())).await.unwrap();
         store
             .call(|connection| {
+                crate::remove_merged_migration_objects(connection)?;
                 connection.execute_batch(
                     "ALTER TABLE bots DROP COLUMN wake_consecutive_failures;
                      ALTER TABLE bots DROP COLUMN wake_paused_until_ms;
@@ -38581,6 +39302,7 @@ mod tests {
         // A schema-60 database has the canonical episodes and no index.
         store
             .call(|connection| {
+                crate::remove_merged_migration_objects(connection)?;
                 connection.execute_batch(
                     "DROP TRIGGER memory_episodes_fts_insert;
                      DROP TRIGGER memory_episodes_fts_update;
@@ -42848,6 +43570,7 @@ mod page_event_migration_tests {
                         params![id, bot_id, state],
                     )?;
                 }
+                crate::remove_merged_migration_objects(connection)?;
                 connection.execute_batch(
                     "DROP TABLE page_watches;
                      DROP TABLE page_events;
@@ -42936,7 +43659,7 @@ mod page_event_migration_tests {
         );
         assert_eq!(trigger_checks, (true, true));
         assert_eq!(violations, 0);
-        assert_eq!(version, 71);
+        assert_eq!(version, SCHEMA_VERSION);
     }
 }
 
@@ -42997,6 +43720,7 @@ mod page_order_tests {
                     )?;
                 }
                 // Reconstruct the schema-69 shape; position is the sole M010 column.
+                crate::remove_merged_migration_objects(connection)?;
                 connection.execute_batch(
                     "ALTER TABLE pages DROP COLUMN position;
                      DROP TABLE page_events;

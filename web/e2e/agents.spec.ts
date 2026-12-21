@@ -75,7 +75,7 @@ test('three-level agent tree is keyboard accessible, releases paused slots, and 
   expect(conversations.some(conversation => conversation.id === lead.conversation_id)).toBe(false);
 
   await page.goto('/#/agents');
-  await expect(page.getByRole('heading', { name: 'Agents', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Agents', exact: true, level: 1 })).toBeVisible();
   // The hierarchy lives under the Agents tab of the console.
   await page.getByRole('tab', { name: 'Agents' }).click();
   await expect(page.locator('.agent-card')).toHaveCount(3);

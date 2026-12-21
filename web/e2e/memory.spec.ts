@@ -107,7 +107,7 @@ test('scoped memory can be taught, used, edited, and deleted', async ({ page, re
   expect(projectMemory.status()).toBe(201);
 
   await gotoSettings(page, 'memory');
-  await expect(page.getByRole('heading', { name: 'Memory', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Memory', exact: true, level: 2 })).toBeVisible();
   const addMemory = page.getByRole('button', { name: 'Add memory' }).first();
   await addMemory.focus();
   await page.keyboard.press('Enter');
@@ -196,7 +196,7 @@ test('memory settings survive a mobile viewport and expose project policy', asyn
   })).json() as { id: string; name: string };
   await page.setViewportSize({ width: 390, height: 844 });
   await gotoSettings(page, 'memory');
-  await expect(page.getByRole('heading', { name: 'Memory', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Memory', exact: true, level: 2 })).toBeVisible();
   const row = page.locator('.memory-project-item').filter({ hasText: folder.name });
   await expect(row).toBeVisible();
   await expect(row.getByLabel(`Memory mode for ${folder.name}`)).toBeVisible();

@@ -151,7 +151,7 @@
 </script>
 
 <section class="card settings-section" aria-labelledby="memory-title">
-  <h2 id="memory-title">Memory</h2>
+  <h2 tabindex="-1" id="memory-title">Memory</h2>
   <p>
     Memories are reference notes EggUI keeps to improve continuity across chats. You can add items manually.
     {#if app.memoryEnabled && app.memoryAutoCapture}

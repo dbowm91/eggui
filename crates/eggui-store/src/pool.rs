@@ -87,6 +87,9 @@ pub struct ConnectionPool {
     /// not grow with the number of operations; the process-wide counter is
     /// shared by every account and cannot answer that question.
     opens: AtomicU64,
+    /// An in-memory database lives in its one connection; reopening the slot
+    /// would silently create a new, empty database instead of the same one.
+    in_memory: bool,
 }
 
 fn lock_slot(slot: &Mutex<Option<Connection>>) -> std::sync::MutexGuard<'_, Option<Connection>> {
@@ -109,7 +112,19 @@ impl ConnectionPool {
             slots,
             next: AtomicUsize::new(0),
             opens: AtomicU64::new(size as u64),
+            in_memory: false,
         })
+    }
+
+    /// A pool holding the single connection of an in-memory database.
+    pub fn in_memory(connection: Connection) -> Self {
+        Self {
+            path: PathBuf::from(":memory:"),
+            slots: vec![Mutex::new(Some(connection))],
+            next: AtomicUsize::new(0),
+            opens: AtomicU64::new(1),
+            in_memory: true,
+        }
     }
 
     pub fn size(&self) -> usize {
@@ -151,6 +166,12 @@ impl ConnectionPool {
             }
         };
         if guard.is_none() {
+            if self.in_memory {
+                metrics.store_pool_inflight.dec();
+                return Err(StoreError(
+                    "The in-memory store connection is unavailable.".into(),
+                ));
+            }
             match open_connection(&self.path) {
                 Ok(fresh) => {
                     *guard = Some(fresh);
@@ -168,16 +189,23 @@ impl ConnectionPool {
             return Err(StoreError("The store pool has no connection.".into()));
         };
         let result = operation(connection);
-        if result.is_err() && !schema_readable(connection) {
-            match open_connection(&self.path) {
-                Ok(fresh) => {
-                    *guard = Some(fresh);
-                    metrics.store_conn_opens_total.inc();
-                }
-                Err(_) => {
-                    *guard = None;
-                }
+        // A failed operation or a leaked transaction is not reused. A file
+        // connection is dropped and reopened on its next use; an in-memory
+        // connection is kept only when its transaction was rolled back and it
+        // can still read the schema, because reopening would lose the data.
+        let transaction_was_open = !connection.is_autocommit();
+        let rollback_ok = if transaction_was_open {
+            connection.execute_batch("ROLLBACK").is_ok()
+        } else {
+            true
+        };
+        let healthy = rollback_ok && connection.is_autocommit() && schema_readable(connection);
+        if self.in_memory {
+            if !healthy {
+                *guard = None;
             }
+        } else if result.is_err() || transaction_was_open || !healthy {
+            *guard = None;
         }
         metrics.store_pool_inflight.dec();
         result
@@ -204,6 +232,12 @@ impl ConnectionPool {
         }
         metrics.store_pool_inflight.inc();
         if guards.first().is_some_and(|guard| guard.is_none()) {
+            if self.in_memory {
+                metrics.store_pool_inflight.dec();
+                return Err(StoreError(
+                    "The in-memory store connection is unavailable.".into(),
+                ));
+            }
             match open_connection(&self.path) {
                 Ok(fresh) => {
                     if let Some(first) = guards.first_mut() {

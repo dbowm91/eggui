@@ -14,8 +14,9 @@
 //! [`WorkspacePaths`]: super::workspace::WorkspacePaths
 
 use std::{
+    ffi::CString,
     io::{Read as _, Seek as _, SeekFrom},
-    path::{Component, Path, PathBuf},
+    path::{Component, Path},
     time::Duration,
 };
 
@@ -24,7 +25,10 @@ use tokio::sync::watch;
 
 use super::{
     check_runner,
-    workspace::{PathError, WorkspaceEntry, WorkspacePaths, create_private_dir, list_directory},
+    workspace::{
+        PathError, WorkspaceEntry, WorkspacePaths, append_file_at, create_file_at,
+        entry_metadata_at, link_entry_at, list_directory_fd, rename_entry_at, unlink_entry_at,
+    },
 };
 use crate::AppState;
 
@@ -375,17 +379,15 @@ pub(crate) fn list_tree(
     depth: u8,
 ) -> Result<(Vec<serde_json::Value>, bool), WorkspaceToolError> {
     let depth = depth.clamp(1, MAX_LIST_DEPTH);
-    let directory = guard.resolve(relative).map_err(path_error)?;
-    let metadata =
-        std::fs::symlink_metadata(&directory).map_err(|_| WorkspaceToolError::NotFound)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(WorkspaceToolError::NotFound);
-    }
+    let root = normalize_relative(relative);
     let mut entries = Vec::new();
     let mut truncated = false;
-    let mut stack = vec![(directory, normalize_relative(relative), 1u8)];
-    while let Some((path, prefix, level)) = stack.pop() {
-        let (children, capped) = list_directory(&path)
+    let mut stack = vec![(root, 1u8)];
+    while let Some((directory_relative, level)) = stack.pop() {
+        let directory = guard
+            .open_directory(&directory_relative)
+            .map_err(path_error)?;
+        let (children, capped) = list_directory_fd(&directory)
             .map_err(|_| WorkspaceToolError::Failed("The workspace could not be listed.".into()))?;
         truncated |= capped;
         let mut directories = Vec::new();
@@ -394,10 +396,10 @@ pub(crate) fn list_tree(
                 truncated = true;
                 break;
             }
-            let joined = join_relative(&prefix, &entry.name);
+            let joined = join_relative(&directory_relative, &entry.name);
             entries.push(entry_value(&joined, &entry));
             if entry.kind == "dir" && level < depth {
-                directories.push((path.join(&entry.name), joined, level.saturating_add(1)));
+                directories.push((joined, level.saturating_add(1)));
             }
         }
         // Depth-first in name order: the stack is drained last-in-first-out.
@@ -460,11 +462,16 @@ pub(crate) fn read_file(
     offset: u64,
     limit: usize,
 ) -> Result<FileRead, WorkspaceToolError> {
-    let path = readable_file(guard, relative)?;
-    let total = std::fs::metadata(&path)
-        .map(|metadata| metadata.len())
-        .map_err(|_| WorkspaceToolError::NotFound)?;
-    let mut file = std::fs::File::open(&path).map_err(|_| WorkspaceToolError::NotFound)?;
+    if relative.trim().is_empty() {
+        return Err(WorkspaceToolError::Argument(
+            "`path` is required.".to_owned(),
+        ));
+    }
+    let mut file = guard.open_file(relative).map_err(path_error)?;
+    let total = file
+        .metadata()
+        .map_err(|_| WorkspaceToolError::NotFound)?
+        .len();
     let mut prefix = vec![0u8; BINARY_SNIFF_BYTES];
     let mut read = 0usize;
     while read < prefix.len() {
@@ -507,20 +514,6 @@ pub(crate) fn read_file(
     })
 }
 
-fn readable_file(guard: &WorkspacePaths, relative: &str) -> Result<PathBuf, WorkspaceToolError> {
-    if relative.trim().is_empty() {
-        return Err(WorkspaceToolError::Argument(
-            "`path` is required.".to_owned(),
-        ));
-    }
-    let path = guard.resolve_existing(relative).map_err(path_error)?;
-    let metadata = std::fs::symlink_metadata(&path).map_err(|_| WorkspaceToolError::NotFound)?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(WorkspaceToolError::NotFound);
-    }
-    Ok(path)
-}
-
 // ---- write / edit ---------------------------------------------------------
 
 /// Write one file. `create` and `overwrite` commit through a temp file in the
@@ -536,23 +529,44 @@ pub(crate) fn write_file(
             "`path` is required.".to_owned(),
         ));
     }
-    let target = writable_target(guard, relative, mode)?;
-    let existed = std::fs::symlink_metadata(&target).is_ok();
+    guard
+        .create_parent_directories(relative)
+        .map_err(path_error)?;
+    let (parent, name) = guard.open_parent(relative).map_err(path_error)?;
+    let metadata = entry_metadata_at(&parent, &name)
+        .map_err(|_| WorkspaceToolError::Failed("That file could not be written.".to_owned()))?;
+    if let Some(metadata) = metadata {
+        if metadata.is_symlink {
+            return Err(WorkspaceToolError::InvalidPath(
+                "That path is a symbolic link, so it cannot be written.".to_owned(),
+            ));
+        }
+        if metadata.is_dir {
+            return Err(WorkspaceToolError::InvalidPath(
+                "That path is a directory.".to_owned(),
+            ));
+        }
+        if !metadata.is_file {
+            return Err(WorkspaceToolError::NotFound);
+        }
+    }
+    let existed = metadata.is_some();
     match mode {
+        WriteMode::Create if existed => return Err(WorkspaceToolError::Exists),
         WriteMode::Append if existed => {
             use std::io::Write as _;
-            let mut options = std::fs::OpenOptions::new();
-            options.append(true);
-            let mut file = options.open(&target).map_err(|_| {
+            let mut file = append_file_at(&parent, &name).map_err(|_| {
                 WorkspaceToolError::Failed("That file could not be written.".to_owned())
             })?;
-            if file.write_all(content).is_err() || file.sync_all().is_err() {
-                return Err(WorkspaceToolError::Failed(
-                    "That file could not be written.".to_owned(),
-                ));
-            }
+            file.write_all(content).map_err(|_| {
+                WorkspaceToolError::Failed("That file could not be written.".to_owned())
+            })?;
+            file.sync_all().map_err(|_| {
+                WorkspaceToolError::Failed("That file could not be written.".to_owned())
+            })?;
         }
-        _ => write_atomic(&target, content)?,
+        WriteMode::Create | WriteMode::Append => write_atomic_at(&parent, &name, content, true)?,
+        WriteMode::Overwrite => write_atomic_at(&parent, &name, content, false)?,
     }
     Ok(FileWrite {
         bytes_written: content.len() as u64,
@@ -572,11 +586,11 @@ pub(crate) fn edit_file(
     replace_all: bool,
     max_bytes: usize,
 ) -> Result<FileEdit, WorkspaceToolError> {
-    let target = readable_file(guard, relative)?;
-    let bytes = std::fs::read(&target).map_err(|_| WorkspaceToolError::NotFound)?;
+    let bytes = read_editable_bytes(guard, relative)?;
     let (_before, after, matches) = edit_contents(&bytes, old, new, replace_all, max_bytes)?;
     let after_bytes = after.as_bytes();
-    write_atomic(&target, after_bytes)?;
+    let (parent, name) = guard.open_parent(relative).map_err(path_error)?;
+    write_atomic_at(&parent, &name, after_bytes, false)?;
     Ok(FileEdit {
         replacements: matches,
         before_sha256: sha256_hex(&bytes),
@@ -628,6 +642,34 @@ fn edit_contents(
     Ok((before, after, matches))
 }
 
+/// Read a bounded, regular workspace file through the pinned root descriptor.
+fn read_editable_bytes(
+    guard: &WorkspacePaths,
+    relative: &str,
+) -> Result<Vec<u8>, WorkspaceToolError> {
+    if relative.trim().is_empty() {
+        return Err(WorkspaceToolError::Argument(
+            "`path` is required.".to_owned(),
+        ));
+    }
+    let file = guard.open_file(relative).map_err(path_error)?;
+    let total = file
+        .metadata()
+        .map_err(|_| WorkspaceToolError::NotFound)?
+        .len();
+    if total > MAX_EDIT_FILE_BYTES {
+        return Err(WorkspaceToolError::TooLarge);
+    }
+    let mut bytes = Vec::with_capacity(total as usize);
+    file.take(MAX_EDIT_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| WorkspaceToolError::NotFound)?;
+    if bytes.len() as u64 > MAX_EDIT_FILE_BYTES {
+        return Err(WorkspaceToolError::TooLarge);
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn preview_edit_sizes(
     guard: &WorkspacePaths,
     relative: &str,
@@ -636,8 +678,7 @@ pub(crate) fn preview_edit_sizes(
     replace_all: bool,
     max_bytes: usize,
 ) -> Result<(u64, u64), WorkspaceToolError> {
-    let target = readable_file(guard, relative)?;
-    let bytes = std::fs::read(&target).map_err(|_| WorkspaceToolError::NotFound)?;
+    let bytes = read_editable_bytes(guard, relative)?;
     let (_, after, _) = edit_contents(&bytes, old, new, replace_all, max_bytes)?;
     Ok((bytes.len() as u64, after.len() as u64))
 }
@@ -652,154 +693,69 @@ pub(crate) fn existing_write_file_size(
             "`path` is required.".to_owned(),
         ));
     }
-    let target = match guard.resolve(relative) {
-        Ok(path) => path,
+    let (parent, name) = match guard.open_parent(relative) {
+        Ok(opened) => opened,
         Err(PathError::NotFound) => return Ok(None),
         Err(error) => return Err(path_error(error)),
     };
-    if target == guard.root() {
-        return Err(WorkspaceToolError::InvalidPath(
-            "A workspace path must stay inside the workspace.".to_owned(),
-        ));
-    }
-    let metadata = match std::fs::symlink_metadata(&target) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+    let metadata = match entry_metadata_at(&parent, &name) {
+        Ok(Some(metadata)) => metadata,
+        Ok(None) => return Ok(None),
         Err(_) => {
             return Err(WorkspaceToolError::Failed(
                 "That file could not be inspected.".to_owned(),
             ));
         }
     };
-    if metadata.file_type().is_symlink() {
+    if metadata.is_symlink {
         return Err(WorkspaceToolError::InvalidPath(
             "That path is a symbolic link, so it cannot be written.".to_owned(),
         ));
     }
-    if metadata.is_dir() {
+    if metadata.is_dir {
         return Err(WorkspaceToolError::InvalidPath(
             "That path is a directory.".to_owned(),
         ));
     }
+    if !metadata.is_file {
+        return Err(WorkspaceToolError::NotFound);
+    }
     if mode == WriteMode::Create {
         return Err(WorkspaceToolError::Exists);
     }
-    Ok(Some(metadata.len()))
+    Ok(Some(metadata.len))
 }
 
-/// Resolve a write target: refuse a symlinked final component, create missing
-/// parent directories only inside the root, and honour `mode`.
-fn writable_target(
-    guard: &WorkspacePaths,
-    relative: &str,
-    mode: WriteMode,
-) -> Result<PathBuf, WorkspaceToolError> {
-    let target = match guard.resolve(relative) {
-        Ok(path) => path,
-        Err(PathError::NotFound) => {
-            ensure_parent_dirs(guard, relative)?;
-            guard.resolve(relative).map_err(path_error)?
-        }
-        Err(error) => return Err(path_error(error)),
-    };
-    if target == guard.root() {
-        return Err(WorkspaceToolError::InvalidPath(
-            "A workspace path must stay inside the workspace.".to_owned(),
-        ));
-    }
-    if let Ok(metadata) = std::fs::symlink_metadata(&target) {
-        if metadata.file_type().is_symlink() {
-            return Err(WorkspaceToolError::InvalidPath(
-                "That path is a symbolic link, so it cannot be written.".to_owned(),
-            ));
-        }
-        if metadata.is_dir() {
-            return Err(WorkspaceToolError::InvalidPath(
-                "That path is a directory.".to_owned(),
-            ));
-        }
-        if mode == WriteMode::Create {
-            return Err(WorkspaceToolError::Exists);
-        }
-    }
-    Ok(target)
-}
-
-/// Create each missing directory of `relative`'s parent, refusing a symlink or
-/// a non-directory in the path. Every directory is created `0700`.
-fn ensure_parent_dirs(guard: &WorkspacePaths, relative: &str) -> Result<(), WorkspaceToolError> {
-    let mut current = guard.root().to_path_buf();
-    let names: Vec<String> = Path::new(relative)
-        .components()
-        .filter_map(|component| match component {
-            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect();
-    if names.len() > 64 {
-        return Err(WorkspaceToolError::InvalidPath(
-            "That workspace path is too deep.".to_owned(),
-        ));
-    }
-    for name in names.iter().take(names.len().saturating_sub(1)) {
-        current.push(name);
-        match std::fs::symlink_metadata(&current) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() {
-                    return Err(WorkspaceToolError::InvalidPath(
-                        "A workspace path may not pass through a symbolic link.".to_owned(),
-                    ));
-                }
-                if !metadata.is_dir() {
-                    return Err(WorkspaceToolError::NotFound);
-                }
-                let canonical = std::fs::canonicalize(&current).map_err(|_| {
-                    WorkspaceToolError::InvalidPath(
-                        "A workspace path must stay inside the workspace.".to_owned(),
-                    )
-                })?;
-                if !super::workspace::path_is_within(guard.root(), &canonical) {
-                    return Err(WorkspaceToolError::InvalidPath(
-                        "A workspace path must stay inside the workspace.".to_owned(),
-                    ));
-                }
-            }
-            Err(_) => {
-                create_private_dir(&current).map_err(|_| {
-                    WorkspaceToolError::Failed("A workspace directory could not be created.".into())
-                })?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Write through `.<name>.eggui-tmp` in the same directory, fsync, then rename.
-fn write_atomic(target: &Path, content: &[u8]) -> Result<(), WorkspaceToolError> {
+/// Write through a private temporary file in the opened parent, fsync it, then
+/// link (create-only) or rename (overwrite) without resolving a host path.
+fn write_atomic_at(
+    parent: &std::fs::File,
+    target: &std::ffi::CStr,
+    content: &[u8],
+    no_replace: bool,
+) -> Result<(), WorkspaceToolError> {
     use std::io::Write as _;
-    let parent = target.parent().ok_or_else(|| {
-        WorkspaceToolError::InvalidPath("That workspace path is not valid.".to_owned())
-    })?;
-    let name = target
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".to_owned());
-    let temporary = parent.join(format!(".{name}.eggui-tmp-{}", uuid::Uuid::new_v4()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
+    let temporary = CString::new(format!(".eggui-tmp-{}", uuid::Uuid::new_v4()))
+        .expect("a generated temporary name has no NUL");
     let result = (|| {
-        let mut file = options.open(&temporary)?;
+        let mut file = create_file_at(parent, &temporary)?;
         file.write_all(content)?;
         file.sync_all()?;
-        std::fs::rename(&temporary, target)
+        drop(file);
+        if no_replace {
+            link_entry_at(parent, &temporary, target)?;
+            unlink_entry_at(parent, &temporary, false)?;
+        } else {
+            rename_entry_at(parent, &temporary, target)?;
+        }
+        let _ = parent.sync_all();
+        Ok::<_, std::io::Error>(())
     })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+    if let Err(error) = result {
+        let _ = unlink_entry_at(parent, &temporary, false);
+        if no_replace && error.kind() == std::io::ErrorKind::AlreadyExists {
+            return Err(WorkspaceToolError::Exists);
+        }
         return Err(WorkspaceToolError::Failed(
             "That file could not be written.".to_owned(),
         ));
@@ -847,27 +803,26 @@ pub(crate) fn search_files(
     };
     let mut excerpt_bytes = 0usize;
     let mut exhausted = false;
-    let mut stack = vec![guard.root().to_path_buf()];
-    while let Some(directory) = stack.pop() {
+    let mut stack = vec![String::new()];
+    while let Some(directory_relative) = stack.pop() {
         if exhausted || search.files_scanned >= MAX_SEARCH_FILES {
             search.truncated = true;
             break;
         }
-        let Ok((entries, capped)) = list_directory(&directory) else {
+        let Ok(directory) = guard.open_directory(&directory_relative) else {
+            continue;
+        };
+        let Ok((entries, capped)) = list_directory_fd(&directory) else {
             continue;
         };
         search.truncated |= capped;
         let mut directories = Vec::new();
         for entry in entries {
-            let full = directory.join(&entry.name);
-            let relative = full
-                .strip_prefix(guard.root())
-                .map(|path| normalize_relative(&path.to_string_lossy()))
-                .unwrap_or_default();
+            let relative = join_relative(&directory_relative, &entry.name);
             match entry.kind {
                 "dir" => {
                     if entry.name != EXEC_MARKER_DIR {
-                        directories.push(full);
+                        directories.push(relative);
                     }
                 }
                 "symlink" => search.files_skipped += 1,
@@ -880,14 +835,28 @@ pub(crate) fn search_files(
                     if glob.is_some_and(|glob| !glob_matches(glob, &relative)) {
                         continue;
                     }
-                    if entry.bytes > MAX_SEARCH_FILE_BYTES {
-                        search.files_skipped += 1;
-                        continue;
-                    }
-                    let Ok(bytes) = std::fs::read(&full) else {
+                    let Ok(file) = guard.open_file(&relative) else {
                         search.files_skipped += 1;
                         continue;
                     };
+                    let Ok(metadata) = file.metadata() else {
+                        search.files_skipped += 1;
+                        continue;
+                    };
+                    if metadata.len() > MAX_SEARCH_FILE_BYTES {
+                        search.files_skipped += 1;
+                        continue;
+                    }
+                    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+                    if file
+                        .take(MAX_SEARCH_FILE_BYTES.saturating_add(1))
+                        .read_to_end(&mut bytes)
+                        .is_err()
+                        || bytes.len() as u64 > MAX_SEARCH_FILE_BYTES
+                    {
+                        search.files_skipped += 1;
+                        continue;
+                    }
                     if bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0) {
                         search.files_skipped += 1;
                         continue;
@@ -1208,17 +1177,8 @@ pub(crate) fn read_exec_output(
 
 /// `(bytes, present, truncated)` for one capture file.
 fn capture_file(guard: &WorkspacePaths, relative: &str, name: &str) -> (Vec<u8>, bool, bool) {
-    let path = format!("{relative}/{name}");
-    let Ok(path) = guard.resolve_existing(&path) else {
-        return (Vec::new(), false, false);
-    };
-    let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-        return (Vec::new(), false, false);
-    };
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return (Vec::new(), false, false);
-    }
-    let Ok(file) = std::fs::File::open(&path) else {
+    let path = join_relative(relative, name);
+    let Ok(file) = guard.open_file(&path) else {
         return (Vec::new(), false, false);
     };
     let limit = MAX_OUTPUT_BYTES.saturating_add(1);
@@ -1621,4 +1581,85 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     format!("{:x}", hasher.finalize())
+}
+
+#[cfg(all(test, unix))]
+mod fd_security_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn fixture() -> (tempfile::TempDir, std::path::PathBuf, WorkspacePaths) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let guard = WorkspacePaths::new(root.clone()).unwrap();
+        (temp, root, guard)
+    }
+
+    #[test]
+    fn final_symlinks_are_refused_for_read_write_edit_and_capture_but_list_delete_safely() {
+        let (_temp, root, guard) = fixture();
+        let outside = root.parent().unwrap().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret"), b"outside secret").unwrap();
+        symlink(outside.join("secret"), root.join("link")).unwrap();
+        std::fs::create_dir(root.join("run")).unwrap();
+        symlink(outside.join("secret"), root.join("run/stdout")).unwrap();
+
+        assert!(read_file(&guard, "link", 0, 100).is_err());
+        assert!(write_file(&guard, "link", b"overwrite", WriteMode::Overwrite).is_err());
+        assert!(edit_file(&guard, "link", "secret", "changed", false, 100).is_err());
+        let (captured, present, _) = capture_file(&guard, "run", "stdout");
+        assert!(captured.is_empty());
+        assert!(!present);
+
+        let (entries, truncated) = list_tree(&guard, "", 1).unwrap();
+        assert!(!truncated);
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["path"] == "link" && entry["kind"] == "symlink")
+        );
+        assert!(guard.remove_entry("link").is_ok());
+        assert!(outside.join("secret").exists());
+    }
+
+    #[test]
+    fn replaced_components_cannot_redirect_file_tools_or_capture_outside_the_root() {
+        let (_temp, root, guard) = fixture();
+        let outside = root.parent().unwrap().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"outside-only").unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/file.txt"), b"inside-only").unwrap();
+        let (pinned_parent, leaf) = guard.open_parent("sub/file.txt").unwrap();
+
+        std::fs::rename(root.join("sub"), root.join("held")).unwrap();
+        symlink(&outside, root.join("sub")).unwrap();
+
+        assert!(read_file(&guard, "sub/file.txt", 0, 100).is_err());
+        assert!(write_file(&guard, "sub/file.txt", b"replacement", WriteMode::Overwrite).is_err());
+        assert!(edit_file(&guard, "sub/file.txt", "inside", "changed", false, 100).is_err());
+        assert!(guard.remove_entry("sub/file.txt").is_err());
+        assert!(list_tree(&guard, "sub", 1).is_err());
+        let (captured, present, _) = capture_file(&guard, "sub", "secret.txt");
+        assert!(captured.is_empty());
+        assert!(!present);
+        let search = search_files(&guard, "outside-only", true, None, 10).unwrap();
+        assert!(search.matches.is_empty());
+
+        let mut pinned = super::super::workspace::open_file_at(&pinned_parent, &leaf).unwrap();
+        let mut bytes = Vec::new();
+        pinned.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"inside-only");
+        write_atomic_at(&pinned_parent, &leaf, b"still-rooted", false).unwrap();
+        assert_eq!(
+            std::fs::read(root.join("held/file.txt")).unwrap(),
+            b"still-rooted"
+        );
+        assert_eq!(
+            std::fs::read(outside.join("secret.txt")).unwrap(),
+            b"outside-only"
+        );
+    }
 }

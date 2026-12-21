@@ -36,6 +36,8 @@ use tokio::{
     sync::{Mutex, mpsc, oneshot, watch},
 };
 
+use crate::locks::RecoverPoison as _;
+
 use super::{
     CODEGG_GUEST_COMMAND, CODEGG_GUEST_HOME, CODEGG_INPUT_DIR, CODING_DEADLINE_MS, CODING_IMAGE,
     CODING_MAX_WALL_MS, CodingImagePin, coding_call_budget_seconds,
@@ -71,6 +73,9 @@ pub const MAX_BRIEF_BYTES: usize = 8 * 1024;
 /// Activity rows per coding call, and the minimum spacing between them.
 pub const MAX_ACTIVITY_ROWS: u32 = 120;
 pub const ACTIVITY_INTERVAL: Duration = Duration::from_secs(1);
+/// Bounded capacity of the coding-progress channel. One slot stays reserved
+/// for the final label so a burst can never crowd it out.
+pub const PROGRESS_CHANNEL_CAPACITY: usize = 64;
 /// One label is a single bounded line.
 pub const MAX_ACTIVITY_LABEL_CHARS: usize = 240;
 
@@ -1632,7 +1637,7 @@ where
                         let projection = lock_std(&self.projection);
                         (projection.text.clone(), projection.truncated)
                     };
-                    progress.emit("CodeGG · finished");
+                    progress.emit_final("CodeGG · finished").await;
                     Ok(TurnReport {
                         stop_reason,
                         usage,
@@ -2005,60 +2010,132 @@ pub fn redact(text: &str, secrets: &[String]) -> String {
     out
 }
 
-/// A bounded progress sender. It drops at most one row per interval and at most
-/// 120 rows per call; a dropped row is harmless because activity is
-/// best-effort.
+/// A bounded progress sender. It sends at most one row per interval and at
+/// most 120 intermediate rows per call into a bounded channel; a label that
+/// repeats the last one is coalesced, and a full queue drops the update and
+/// counts it instead of growing memory. The final label bypasses the interval
+/// and awaits a reserved slot, so run completion is never lost.
 pub struct ProgressSink {
-    sender: mpsc::UnboundedSender<CodingProgress>,
+    sender: mpsc::Sender<CodingProgress>,
     last: StdMutex<Instant>,
     count: StdMutex<u32>,
+    last_label: StdMutex<String>,
+    dropped: AtomicU64,
+    coalesced: AtomicU64,
     interval: Duration,
 }
 
 impl ProgressSink {
-    pub fn new(sender: mpsc::UnboundedSender<CodingProgress>) -> Self {
+    pub fn new(sender: mpsc::Sender<CodingProgress>) -> Self {
         Self::with_interval(sender, ACTIVITY_INTERVAL)
     }
 
-    fn with_interval(sender: mpsc::UnboundedSender<CodingProgress>, interval: Duration) -> Self {
+    fn with_interval(sender: mpsc::Sender<CodingProgress>, interval: Duration) -> Self {
         Self {
             sender,
             // The first row is always emitted, as in M003.
             last: StdMutex::new(Instant::now() - interval),
             count: StdMutex::new(0),
+            last_label: StdMutex::new(String::new()),
+            dropped: AtomicU64::new(0),
+            coalesced: AtomicU64::new(0),
             interval,
         }
     }
 
     /// A sink whose rows go nowhere, for tests.
     pub fn silent() -> Self {
-        let (sender, _receiver) = mpsc::unbounded_channel();
+        let (sender, _receiver) = mpsc::channel(1);
         Self::new(sender)
     }
 
     /// A test-only sink that never throttles, so notification order can be
     /// asserted exactly.
     #[cfg(test)]
-    pub(crate) fn unthrottled(sender: mpsc::UnboundedSender<CodingProgress>) -> Self {
+    pub(crate) fn unthrottled(sender: mpsc::Sender<CodingProgress>) -> Self {
         Self::with_interval(sender, Duration::ZERO)
     }
 
     pub fn emit(&self, label: &str) {
-        let mut count = lock_std(&self.count);
-        if *count >= MAX_ACTIVITY_ROWS {
-            return;
-        }
-        let mut last = lock_std(&self.last);
-        if last.elapsed() < self.interval {
-            return;
-        }
         let label = sanitize_label(label);
         if label.is_empty() {
             return;
         }
-        *last = Instant::now();
-        *count += 1;
-        let _ = self.sender.send(CodingProgress { label });
+        let mut count = lock_std(&self.count);
+        if *count >= MAX_ACTIVITY_ROWS {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if *lock_std(&self.last_label) == label {
+            self.coalesced.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let mut last = lock_std(&self.last);
+        if last.elapsed() < self.interval {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        match self.sender.try_send(CodingProgress {
+            label: label.clone(),
+        }) {
+            Ok(()) => {
+                *last = Instant::now();
+                *lock_std(&self.last_label) = label;
+                *count += 1;
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+
+    /// Emits the turn's final progress label. It waits for the reserved slot
+    /// in the bounded channel, so the final activity state is preserved even
+    /// after a burst. A repeated label is not sent twice.
+    pub async fn emit_final(&self, label: &str) {
+        let label = sanitize_label(label);
+        if label.is_empty() {
+            return;
+        }
+        if *lock_std(&self.last_label) == label {
+            return;
+        }
+        if self
+            .sender
+            .send(CodingProgress {
+                label: label.clone(),
+            })
+            .await
+            .is_ok()
+        {
+            *lock_std(&self.last_label) = label;
+            *lock_std(&self.last) = Instant::now();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dropped_count(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn coalesced_count(&self) -> u64 {
+        self.coalesced.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for ProgressSink {
+    fn drop(&mut self) {
+        let dropped = self.dropped.load(Ordering::Relaxed);
+        let coalesced = self.coalesced.load(Ordering::Relaxed);
+        if dropped > 0 || coalesced > 0 {
+            tracing::debug!(
+                dropped,
+                coalesced,
+                "Coding progress updates were coalesced or dropped"
+            );
+        }
     }
 }
 
@@ -2079,9 +2156,7 @@ fn bounded(text: &str, limit: usize) -> String {
 }
 
 fn lock_std<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex.lock().recover("coding host state")
 }
 
 fn now_ms() -> i64 {

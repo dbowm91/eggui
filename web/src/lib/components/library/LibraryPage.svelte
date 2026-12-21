@@ -113,13 +113,14 @@
 </script>
 
 <div
-  class="page-container library-page"
+  class="page-scroll library-scroll"
   role="region"
   aria-label="Library"
   ondragover={handleDragOver}
   ondragleave={() => (dragging = false)}
   ondrop={handleDrop}
 >
+  <div class="page-container library-page">
   <header class="page-header library-header">
     <div>
       <p class="eyebrow"><Library class="icon-sm" aria-hidden="true" /> Saved files</p>
@@ -285,6 +286,7 @@
       <p>Drop files to save them to Library</p>
     </div>
   {/if}
+  </div>
 </div>
 
 {#if selected}

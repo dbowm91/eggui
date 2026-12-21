@@ -176,4 +176,4 @@ CREATE TRIGGER awareness_folder_delete AFTER DELETE ON folders BEGIN
   DELETE FROM memory_awareness_cursors WHERE scope_key='project:'||old.id;
   DELETE FROM memory_awareness_state WHERE scope_key='project:'||old.id;
 END;
-PRAGMA user_version=47;
+PRAGMA user_version=72;

@@ -10,11 +10,22 @@
 use calamine::{Data, Reader, Xlsx};
 use quick_xml::Reader as XmlReader;
 use quick_xml::events::Event;
-use std::io::{Cursor, Read};
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    io::{Cursor, Read, Write},
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::Path,
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
 use zip::ZipArchive;
+
+#[cfg(test)]
+use std::sync::Mutex;
 
 pub const EXTRACTOR_VERSION: i64 = eggui_store::ATTACHMENT_EXTRACTOR_VERSION;
 const MAX_INPUT_BYTES: usize = 25 * 1024 * 1024;
@@ -40,7 +51,8 @@ const MAX_TABLE_COLUMNS: usize = 64;
 const MAX_TABLE_ROWS: usize = 20_000;
 const MAX_JSON_DEPTH: usize = 32;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ExtractionState {
     Ready,
     TextUnavailable,
@@ -59,7 +71,7 @@ impl ExtractionState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExtractionChunk {
     pub page_start: Option<u32>,
     pub page_end: Option<u32>,
@@ -68,7 +80,7 @@ pub struct ExtractionChunk {
     pub char_count: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExtractionOutput {
     pub state: ExtractionState,
     pub page_count: i64,
@@ -109,19 +121,308 @@ pub fn is_extractable_kind(kind: &str) -> bool {
     matches!(kind, "pdf" | "text" | "docx" | "xlsx")
 }
 
-/// The single extraction entry point. Third-party parsers are untrusted: a
-/// panic is converted to a `failed` output with a stable code.
+/// The installed binary's private worker switch. The server main must call this before
+/// argument parsing; the switch is never included in public CLI help.
+const WORKER_ARGUMENT: &str = "--__eggui-extraction-worker";
+const MAX_WORKER_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(not(test))]
+const WORKER_TIMEOUT: Duration = Duration::from_secs(30);
+const WORKER_SELF_TIMEOUT: Duration = Duration::from_secs(28);
+const MAX_ACTIVE_EXTRACTION_CHILDREN: usize = 2;
+static ACTIVE_EXTRACTION_CHILDREN: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_EXTRACTION_LOCK: Mutex<()> = Mutex::new(());
+
+/// The single extraction entry point. In production the untrusted parsers run in a
+/// supervised child of this same binary. Unit tests keep the corpus in-process; the
+/// worker protocol and supervisor are tested directly below.
 pub fn extract(kind: &str, name: &str, bytes: &[u8], cancel: &AtomicBool) -> ExtractionOutput {
     if bytes.len() > MAX_INPUT_BYTES {
         return ExtractionOutput::failed("too_large");
     }
-    let kind = kind.to_owned();
-    let name = name.to_owned();
+    if cancelled(cancel) {
+        return ExtractionOutput::failed("cancelled");
+    }
+    #[cfg(test)]
+    {
+        extract_in_process(kind, name, bytes, cancel)
+    }
+    #[cfg(not(test))]
+    {
+        let _permit = match ExtractionChildPermit::acquire(cancel) {
+            Some(permit) => permit,
+            None => return ExtractionOutput::failed("cancelled"),
+        };
+        let payload = match encode_worker_input(kind, name, bytes) {
+            Some(payload) => payload,
+            None => return ExtractionOutput::failed("worker_input_invalid"),
+        };
+        let executable = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(_) => return ExtractionOutput::failed("worker_failed"),
+        };
+        let mut command = Command::new(executable);
+        command
+            .arg(WORKER_ARGUMENT)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        configure_worker_limits(&mut command);
+        match supervise_worker(command, &payload, cancel, WORKER_TIMEOUT) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| ExtractionOutput::failed("worker_output_invalid")),
+            Err(code) => ExtractionOutput::failed(code),
+        }
+    }
+}
+
+#[cfg(test)]
+fn extract_in_process(
+    kind: &str,
+    name: &str,
+    bytes: &[u8],
+    cancel: &AtomicBool,
+) -> ExtractionOutput {
     match catch_unwind(AssertUnwindSafe(|| {
-        extract_inner(&kind, &name, bytes, cancel)
+        extract_inner(kind, name, bytes, cancel)
     })) {
         Ok(output) => output,
         Err(_) => ExtractionOutput::failed("panic"),
+    }
+}
+
+struct ExtractionChildPermit;
+
+impl ExtractionChildPermit {
+    fn acquire(cancel: &AtomicBool) -> Option<Self> {
+        loop {
+            if cancelled(cancel) {
+                return None;
+            }
+            let active = ACTIVE_EXTRACTION_CHILDREN.load(Ordering::Acquire);
+            if active < MAX_ACTIVE_EXTRACTION_CHILDREN
+                && ACTIVE_EXTRACTION_CHILDREN
+                    .compare_exchange(active, active + 1, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                return Some(Self);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for ExtractionChildPermit {
+    fn drop(&mut self) {
+        ACTIVE_EXTRACTION_CHILDREN.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Called by main before standard CLI parsing. Returns false for every public invocation.
+pub(crate) fn maybe_run_worker_mode() -> bool {
+    let mut args = std::env::args_os();
+    let _program = args.next();
+    if args.next().as_deref() != Some(std::ffi::OsStr::new(WORKER_ARGUMENT)) {
+        return false;
+    }
+    if args.next().is_some() {
+        std::process::exit(2);
+    }
+    thread::spawn(|| {
+        thread::sleep(WORKER_SELF_TIMEOUT);
+        std::process::exit(124);
+    });
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let code = if run_worker_request(&mut stdin.lock(), &mut stdout.lock()).is_ok() {
+        0
+    } else {
+        1
+    };
+    std::process::exit(code);
+}
+
+/// Worker protocol: three little-endian u32 lengths, then UTF-8 kind/name and raw bytes.
+pub(crate) fn run_worker_request<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+) -> std::io::Result<()> {
+    let mut lengths = [0u8; 12];
+    reader.read_exact(&mut lengths)?;
+    let kind_len = u32::from_le_bytes(lengths[0..4].try_into().unwrap()) as usize;
+    let name_len = u32::from_le_bytes(lengths[4..8].try_into().unwrap()) as usize;
+    let input_len = u32::from_le_bytes(lengths[8..12].try_into().unwrap()) as usize;
+    let output = if kind_len > 32 || name_len > 1_024 || input_len > MAX_INPUT_BYTES {
+        ExtractionOutput::failed("worker_input_too_large")
+    } else {
+        let mut kind = vec![0; kind_len];
+        let mut name = vec![0; name_len];
+        let mut bytes = vec![0; input_len];
+        reader.read_exact(&mut kind)?;
+        reader.read_exact(&mut name)?;
+        reader.read_exact(&mut bytes)?;
+        let mut trailing = [0u8; 1];
+        if reader.read(&mut trailing)? != 0 {
+            ExtractionOutput::failed("worker_input_invalid")
+        } else {
+            let parsed = catch_unwind(AssertUnwindSafe(|| {
+                let kind = std::str::from_utf8(&kind).map_err(|_| ())?;
+                let name = std::str::from_utf8(&name).map_err(|_| ())?;
+                #[cfg(test)]
+                match kind {
+                    "test_panic" => panic!("extraction test fixture panic"),
+                    "test_hang" | "test_cancel" => loop {
+                        thread::sleep(Duration::from_secs(60));
+                    },
+                    _ => {}
+                }
+                Ok::<_, ()>(extract_inner(kind, name, &bytes, &AtomicBool::new(false)))
+            }));
+            match parsed {
+                Ok(Ok(output)) => output,
+                Ok(Err(())) => ExtractionOutput::failed("worker_input_invalid"),
+                Err(_) => ExtractionOutput::failed("panic"),
+            }
+        }
+    };
+    let encoded = serde_json::to_vec(&output).unwrap_or_default();
+    let encoded = if encoded.len() > MAX_WORKER_OUTPUT_BYTES {
+        serde_json::to_vec(&ExtractionOutput::failed("worker_output_too_large")).unwrap_or_default()
+    } else {
+        encoded
+    };
+    writer.write_all(&encoded)?;
+    writer.flush()
+}
+
+fn encode_worker_input(kind: &str, name: &str, bytes: &[u8]) -> Option<Vec<u8>> {
+    if kind.len() > 32 || name.len() > 1_024 || bytes.len() > MAX_INPUT_BYTES {
+        return None;
+    }
+    let mut payload = Vec::with_capacity(12 + kind.len() + name.len() + bytes.len());
+    payload.extend_from_slice(&(kind.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    payload.extend_from_slice(kind.as_bytes());
+    payload.extend_from_slice(name.as_bytes());
+    payload.extend_from_slice(bytes);
+    Some(payload)
+}
+
+fn supervise_worker(
+    mut command: Command,
+    input: &[u8],
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Result<Vec<u8>, &'static str> {
+    let mut child = command.spawn().map_err(|_| "worker_failed")?;
+    let stdin = child.stdin.take().ok_or("worker_failed")?;
+    let stdout = child.stdout.take().ok_or("worker_failed")?;
+    let too_large = Arc::new(AtomicBool::new(false));
+    let reader_too_large = too_large.clone();
+    let reader = thread::spawn(move || {
+        let mut output = Vec::new();
+        let mut limited = stdout.take((MAX_WORKER_OUTPUT_BYTES + 1) as u64);
+        let result = limited.read_to_end(&mut output);
+        if output.len() > MAX_WORKER_OUTPUT_BYTES {
+            reader_too_large.store(true, Ordering::Release);
+        }
+        result.map(|_| output)
+    });
+    let writer = thread::spawn({
+        let input = input.to_vec();
+        move || {
+            let mut stdin = stdin;
+            stdin.write_all(&input)
+        }
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cancelled(cancel) {
+            kill_and_reap(&mut child);
+            let _ = writer.join();
+            let _ = reader.join();
+            return Err("cancelled");
+        }
+        if too_large.load(Ordering::Acquire) {
+            kill_and_reap(&mut child);
+            let _ = writer.join();
+            let _ = reader.join();
+            return Err("worker_output_too_large");
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let write_result = writer.join().map_err(|_| "worker_failed")?;
+                let output = reader
+                    .join()
+                    .map_err(|_| "worker_failed")?
+                    .map_err(|_| "worker_failed")?;
+                if output.len() > MAX_WORKER_OUTPUT_BYTES {
+                    return Err("worker_output_too_large");
+                }
+                if write_result.is_err() || !status.success() {
+                    return Err("worker_failed");
+                }
+                return Ok(output);
+            }
+            Ok(None) => {}
+            Err(_) => {
+                kill_and_reap(&mut child);
+                let _ = writer.join();
+                let _ = reader.join();
+                return Err("worker_failed");
+            }
+        }
+        if Instant::now() >= deadline {
+            kill_and_reap(&mut child);
+            let _ = writer.join();
+            let _ = reader.join();
+            return Err("worker_timeout");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn kill_and_reap(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let _ = unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn configure_worker_limits(command: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        unsafe {
+            command.process_group(0).pre_exec(|| {
+                let cpu = libc::rlimit {
+                    rlim_cur: 24,
+                    rlim_max: 24,
+                };
+                if libc::setrlimit(libc::RLIMIT_CPU, &cpu) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // Linux accepts RLIMIT_AS here. macOS returns EINVAL for every finite
+                // RLIMIT_AS/RLIMIT_DATA/RLIMIT_RSS value on this target, including in
+                // the child before exec; the worker still has the wall-clock deadline,
+                // output cap, process group and CPU rlimit there.
+                #[cfg(target_os = "linux")]
+                {
+                    let memory = libc::rlimit {
+                        rlim_cur: 512 * 1024 * 1024,
+                        rlim_max: 512 * 1024 * 1024,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_AS, &memory) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
     }
 }
 
@@ -1297,24 +1598,44 @@ mod tests {
         AtomicBool::new(false)
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn configured_worker_limits_allow_a_child_process_to_spawn() {
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg("exit 0");
+        configure_worker_limits(&mut command);
+        let status = command
+            .status()
+            .expect("configured worker child should spawn");
+        assert!(status.success());
+    }
+
     fn pdf_bytes(pages: &[&str]) -> Vec<u8> {
-        use printpdf::{BuiltinFont, Mm, PdfDocument};
-        let (doc, first_page, first_layer) =
-            PdfDocument::new("M003 fixture", Mm(210.0), Mm(297.0), "Content");
-        let font = doc.add_builtin_font(BuiltinFont::Helvetica).unwrap();
-        let mut page = first_page;
-        let mut layer = first_layer;
-        for (index, text) in pages.iter().enumerate() {
-            if index > 0 {
-                let (next_page, next_layer) = doc.add_page(Mm(210.0), Mm(297.0), "Content");
-                page = next_page;
-                layer = next_layer;
-            }
-            doc.get_page(page)
-                .get_layer(layer)
-                .use_text(*text, 14.0, Mm(20.0), Mm(250.0), &font);
+        use printpdf::{
+            BuiltinFont, Mm, Op, PdfDocument, PdfFontHandle, PdfPage, PdfSaveOptions, Point, Pt,
+            TextItem,
+        };
+        let mut doc = PdfDocument::new("M003 fixture");
+        let font = PdfFontHandle::Builtin(BuiltinFont::Helvetica);
+        for text in pages {
+            let ops = vec![
+                Op::StartTextSection,
+                Op::SetTextCursor {
+                    pos: Point::new(Mm(20.0), Mm(250.0)),
+                },
+                Op::SetFont {
+                    font: font.clone(),
+                    size: Pt(14.0),
+                },
+                Op::ShowText {
+                    items: vec![TextItem::Text((*text).to_string())],
+                },
+                Op::EndTextSection,
+            ];
+            doc.pages.push(PdfPage::new(Mm(210.0), Mm(297.0), ops));
         }
-        doc.save_to_bytes().unwrap()
+        let mut warnings = Vec::new();
+        doc.save(&PdfSaveOptions::default(), &mut warnings)
     }
 
     fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -1680,6 +2001,148 @@ mod tests {
         );
         assert!(chunks.len() > 1);
         let _ = truncated;
+    }
+
+    #[test]
+    fn worker_dispatch_preserves_extraction_output_and_contains_panics() {
+        let _serial = TEST_EXTRACTION_LOCK.lock().unwrap();
+        let payload = encode_worker_input("text", "worker.txt", b"hello from worker").unwrap();
+        let mut input = Cursor::new(payload);
+        let mut encoded = Vec::new();
+        run_worker_request(&mut input, &mut encoded).unwrap();
+        let output: ExtractionOutput = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(
+            output,
+            extract("text", "worker.txt", b"hello from worker", &no_cancel())
+        );
+
+        let payload = encode_worker_input("test_panic", "fixture", b"").unwrap();
+        let mut input = Cursor::new(payload);
+        let mut encoded = Vec::new();
+        run_worker_request(&mut input, &mut encoded).unwrap();
+        let output: ExtractionOutput = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(output.error_code.as_deref(), Some("panic"));
+    }
+
+    #[test]
+    fn worker_input_and_extraction_are_bounded() {
+        let mut oversized_header = Vec::new();
+        oversized_header.extend_from_slice(&4u32.to_le_bytes());
+        oversized_header.extend_from_slice(&4u32.to_le_bytes());
+        oversized_header.extend_from_slice(&((MAX_INPUT_BYTES + 1) as u32).to_le_bytes());
+        let mut input = Cursor::new(oversized_header);
+        let mut encoded = Vec::new();
+        run_worker_request(&mut input, &mut encoded).unwrap();
+        let output: ExtractionOutput = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(output.error_code.as_deref(), Some("worker_input_too_large"));
+
+        let oversized = vec![0u8; MAX_INPUT_BYTES + 1];
+        assert_eq!(
+            extract("text", "large.txt", &oversized, &no_cancel())
+                .error_code
+                .as_deref(),
+            Some("too_large")
+        );
+        assert!(encode_worker_input("text", "large.txt", &oversized).is_none());
+    }
+
+    #[test]
+    fn extraction_child_permits_enforce_the_global_cap_and_cancel_waiters() {
+        let _serial = TEST_EXTRACTION_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let never_cancel = AtomicBool::new(false);
+        let first = ExtractionChildPermit::acquire(&never_cancel).unwrap();
+        let second = ExtractionChildPermit::acquire(&never_cancel).unwrap();
+        assert_eq!(
+            ACTIVE_EXTRACTION_CHILDREN.load(Ordering::Acquire),
+            MAX_ACTIVE_EXTRACTION_CHILDREN
+        );
+
+        let cancel = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let waiter = scope.spawn(|| ExtractionChildPermit::acquire(&cancel).is_some());
+            thread::sleep(Duration::from_millis(50));
+            let active = ACTIVE_EXTRACTION_CHILDREN.load(Ordering::Acquire);
+            cancel.store(true, Ordering::Release);
+            let acquired = waiter.join().unwrap();
+            assert_eq!(active, MAX_ACTIVE_EXTRACTION_CHILDREN);
+            assert!(
+                !acquired,
+                "a third extraction must wait for a permit and observe cancellation"
+            );
+        });
+        drop(second);
+        drop(first);
+        assert_eq!(ACTIVE_EXTRACTION_CHILDREN.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_supervisor_times_out_and_reaps_hanging_child() {
+        let directory = tempfile::tempdir().unwrap();
+        let pid_file = directory.path().join("worker.pid");
+        let script = format!("printf '%s' $$ > '{}'; exec sleep 30", pid_file.display());
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let started = Instant::now();
+        let error = supervise_worker(
+            command,
+            b"test",
+            &AtomicBool::new(false),
+            Duration::from_millis(150),
+        )
+        .unwrap_err();
+        assert_eq!(error, "worker_timeout");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let pid: i32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            -1,
+            "the child must be reaped"
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_supervisor_cancels_and_bounds_stdout() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let signal = cancel.clone();
+        let canceller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            signal.store(true, Ordering::Release);
+        });
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "exec sleep 30"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let error =
+            supervise_worker(command, b"test", &cancel, Duration::from_secs(3)).unwrap_err();
+        canceller.join().unwrap();
+        assert_eq!(error, "cancelled");
+
+        let mut command = Command::new("/usr/bin/yes");
+        command
+            .arg("x")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let error = supervise_worker(
+            command,
+            b"",
+            &AtomicBool::new(false),
+            Duration::from_secs(3),
+        )
+        .unwrap_err();
+        assert_eq!(error, "worker_output_too_large");
     }
 
     #[test]

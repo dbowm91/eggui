@@ -1186,6 +1186,7 @@ async fn schema_63_migration_creates_pages_with_no_foreign_key_violations() {
         let store = Store::open(path.clone()).await.unwrap();
         store
             .call(|connection| {
+                crate::remove_merged_migration_objects(connection)?;
                 connection.execute_batch(
                     "DROP TABLE page_assets; DROP TABLE page_revisions; DROP TABLE pages; ALTER TABLE runs DROP COLUMN provider_id; ALTER TABLE runs DROP COLUMN provider_origin; PRAGMA user_version=63;",
                 )?;
@@ -2226,6 +2227,7 @@ async fn schema_65_fixture_migrates_to_the_current_schema_with_clean_foreign_key
         let store = Store::open(path.clone()).await.unwrap();
         store
             .call(|connection| {
+                crate::remove_merged_migration_objects(connection)?;
                 connection.execute_batch(
                     "PRAGMA foreign_keys=OFF;
                      DROP TABLE page_proposals;
@@ -2282,6 +2284,7 @@ async fn schema_65_fixture_migrates_to_the_current_schema_with_clean_foreign_key
     let reopened = Store::open(path).await.unwrap();
     let (version, violations): (i64, i64) = reopened
         .call(|connection| {
+            crate::remove_merged_migration_objects(connection)?;
             connection.execute_batch("ALTER TABLE runs DROP COLUMN provider_id; ALTER TABLE runs DROP COLUMN provider_origin;")?;
             connection.pragma_update(None, "user_version", 65)?;
             Ok((
@@ -2435,6 +2438,7 @@ async fn schema_64_fixture_migrates_to_the_current_schema_without_foreign_key_vi
         let store = Store::open(path.clone()).await.unwrap();
         store
             .call(|connection| {
+                crate::remove_merged_migration_objects(connection)?;
                 connection.execute_batch(
                     "DROP INDEX conversations_page; ALTER TABLE conversations DROP COLUMN page_id; ALTER TABLE page_revisions DROP COLUMN source_run_id; ALTER TABLE runs DROP COLUMN page_context_snapshot; ALTER TABLE runs DROP COLUMN provider_id; ALTER TABLE runs DROP COLUMN provider_origin; PRAGMA user_version=64;",
                 )?;

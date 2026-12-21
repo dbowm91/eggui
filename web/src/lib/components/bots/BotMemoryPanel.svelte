@@ -539,7 +539,7 @@
   .bot-memory-note-head h5 {
     margin: 0;
     color: var(--muted);
-    font-size: var(--fs-sm);
+    font-size: var(--fs-md);
     font-weight: 650;
     letter-spacing: 0.04em;
     text-transform: uppercase;
@@ -634,7 +634,7 @@
   .bot-memory-summary {
     margin: 0;
     color: var(--muted);
-    font-size: var(--fs-sm);
+    font-size: var(--fs-md);
   }
 
   .bot-memory-summary-note {

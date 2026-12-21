@@ -1,4 +1,10 @@
-# Local Ops M002 — closure record
+# Local Ops 002 — closure records
+
+> **Reconciliation note:** the two merged branches each closed a different Local Ops 002 plan. The Space-branch record is the portable format-11 and summary/archive closure; the six-plan record is dependency and release hardening. Both are preserved below; their plan links identify each.
+
+> **Reconciliation gate note (2026-12-21):** on the merged tree the full Chromium suite is green — **320 tests, 319 passed, 1 skipped, 0 failed** — so the browser gate condition recorded below is met; the release-workflow condition remains as recorded.
+
+## Local Ops M002 — closure record (portable format 11 — Space branch)
 
 Status: **closed**; all recorded gates are green and every acceptance criterion, including provider assembly after import, is directly evidenced.
 
@@ -7,14 +13,14 @@ Implementation commit `f7f939d` on branch `feat/reconcile-agent-web-memory-20261
 Plan: [Local Ops M002](../../implementation/local-ops/002-portable-format-11-summaries-and-archive.md).
 ADR: [ADR-0033](../../adrs/ADR-0033-portable-export-format-11.md).
 
-## Implementation scope
+### Implementation scope
 
 - `PortableConversationSummary` carries every `conversation_summaries` column; `PortableArchivedMessage` carries `message_id` and `archived_at_ms` in a separate section. The shared `MessageRecord` API is unchanged (`crates/eggui-store/src/portable.rs:170-200`).
 - The writer selects format 11 when either section is nonempty; otherwise the existing tier ladder and omitted-empty-section shape remain (`crates/eggui-store/src/lib.rs:2409-2414,10055-10075`).
 - Import validates summary IDs, branch and watermark, the 4,096-byte cap and positive version; a bad summary is dropped and its archived markers are ignored. Marker application requires a valid imported summary for the mapped branch. Formats 1–10 remain whole-message imports; current validation accepts 1–11. The existing checksum, 32 MiB cap and immediate import transaction remain (`crates/eggui-store/src/portable.rs:738-813,841-903`; `crates/eggui-store/src/lib.rs:10096-10103,10126-10129,10267-10295,16914-16923`).
 - `ImportPreview` adds `summaries`, `archived_messages` and `ignored_archived_messages`. The `/api/v1/import` response exposes these through its `ImportPreviewCounts` preview contract; the server serializes the store preview directly, without a counts mapping. The Rust contract and generated TypeScript carry the same optional fields (`crates/eggui-store/src/lib.rs:2430-2459,16951-16960`; `crates/eggui-core/src/client_api_inline_dtos.rs:16-18`; `crates/eggui-core/src/client_api_dtos.rs:4002-4011`; `web/src/lib/client-api.generated.ts:2797-2828`). The checked-in schema and generated TypeScript were regenerated from Rust.
 
-## Requirements to evidence
+### Requirements to evidence
 
 | # | Acceptance criterion | Evidence |
 |---|---|---|
@@ -24,7 +30,7 @@ ADR: [ADR-0033](../../adrs/ADR-0033-portable-export-format-11.md).
 | 4 | A format 10 bundle still imports whole; checksum, dry-run and 32 MiB cap behave as before. | `format_ten_and_fail_open_summary_archive_validation_are_compatible` (`crates/eggui-store/src/portable.rs:1595-1623,1724-1737`) imports format 10 with **3 live / 0 archived** and no summary; it checks checksum rejection. `format_eleven_round_trip_dry_run_merge_and_replace_preserve_compaction` (`crates/eggui-store/src/portable.rs:1483-1507`) checks preview counts and no dry-run mutation. `format_selection_omits_empty_sections_and_import_keeps_the_32_mib_cap` (`crates/eggui-store/src/portable.rs:1741-1769`) checks the old tier/shape and 32 MiB rejection. |
 | 5 | The full gate set passes. | Rust/web results are listed below; the store test gate reports **302 passed**, including the named portable-format tests. |
 
-## Gates
+### Gates
 
 Run by the parent on the final tree; not rerun for this closure.
 
@@ -48,7 +54,7 @@ Run by the parent on the final tree; not rerun for this closure.
   ```
   M002 required no browser evidence: its plan says the export/import surface and preview shape are unchanged apart from additive counts.
 
-## Live data verification (2026-11-30)
+### Live data verification (2026-11-30)
 
 After the live database was migrated to schema 56, format 11 was exercised against the
 owner's real conversations rather than a fixture.
@@ -72,7 +78,7 @@ owner's real conversations rather than a fixture.
   local attachments that are not present. Copy the attachment object store before
   importing this bundle."
 
-## Measured limits
+### Measured limits
 
 - The store crate has no `tracing` or `log` dependency (`crates/eggui-store/Cargo.toml:7-15`). The counted malformed-summary warning uses `eprintln!` at `crates/eggui-store/src/lib.rs:16957-16960`, the only production `eprintln!` in that file; the other occurrences are test diagnostics. This is a deviation from the logging style; adding a store logging dependency was deliberately avoided. The preview structurally reports valid summary and applied/ignored marker counts; it has no separate `dropped_summaries` field, so a dropped-summary count itself is logged rather than returned as its own preview member.
 - **Operational status supplied for this closure; not re-opened:** the live database remains at schema **54**, and the running dev server is on the pre-change build. A backup is required before any upgrade. No database was accessed, migrated, or server started here.
@@ -81,6 +87,79 @@ owner's real conversations rather than a fixture.
 - No M002 browser evidence was produced or required. The recorded mixed Playwright gate above is for M018/M019 work, not proof of M002's import behavior.
 - Provider assembly after import remains unexercised in this store-only pass; only the live-versus-all branch read is asserted (criterion 2).
 
-## Recommendation
+### Recommendation
 
 `closed` — the recorded gates, the store round trip and the import-then-assemble test establish format, branch-state preservation and provider behaviour; every acceptance criterion is directly evidenced. The live database has been migrated to schema 56, and the live export is format 11 carrying all 7 summaries. The absent screenshot asset remains the only open item.
+
+---
+
+## Local Ops 002 Closure — Dependency and release hardening (six-plan audit)
+
+Status: **conditionally closed** (2026-12-20)
+
+Plan: [Local Ops 002 — Dependency and release hardening](../../implementation/local-ops/002-dependency-and-release-hardening.md)
+Roadmap: [Local operations roadmap](../../subsystems/local-ops-roadmap.md)
+Baseline: commit `267ff9d`, schema 53. Implementation is in the uncommitted working tree; no commit or push was made. No database migration, schema change or product-protocol change was introduced.
+
+### Requirements and evidence
+
+| Requirement | Evidence | Result |
+|---|---|---|
+| Patch vulnerable or yanked Rust dependencies while retaining MSRV 1.89.0 | `Cargo.lock` carries `calamine 0.39.0`, `libsqlite3-sys 0.39.0`, `lopdf 0.42.0` and `0.47.0`, `serde_json 1.0.157` and `url 2.5.9`. `cargo audit --json` reports 0 vulnerabilities and no yanked warning; it reports three unmaintained warnings with no patched releases: `chrono 0.4.45` (RUSTSEC-2026-0543), `chrono-tz 0.10.4` (RUSTSEC-2026-0555) and `ttf-parser 0.25.1` (RUSTSEC-2026-0192). The first two are direct scheduling/timezone dependencies; `ttf-parser` is transitive through `lopdf 0.42.0` and `pdf-extract 0.12.1`. These are dispositioned as non-vulnerability maintenance debt for a separate dependency migration, not silenced. Two patched `lopdf` versions remain because `pdf-extract 0.12.1` requires 0.42 and `printpdf 0.13.4` requires 0.47. | Passed with known limits |
+| Patch the web dependency set and prove the build | `web/package.json` pins `dompurify ^3.5.1`, `vite ^6.4.6`, and the lockfile resolves `cross-spawn 7.1.2`. `npm audit --audit-level=high` exits 0 with 0 vulnerabilities. `npm run check`, `npm run test` and `npm run build` pass. The full Chromium suite is not green (see Verification). | Passed except the repo-wide browser gate |
+| One Node pin and a failing audit gate | `.nvmrc` is `22.23.5`; `web/package.json` declares `engines.node: >=22.23.5 <23`; README, local-operations docs and the release workflow all point at Node 22.23.5, with `setup-node` using `node-version-file: .nvmrc`. The workflow has an `audit` job on push and pull_request that installs `cargo-audit 0.23.0`, runs `cargo +1.89.0 audit` and `npm audit --prefix web --audit-level=high`, and grants only `contents: read`. | Implemented; workflow execution and negative-gate proof pending |
+| Immutable actions, provenance, SBOM and honest release docs | Every workflow action is pinned to a full commit SHA with a version comment. Top-level permissions are `contents: read`; the package job alone has `id-token: write` and `attestations: write`; the publish job has `contents: write` and downloads the package artifacts rather than rebuilding. The package job generates CycloneDX Rust and web SBOMs, checks `bomFormat` and `components`, attests the archive with `actions/attest-build-provenance` and both SBOMs with `actions/attest`, and uploads `dist/*`. README and `docs/local-operations.md` describe verification, SBOM/attestation meaning, the audit policy and the unsigned macOS limitation. | Implemented; release-workflow qualification pending |
+| Keep the release boundary honest | No signing identity or notarization was added; macOS remains unsigned and Coding 007 owns that work. No credential or secret is added to the workflow. | Passed |
+
+### Verification
+
+All commands below were run from the worktree root unless noted. Rust is 1.89.0; web commands used Node 22.23.5.
+
+```text
+cargo audit --json
+  0 vulnerabilities; warnings: chrono 0.4.45 RUSTSEC-2026-0543, chrono-tz 0.10.4
+  RUSTSEC-2026-0555, ttf-parser 0.25.1 RUSTSEC-2026-0192 (all unmaintained, no
+  patched release); no yanked warning.
+
+npm --prefix web audit --audit-level=high
+  exit 0; 0 vulnerabilities (0 informational, 0 low, 0 moderate, 0 high, 0 critical).
+
+cargo fmt --all -- --check
+  passed.
+
+cargo clippy --workspace --all-targets --locked -- -D warnings
+  passed.
+
+cargo test --workspace --all-targets --locked -- --test-threads=1
+  7 test binaries; 1,305 passed, 0 failed, 7 ignored.
+
+npm --prefix web run check
+  svelte-check found 0 errors and 0 warnings.
+
+npm --prefix web run test
+  102 files / 1,054 tests passed.
+
+npm --prefix web run build
+  passed; index-DabLp7G5.js 1,630.41 kB (488.93 kB gzip); index-Cl8JrD4W.css
+  176.11 kB (30.64 kB gzip); dist 6.4 MB.
+
+EGGUI_SMOKE_PORT=46189 scripts/package-smoke.sh target/debug/eggui
+  passed: doctor, embedded UI, health, conversation creation, backup, restore,
+  doctor (rollback retained and reported), restart and conversation read.
+
+npx playwright test --project=chromium --reporter=line
+  isolated fresh fixture directories on ports 45781–45784: 156 passed, 12 failed
+  in 12.6 minutes. The Library/tab-scroll test passed after the M010 scroll fix.
+```
+
+The full Chromium failures are outside this dependency/workflow plan and are listed in the [Chat M010 closure](../chat/010-status.md): strict-mode heading selectors in `agents-console`, `agents-lifecycle`, `agents`, and `memory`; a suite-order bot count in `bots`; a queue waiver state in `agents-queue-actions`; two pre-existing `foundation.spec.ts` expectations (`import` preflight and the `memory_open` tool catalog); and duplicate-answer strict-mode failures in `pets`.
+
+### Known limits and closure conditions
+
+- The release workflow has **not** been run in this worktree. There are no generated CycloneDX release SBOM assets, no pushed workflow run URL, no `gh attestation verify` result and no checksum verification of a published archive.
+- The package smoke above used `target/debug/eggui`, not a release archive built by the workflow.
+- The full Chromium suite remains red with 12 unrelated failures, so the acceptance criterion that browser/package smoke be green is not fully met. No browser file was changed by this plan.
+- Three unmaintained Rust advisories remain explicitly dispositioned; two patched `lopdf` versions remain because of the current extraction stack. Do not force-unify them without an extraction-stack plan.
+- macOS remains unsigned. No Developer ID or notarization is claimed.
+
+**Conditionally closed.** Local dependency, audit and workflow hardening is implemented and the local gates above pass. Conditions for unconditional closure: (1) run the release workflow on a branch/dispatch/tag and record its URL, SBOM assets, attestation verification and release-archive checksum check; (2) run `scripts/package-smoke.sh` against the release archive binary; (3) obtain a green full Chromium gate or explicitly accept and track the 12 unrelated failures; and (4) schedule the maintenance migration for the unmaintained crates and the extraction-stack `lopdf` unification.

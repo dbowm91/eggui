@@ -424,7 +424,10 @@ test('H004 grants a shared provider to one account and refuses guessed or revoke
     await recipientPage.goto('/#/chat/' + byoConversationId);
     await expect(recipientPage.locator('.chat-header')).toBeVisible({ timeout: 30_000 });
     await recipientPage.locator('.model-picker-trigger').first().click();
-    await expect(recipientPage.getByRole('button', { name: byoConnectionName, exact: true })).toBeVisible();
+    const picker = recipientPage.locator('.model-picker-content');
+    const byoConnectionChip = picker.locator('.model-picker-connections').getByRole('button', { name: byoConnectionName, exact: true });
+    await expect(byoConnectionChip).toBeVisible();
+    await byoConnectionChip.click();
     const byoModel = recipientPage.getByRole('option', { name: 'fixture-model', exact: true });
     await expect(byoModel).toBeVisible({ timeout: 30_000 });
     await byoModel.click();

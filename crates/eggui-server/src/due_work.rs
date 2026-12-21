@@ -26,8 +26,10 @@ use crate::{AppState, now_ms};
 pub(crate) const KIND_TASKS: &str = "tasks";
 /// The library maintenance loop.
 pub(crate) const KIND_LIBRARY: &str = "library";
-/// The memory extraction and memory maintenance loops.
+/// The memory extraction loop.
 pub(crate) const KIND_MEMORY: &str = "memory";
+/// The memory maintenance loop.
+pub(crate) const KIND_MAINTENANCE: &str = "maintenance";
 /// The coding workspace maintenance loop.
 pub(crate) const KIND_CODING: &str = "coding";
 
@@ -37,6 +39,7 @@ fn loop_label(kind: &str) -> eggui_core::metrics::ScheduleLoop {
     match kind {
         KIND_LIBRARY => ScheduleLoop::Library,
         KIND_MEMORY => ScheduleLoop::Memory,
+        KIND_MAINTENANCE => ScheduleLoop::Maintenance,
         KIND_CODING => ScheduleLoop::Coding,
         _ => ScheduleLoop::Tasks,
     }
@@ -571,5 +574,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(due.len(), BATCH, "every account is due after the pass");
+    }
+
+    #[tokio::test]
+    async fn memory_extraction_and_maintenance_claim_independent_rows() {
+        let (_directory, state) = fixture().await;
+        add_account(&state, "due-one", "active").await;
+        state.seed_missing_schedules().await;
+
+        let extraction = state.due_visits(KIND_MEMORY).await;
+        assert_eq!(extraction.len(), 1, "the extraction row is due");
+        let maintenance = state.due_visits(KIND_MAINTENANCE).await;
+        assert_eq!(
+            maintenance.len(),
+            1,
+            "claiming the extraction row must not starve memory maintenance"
+        );
+        assert_eq!(
+            extraction[0].state.account_id,
+            maintenance[0].state.account_id
+        );
+        for visit in extraction.into_iter().chain(maintenance) {
+            visit.finish(now_ms() + SAFETY_MS).await;
+        }
+        assert!(state.due_visits(KIND_MEMORY).await.is_empty());
+        assert!(state.due_visits(KIND_MAINTENANCE).await.is_empty());
     }
 }

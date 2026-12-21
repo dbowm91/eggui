@@ -72,6 +72,21 @@
       <div class="skeleton skeleton-message"></div>
       <div class="skeleton skeleton-block"></div>
       <div class="skeleton skeleton-block skeleton-block--short"></div>
+    {:else if !app.selectedConversationId && !app.conversationDetail && !app.loadingConversationId && !app.isGenerating && !app.booting}
+      <section class="chat-onboarding" aria-labelledby="chat-onboarding-title">
+        {#if app.connections.length === 0}
+          <h1 id="chat-onboarding-title">Welcome to EggUI</h1>
+          <p>Connect a model provider to start a conversation. Your provider credentials stay on this device.</p>
+          <a class="btn btn--primary" href="#/connections">Connect a provider</a>
+        {:else if !app.selectedConnectionId || !app.selectedModelId}
+          <h1 id="chat-onboarding-title">Choose a model to begin</h1>
+          <p>Your connection is ready. Select a model in Connections, then return here to start chatting.</p>
+          <a class="btn btn--primary" href="#/connections">Choose a model</a>
+        {:else}
+          <h1 id="chat-onboarding-title">Start a conversation</h1>
+          <p>Your workspace is ready. Write a message below when you’re ready.</p>
+        {/if}
+      </section>
     {:else if app.conversationDetail}
       {#if app.effectiveContext && app.effectiveContext.archived_messages > 0}
         <div class="message-day" role="separator">

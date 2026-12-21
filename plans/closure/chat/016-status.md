@@ -1,6 +1,8 @@
 
 # Chat M016 — closure record
 
+> **Reconciliation note (2026-12-21):** the merged Space memory line adds Memory M014's **Memory health** row to the Memory tab, so the merged authored inventory is **2 / 6 / 6 / 11 / 2 / 5 / 7 = 39** (11 Memory rows). The 38-row figures below record this milestone at its own closure; the rendered-count formula and every ID-ownership rule are unchanged.
+
 Status: **closed.** The Tools & extensions panel measures **644 pixels** at 1280×800
 against the 2,400-pixel ceiling. The three extension blocks that carried M014's
 114-pixel residual — the Browser card, the Plugins card and the MCP server manager —

@@ -970,7 +970,22 @@ mod tests {
             "a successful job moves its span to done"
         );
 
-        let failed_through = "failed-span-watermark".to_owned();
+        // Settle the first run marker so the fixture can add a real later
+        // message on the same branch as the failed span watermark.
+        store
+            .call({
+                let run_id = started.run.id.clone();
+                move |connection| {
+                    connection
+                        .execute("UPDATE runs SET status='completed' WHERE id=?1", [run_id])?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        let failed_started = begin(&store, &bot.conversation_id).await;
+        assert_eq!(failed_started.run.branch_id, branch);
+        let failed_through = failed_started.user_message.id.clone();
         let failed_job = store
             .ensure_compaction_extraction(NewMemoryJob {
                 conversation_id: bot.conversation_id.clone(),
@@ -1273,7 +1288,10 @@ mod tests {
         assert_eq!(retry.state, "queued");
         assert_eq!(retry.attempt, 1);
         assert!(retry.scheduled_for_ms >= settled_at + 60_000);
-        assert!(retry.reason.contains("Retry attempt 1"));
+        assert!(
+            retry.reason.starts_with("retry:1 after provider_timeout;"),
+            "the linked retry carries the merged attempt-prefixed reason"
+        );
     }
 
     async fn settled_wake(

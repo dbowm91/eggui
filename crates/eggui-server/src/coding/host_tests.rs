@@ -957,7 +957,7 @@ async fn a_turn_streams_ordered_events_and_reports_usage() {
     assert!(host.session.matches_open("fixture-model", "build"));
     assert!(!host.session.matches_open("another-model", "build"));
 
-    let (sender, mut receiver) = mpsc::unbounded_channel();
+    let (sender, mut receiver) = mpsc::channel(PROGRESS_CHANNEL_CAPACITY);
     let (_cancel_sender, cancel) = cancel_channel();
     let report = host
         .session
@@ -1519,7 +1519,7 @@ fn the_per_call_budget_is_clamped_by_the_deadline_and_the_wall_clock() {
 
 #[tokio::test]
 async fn activity_rows_are_throttled_and_bounded() {
-    let (sender, mut receiver) = mpsc::unbounded_channel();
+    let (sender, mut receiver) = mpsc::channel(PROGRESS_CHANNEL_CAPACITY);
     let sink = ProgressSink::with_interval(sender, Duration::from_millis(50));
     sink.emit("one");
     sink.emit("two");
@@ -1532,7 +1532,7 @@ async fn activity_rows_are_throttled_and_bounded() {
     sink.emit("three");
     assert_eq!(receiver.try_recv().unwrap().label, "three");
 
-    let (sender, mut receiver) = mpsc::unbounded_channel();
+    let (sender, mut receiver) = mpsc::channel(PROGRESS_CHANNEL_CAPACITY);
     let sink = ProgressSink::with_interval(sender, Duration::ZERO);
     for index in 0..(MAX_ACTIVITY_ROWS + 40) {
         sink.emit(&format!("row {index}"));
@@ -1541,7 +1541,62 @@ async fn activity_rows_are_throttled_and_bounded() {
     while receiver.try_recv().is_ok() {
         rows += 1;
     }
-    assert_eq!(rows, MAX_ACTIVITY_ROWS as usize);
+    assert_eq!(
+        rows, PROGRESS_CHANNEL_CAPACITY,
+        "the bounded queue holds its capacity; the final label uses the sender's reserved slot"
+    );
+    assert!(sink.dropped_count() > 0, "a full queue counts drops");
+
+    // The reserved slot still carries the final label after the burst.
+    sink.emit_final("CodeGG · finished").await;
+    assert_eq!(receiver.try_recv().unwrap().label, "CodeGG · finished");
+    assert!(receiver.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn activity_rows_coalesce_repeated_labels() {
+    let (sender, mut receiver) = mpsc::channel(PROGRESS_CHANNEL_CAPACITY);
+    let sink = ProgressSink::with_interval(sender, Duration::ZERO);
+    sink.emit("same");
+    sink.emit("same");
+    sink.emit("different");
+    assert_eq!(receiver.try_recv().unwrap().label, "same");
+    assert_eq!(receiver.try_recv().unwrap().label, "different");
+    assert!(receiver.try_recv().is_err());
+    assert_eq!(sink.coalesced_count(), 1);
+}
+
+#[tokio::test]
+async fn ten_thousand_progress_updates_stay_bounded_and_keep_the_final_label() {
+    let (sender, mut receiver) = mpsc::channel::<CodingProgress>(PROGRESS_CHANNEL_CAPACITY);
+    let consumer = tokio::spawn(async move {
+        let mut labels = Vec::new();
+        while let Some(progress) = receiver.recv().await {
+            labels.push(progress.label);
+        }
+        labels
+    });
+    let sink = ProgressSink::with_interval(sender, Duration::ZERO);
+    for index in 0..10_000 {
+        sink.emit(&format!("row {index}"));
+    }
+    assert!(
+        sink.dropped_count() > 0,
+        "the burst exceeds the bounded queue"
+    );
+    sink.emit_final("CodeGG · finished").await;
+    drop(sink);
+    let labels = consumer.await.unwrap();
+    assert!(
+        labels.len() <= MAX_ACTIVITY_ROWS as usize + 1,
+        "activity rows stay bounded: {}",
+        labels.len()
+    );
+    assert_eq!(
+        labels.last().map(String::as_str),
+        Some("CodeGG · finished"),
+        "the final label is always delivered"
+    );
 }
 
 // ---------------------------------------------------------------------------

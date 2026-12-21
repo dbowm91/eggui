@@ -2009,14 +2009,9 @@ mod tests {
             BOT_AWARENESS_BYTES,
         )
         .unwrap();
-        let without_map = rerender_without_awareness_map(
-            &items,
-            BOT_MEMORY_HEADER,
-            MEMORY_MAX_BYTES,
-            0,
-            &[],
-        )
-        .unwrap();
+        let without_map =
+            rerender_without_awareness_map(&items, BOT_MEMORY_HEADER, MEMORY_MAX_BYTES, 0, &[])
+                .unwrap();
         assert!(without_map.sources.len() > reserved.sources.len());
         assert!(without_map.block.len() <= MEMORY_MAX_BYTES);
         assert!(

@@ -15,6 +15,7 @@ use eggui_store::{BotUsageCharge, ConversationDetail, ConversationSummaryRecord,
 use tokio::sync::watch;
 
 use super::brief::is_wake_brief;
+use crate::locks::RecoverPoison as _;
 use crate::{AppState, message_text};
 
 /// The message count since the installed summary that triggers compaction.
@@ -50,14 +51,15 @@ struct CompactionLock(String);
 
 impl Drop for CompactionLock {
     fn drop(&mut self) {
-        if let Ok(mut set) = compacting().lock() {
-            set.remove(&self.0);
-        }
+        compacting()
+            .lock()
+            .recover("bot compaction set")
+            .remove(&self.0);
     }
 }
 
 fn try_lock(key: &str) -> Option<CompactionLock> {
-    let mut set = compacting().lock().expect("compaction lock poisoned");
+    let mut set = compacting().lock().recover("bot compaction set");
     set.insert(key.to_owned())
         .then(|| CompactionLock(key.to_owned()))
 }
@@ -400,8 +402,20 @@ async fn compact_branch_inner(
     };
     let used_model = model_candidate.is_some();
     let candidate = model_candidate.unwrap_or_else(|| deterministic.clone());
-    let bot_path = bot.is_some();
-    let extraction_job = if let Some(bot) = bot {
+    // A retired bot's root agent is retired by the store trigger and is
+    // excluded from new memory writes. Its compaction still archives the
+    // summary, but does not install a new memory span for the retired owner.
+    let bot_path = match bot {
+        Some(bot) => state
+            .store
+            .get_bot(bot.id.clone())
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|current| current.state != "retired"),
+        None => false,
+    };
+    let extraction_job = if bot_path && let Some(bot) = bot {
         let binding = state
             .store
             .bot_model_binding(bot.id.clone())

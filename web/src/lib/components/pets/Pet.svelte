@@ -263,9 +263,33 @@
     shown: ConversationMessage[]
   ): ConversationMessage[] {
     const stored = new Set(fetched.map(message => message.id));
-    const waiting = shown.filter(
-      message => message.id.startsWith(PENDING_ID) && !stored.has(message.id)
+    const carried = new Set(
+      shown
+        .filter(message => !message.id.startsWith(PENDING_ID))
+        .map(message => message.id)
     );
+    // The server stores the owner's turn under its own id. Once that row is
+    // in a fetch, the pending row is replaced by it: matching the two by id
+    // would leave both the pending turn and the stored turn in the window.
+    // An older fetched row with the same text is not this turn: match only a
+    // newly arrived user row created around the time the pending row was.
+    const arrived = fetched.filter(
+      message => message.role === 'user' && !carried.has(message.id)
+    );
+    const waiting: ConversationMessage[] = [];
+    for (const message of shown) {
+      if (!message.id.startsWith(PENDING_ID) || stored.has(message.id)) continue;
+      const match = arrived.findIndex(candidate =>
+        candidate.role === message.role &&
+        candidate.text === message.text &&
+        Math.abs(candidate.created_at_ms - message.created_at_ms) <= 30_000
+      );
+      if (match >= 0) {
+        arrived.splice(match, 1);
+        continue;
+      }
+      waiting.push(message);
+    }
     return waiting.length ? [...fetched, ...waiting] : fetched;
   }
 

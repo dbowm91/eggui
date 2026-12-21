@@ -161,6 +161,7 @@
       <button
         type="button"
         class="btn btn--sm"
+        class:btn--secondary={status === filter.value}
         class:btn--ghost={status !== filter.value}
         aria-pressed={status === filter.value}
         data-proposal-filter={filter.value}

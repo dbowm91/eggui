@@ -455,7 +455,7 @@
             onclick={() => (pageListOpen = true)}
           >
             <FileText class="icon-sm" aria-hidden="true" />
-            <span>Pages</span>
+            <span class="space-pages-word">Pages</span>
             <span class="space-pages-count">{spaceState.pages.length}</span>
           </button>
           <span class="space-pages-current">{spaceState.current?.title ?? 'No page open'}</span>
@@ -683,7 +683,7 @@
   .space-page-heading { flex: 1 1 auto; min-width: 0; }
   .space-bar { display: contents; }
   .space-page-header h1 { margin: 0; font-size: var(--fs-2xl); }
-  .space-refresh-summary { margin: .15rem 0 0; color: var(--text-muted, #888); font-size: var(--fs-sm); }
+  .space-refresh-summary { margin: .15rem 0 0; color: var(--text-muted, #888); font-size: var(--fs-md); }
   /* Space M014: the page details are a drawer that stays closed until the
      owner opens it, so the document is the page. */
   .space-details { position: fixed; top: 0; right: 0; bottom: 0; z-index: 50; width: min(25rem, 94vw); overflow: auto; padding: .9rem; background: var(--surface, #fff); border-left: 1px solid var(--border, rgba(127,127,127,.22)); box-shadow: -10px 0 30px rgba(0,0,0,.16); }
@@ -691,7 +691,7 @@
   .space-details-head h2 { margin: 0; font-size: var(--fs-base); }
   .space-details :global(h2) { font-size: var(--fs-base); }
   .page-living-grid { display: grid; gap: .8rem; margin-top: 1rem; padding-top: .9rem; border-top: 1px solid var(--border, rgba(127,127,127,.22)); }
-  .space-eyebrow { margin: 0 0 .1rem; color: var(--text-muted, #888); font-size: var(--fs-sm); }
+  .space-eyebrow { margin: 0 0 .1rem; color: var(--text-muted, #888); font-size: var(--fs-md); }
   .space-view-switch { display: inline-flex; padding: .2rem; gap: .15rem; border: 1px solid var(--border, rgba(127,127,127,.24)); border-radius: .6rem; }
   .space-view-switch button { border: 0; border-radius: .4rem; padding: .3rem .65rem; color: inherit; background: transparent; font-size: var(--fs-base); cursor: pointer; }
   .space-view-switch button[aria-selected="true"] { background: var(--surface-hover, rgba(127,127,127,.15)); font-weight: 650; }
@@ -716,8 +716,8 @@
   .space-tree-panel { min-width: 0; min-height: 0; overflow: hidden; padding: .35rem .6rem .55rem 0; }
   .space-panel-heading { display: flex; align-items: center; gap: .4rem; padding: 0 .25rem .4rem; }
   .space-panel-heading h2 { margin: 0; font-size: var(--fs-base); }
-  .space-panel-heading span { color: var(--text-muted, #888); font-size: var(--fs-sm); }
-  .space-asset-icon { display: grid; place-items: center; flex: 0 0 2.25rem; width: 2.25rem; height: 2.25rem; border-radius: .35rem; color: var(--text-muted, #888); background: var(--surface-hover, rgba(127,127,127,.12)); font-size: var(--fs-2xs); }
+  .space-panel-heading span { color: var(--text-muted, #888); font-size: var(--fs-md); }
+  .space-asset-icon { display: grid; place-items: center; flex: 0 0 2.25rem; width: 2.25rem; height: 2.25rem; border-radius: .35rem; color: var(--text-muted, #888); background: var(--surface-hover, rgba(127,127,127,.12)); font-size: var(--fs-md); }
   @media (max-width: 1000px) { .space-content { grid-template-columns: minmax(10rem, 12rem) minmax(0, 1fr); } }
   .space-pages-bar { display: none; align-items: center; gap: .5rem; }
   .space-pages-trigger { display: inline-flex; align-items: center; gap: .4rem; min-height: 44px; padding: 0 .7rem; border: 1px solid var(--border, rgba(127,127,127,.24)); border-radius: .5rem; background: var(--surface, transparent); color: inherit; font: inherit; font-size: var(--fs-base); cursor: pointer; }
@@ -745,11 +745,14 @@
     .space-page-heading { display: none; }
     .space-view-switch { flex: 0 0 auto; padding: .15rem; gap: .1rem; }
     .space-view-switch { padding: .1rem; }
-    .space-view-switch button { padding: .25rem .26rem; font-size: var(--fs-xs); }
+    .space-view-switch button { padding: .25rem .26rem; font-size: var(--fs-md); }
     .space-bar { display: flex; flex: 1 1 auto; align-items: center; gap: .08rem; min-width: 0; }
     .space-pages-bar { display: flex; flex: 0 0 auto; gap: .2rem; }
-    .space-pages-trigger { min-height: 34px; padding: 0 .22rem; gap: .2rem; font-size: var(--fs-xs); }
-    .space-pages-count { padding: .05rem .14rem; font-size: var(--fs-2xs); }
+    .space-pages-trigger { min-height: 34px; padding: 0 .22rem; gap: .2rem; font-size: var(--fs-md); }
+    .space-pages-count { padding: .05rem .14rem; font-size: var(--fs-md); }
+    /* The views switch already names Pages; on a phone the list control
+       keeps the glyph and the count, and the word stays for its name. */
+    .space-pages-word { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
     .space-toolbar { flex: 0 0 auto; gap: .08rem; }
     :global(.space-new-page) { width: 32px; min-width: 32px; padding: 0; }
     :global(.space-new-page-word) { display: none; }
@@ -758,7 +761,7 @@
     :global(.space-more-icon) { display: block; }
     :global(.space-chat-word) { display: none; }
     :global(.space-chat-icon) { display: block; }
-    .space-content { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); height: calc(100dvh - 9rem); min-height: 24rem; } .space-tree-panel { display: none; } .space-toolbar :global(.btn) { padding-inline: .3rem; } .space-archived-toggle { margin-left: 0; gap: .18rem; font-size: var(--fs-xs); } .space-move-form { align-items: flex-start; flex-direction: column; } }
+    .space-content { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); height: calc(100dvh - 9rem); min-height: 24rem; } .space-tree-panel { display: none; } .space-toolbar :global(.btn) { padding-inline: .3rem; } .space-archived-toggle { margin-left: 0; gap: .18rem; font-size: var(--fs-md); } .space-move-form { align-items: flex-start; flex-direction: column; } }
 
   /* M028: on a phone the page list is the page. With no page open the
      editor's empty canvas is replaced by the list, and the toolbar and the

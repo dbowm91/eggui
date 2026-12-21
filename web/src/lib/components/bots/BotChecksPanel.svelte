@@ -238,7 +238,7 @@
   .bot-checks-heading {
     margin: 0;
     color: var(--muted);
-    font-size: var(--fs-sm);
+    font-size: var(--fs-md);
     font-weight: 650;
     letter-spacing: 0.04em;
     text-transform: uppercase;
@@ -307,7 +307,7 @@
 
   .bot-check-digest {
     font-family: var(--font-mono);
-    font-size: var(--fs-sm);
+    font-size: var(--fs-md);
   }
 
   .bot-check-error {
@@ -324,7 +324,7 @@
     border-radius: var(--radius-sm);
     background: var(--surface);
     padding: 6px 8px;
-    font: var(--fs-sm)/1.5 var(--font-mono);
+    font: var(--fs-md)/1.5 var(--font-mono);
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }

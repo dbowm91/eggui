@@ -3,6 +3,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
+import { gotoSettings } from './settings-nav';
 
 // Agents 003 WP4 browser gate: the owner's memory proposal queue. Pending
 // proposals are seeded into the local e2e store (like a dream would leave
@@ -13,8 +14,15 @@ const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
 const headers = { Origin: origin, 'Content-Type': 'application/json' };
 const evidence = resolve(process.cwd(), '../plans/closure/agents/003/screenshots');
-const database = resolve(process.cwd(), '../target/e2e-data/eggui.sqlite3');
+const dataDir = resolve(process.cwd(), process.env.EGGUI_E2E_DATA_DIR ?? '../target/e2e-data');
+const controlDatabase = resolve(dataDir, 'control.sqlite3');
 const sqlite = '/opt/local/bin/sqlite3';
+
+function adminDatabase(): string {
+  const root = execFileSync(sqlite, ['-cmd', '.timeout 8000', controlDatabase, "SELECT data_root FROM accounts WHERE username='admin';"], { encoding: 'utf8' }).trim();
+  if (!root) throw new Error('the administrator account has no content data root');
+  return resolve(root, 'eggui.sqlite3');
+}
 
 type BotPayload = {
   id: string;
@@ -38,7 +46,7 @@ function sqlText(value: string): string {
 }
 
 function seed(sql: string): void {
-  execFileSync(sqlite, ['-cmd', '.timeout 8000', database, sql], { stdio: 'pipe' });
+  execFileSync(sqlite, ['-cmd', '.timeout 8000', adminDatabase(), sql], { stdio: 'pipe' });
 }
 
 async function createBot(request: APIRequestContext, name: string): Promise<BotPayload> {
@@ -379,7 +387,7 @@ test('proposal batches apply, roll back a stale item, reject and show expiry sta
   );
   expect((await listMemories(request, bot.folder_id)).some(memory => memory.title === 'Bulk apply candidate A')).toBe(false);
 
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'bots');
   const memory = page.locator(`[data-bot-memory="${bot.id}"]`);
   await expect(memory).toBeVisible();
   await memory.getByRole('button', { name: `Show memory for ${bot.name}` }).click();
@@ -546,7 +554,7 @@ test('protected proposals require a count-bearing confirmation before a mixed ba
     }
   });
 
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'bots');
   const memory = page.locator(`[data-bot-memory="${bot.id}"]`);
   await expect(memory).toBeVisible();
   await memory.getByRole('button', { name: `Show memory for ${bot.name}` }).click();

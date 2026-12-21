@@ -138,7 +138,7 @@ test('the agents, owner queue, library and scheduled tabs scroll inside their ow
   await page.setViewportSize({ width: 1280, height: 430 });
 
   await page.goto('/#/agents');
-  await expect(page.getByRole('heading', { name: 'Agents', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Agents', exact: true, level: 1 })).toBeVisible();
   // The hierarchy lives under the Agents tab of the console.
   await page.getByRole('tab', { name: 'Agents' }).click();
   // The tree arrives after the page does; measuring before it lands would
@@ -164,7 +164,7 @@ test('the agents, owner queue, library and scheduled tabs scroll inside their ow
   ]);
   await expect(page.locator('.library-card', { hasText: `scroll-note-${run}.md` })).toBeVisible({ timeout: 60_000 });
   await expect(page.locator('.library-card', { hasText: `scroll-other-${run}.md` })).toBeVisible({ timeout: 60_000 });
-  await scrollProof(page, '.library-page', 'the library tab');
+  await scrollProof(page, '.library-scroll', 'the library tab');
   await page.screenshot({ path: resolve(evidence, '05-library-scroll.png') });
 
   await page.goto('/#/scheduled');

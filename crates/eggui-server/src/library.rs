@@ -21,6 +21,7 @@ use eggui_store::{
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::lifecycle::sleep_or_shutdown;
 use crate::{AppState, api_error, now_ms, store_error};
 
 /// The maintenance tick is deliberately coarse: trash retention is 30 days and
@@ -474,13 +475,18 @@ pub(crate) async fn run_account_maintenance(state: &AppState) {
     }
 }
 
-pub(crate) fn spawn(state: AppState) {
+pub(crate) fn spawn(
+    state: AppState,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             // H009: the index decides which accounts are due, so the purge stays
             // six-hourly per account without opening every account every six
             // hours.
-            tokio::time::sleep(POLL).await;
+            if sleep_or_shutdown(POLL, &mut shutdown).await {
+                break;
+            }
             let next = now_ms() + MAINTENANCE_TICK.as_millis() as i64;
             for visit in state.due_visits(crate::due_work::KIND_LIBRARY).await {
                 let account = visit.state.clone();
@@ -488,7 +494,7 @@ pub(crate) fn spawn(state: AppState) {
                 visit.finish(next).await;
             }
         }
-    });
+    })
 }
 
 /// Shared by the import handler: a bundle carries messages and events, so the

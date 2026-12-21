@@ -3,6 +3,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
+import { gotoSettings } from './settings-nav';
 
 // Agents 004 WP4 browser gate: durable bot questions use the existing
 // QuestionCard and sidebar marker. A seeded pending question is answered in
@@ -13,8 +14,15 @@ const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
 const headers = { Origin: origin, 'Content-Type': 'application/json' };
 const evidence = resolve(process.cwd(), '../plans/closure/agents/004/screenshots');
-const database = resolve(process.cwd(), '../target/e2e-data/eggui.sqlite3');
+const dataDir = resolve(process.cwd(), process.env.EGGUI_E2E_DATA_DIR ?? '../target/e2e-data');
+const controlDatabase = resolve(dataDir, 'control.sqlite3');
 const sqlite = '/opt/local/bin/sqlite3';
+
+function adminDatabase(): string {
+  const root = execFileSync(sqlite, ['-cmd', '.timeout 8000', controlDatabase, "SELECT data_root FROM accounts WHERE username='admin';"], { encoding: 'utf8' }).trim();
+  if (!root) throw new Error('the administrator account has no content data root');
+  return resolve(root, 'eggui.sqlite3');
+}
 
 type BotPayload = {
   id: string;
@@ -51,7 +59,7 @@ function sqlText(value: string): string {
 }
 
 function seed(sql: string): void {
-  execFileSync(sqlite, ['-cmd', '.timeout 8000', database, sql], { stdio: 'pipe' });
+  execFileSync(sqlite, ['-cmd', '.timeout 8000', adminDatabase(), sql], { stdio: 'pipe' });
 }
 
 function seedQuestion(
@@ -207,7 +215,7 @@ test('a durable bot question is answered in the card, queues a notification wake
   expect(notificationWake?.retry_of).toBeNull();
 
   // The Settings wake panel records the notification trigger.
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'bots');
   const wakePanel = page.locator(`[data-bot-wake-panel="${bot.id}"]`);
   await expect(wakePanel).toBeVisible();
   const wakeRow = wakePanel.locator(

@@ -422,9 +422,9 @@
     <div class="sidebar-nav">
       <button
         class="nav-row"
-        class:is-current={router.route.name === 'agents' || router.route.name === 'groups' || router.route.name === 'queue'}
+        class:is-current={router.route.name === 'agents' || router.route.name === 'groups'}
         type="button"
-        aria-current={router.route.name === 'agents' || router.route.name === 'groups' || router.route.name === 'queue' ? 'page' : undefined}
+        aria-current={router.route.name === 'agents' || router.route.name === 'groups' ? 'page' : undefined}
         onclick={() => { app.closeSidebar(); window.location.hash = '/agents'; }}
       >
         <Boxes class="icon-sm" aria-hidden="true" /> Agents
@@ -440,6 +440,15 @@
         onclick={() => { app.closeSidebar(); window.location.hash = '/queue'; }}
       >
         <LayoutList class="icon-sm" aria-hidden="true" /> Owner queue
+      </button>
+      <button
+        class="nav-row"
+        class:is-current={router.route.name === 'settings'}
+        type="button"
+        aria-current={router.route.name === 'settings' ? 'page' : undefined}
+        onclick={() => { app.closeSidebar(); window.location.hash = '/settings'; }}
+      >
+        <Settings class="icon-sm" aria-hidden="true" /> Settings
       </button>
       <button
         class="nav-row"
@@ -464,17 +473,27 @@
       {/if}
       <button
         class="nav-row"
-        class:is-current={router.route.name === 'space'}
+        class:is-current={router.route.name === 'space' && router.route.view === 'pages'}
         type="button"
-        aria-current={router.route.name === 'space' ? 'page' : undefined}
+        aria-current={router.route.name === 'space' && router.route.view === 'pages' ? 'page' : undefined}
         onclick={() => { app.closeSidebar(); router.navigate('/space/pages'); }}
       >
         <Library class="icon-sm" aria-hidden="true" /> Pages
       </button>
       <button
         class="nav-row"
+        class:is-current={router.route.name === 'space' && router.route.view === 'files'}
+        type="button"
+        aria-current={router.route.name === 'space' && router.route.view === 'files' ? 'page' : undefined}
+        onclick={() => { app.closeSidebar(); router.navigate('/space/files'); }}
+      >
+        <Library class="icon-sm" aria-hidden="true" /> Library
+      </button>
+      <button
+        class="nav-row"
         class:is-current={router.route.name === 'scheduled'}
         type="button"
+        aria-current={router.route.name === 'scheduled' ? 'page' : undefined}
         onclick={() => { app.closeSidebar(); window.location.hash = '/scheduled'; }}
       >
         <CalendarClock class="icon-sm" aria-hidden="true" /> Scheduled

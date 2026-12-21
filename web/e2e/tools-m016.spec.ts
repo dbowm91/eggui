@@ -214,11 +214,12 @@ test('the Tools & extensions panel fits the ceiling after everything settles', a
 });
 
 test('the extensions list adds no settings row and the authored inventory holds', async ({ page }) => {
-  // The authored inventory is unchanged: 2 / 6 / 6 / 10 / 2 / 5 / 7 = 38. The
-  // rendered count follows the live-data formula, not this sum, so the sum is
-  // asserted as the arithmetic it is.
-  const authored = { general: 2, search: 6, tools: 6, memory: 10, bots: 2, coding: 5, data: 7 };
-  expect(Object.values(authored).reduce((sum, count) => sum + count, 0)).toBe(38);
+  // The authored inventory is 2 / 6 / 6 / 11 / 2 / 5 / 7 = 39 (the Memory
+  // health row was added by Memory M014). The rendered count follows the
+  // live-data formula, not this sum, so the sum is asserted as the arithmetic
+  // it is.
+  const authored = { general: 2, search: 6, tools: 6, memory: 11, bots: 2, coding: 5, data: 7 };
+  expect(Object.values(authored).reduce((sum, count) => sum + count, 0)).toBe(39);
 
   await page.setViewportSize({ width: 1280, height: 800 });
   const owners = new Map<string, string>();

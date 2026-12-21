@@ -197,13 +197,11 @@ test('a task is created from chat, runs now, notifies, edits, pauses, resumes an
 
 test('filter pills keep their height at both shell sizes and long lists scroll inside the page', async ({ page, request }) => {
   const connection = await createConnection(request);
-  // The server refuses an eleventh active task, so the longest list a page can
-  // hold is the ten-task cap itself.
-  for (let index = 0; index < 10; index += 1) {
+  const createTask = async (index: number) => {
     const created = await request.post('/api/v1/scheduled-tasks', {
       headers,
       data: {
-        title: `Layout task ${index + 1}`,
+        title: `Layout task ${index}`,
         instructions: 'Keep the scheduled list scrollable.',
         schedule_kind: 'once',
         once_at_ms: Date.now() + 3_600_000,
@@ -212,7 +210,14 @@ test('filter pills keep their height at both shell sizes and long lists scroll i
         model_id: 'task-model'
       }
     });
-    expect(created.status(), await created.text()).toBe(201);
+    const body = await created.text();
+    expect(created.status(), body).toBe(201);
+    return (JSON.parse(body) as { id: string }).id;
+  };
+
+  const createdIds: string[] = [];
+  for (let index = 1; index <= 10; index += 1) {
+    createdIds.push(await createTask(index));
   }
 
   await page.setViewportSize({ width: 1024, height: 768 });
@@ -222,15 +227,31 @@ test('filter pills keep their height at both shell sizes and long lists scroll i
   const shortHeights = await pills.evaluateAll(items => items.map(item => item.getBoundingClientRect().height));
   expect(shortHeights).toHaveLength(5);
   expect(Math.max(...shortHeights) - Math.min(...shortHeights)).toBeLessThanOrEqual(1);
-  const shortPageScrolls = await page.locator('.scheduled-page').evaluate(element => element.scrollHeight > element.clientHeight);
-  expect(shortPageScrolls).toBe(true);
+  const scheduledPage = page.locator('.scheduled-page');
+  expect(await scheduledPage.evaluate(element => element.scrollHeight > element.clientHeight)).toBe(true);
 
+  // Ten active tasks reach the cap and still leave spare height in the tall
+  // shell, so a stretched filter row would show in the height comparison.
   await page.setViewportSize({ width: 1440, height: 1200 });
   const tallHeights = await pills.evaluateAll(items => items.map(item => item.getBoundingClientRect().height));
   expect(tallHeights).toHaveLength(5);
   expect(Math.max(...tallHeights) - Math.min(...tallHeights)).toBeLessThanOrEqual(1);
   expect(Math.abs(tallHeights[0] - shortHeights[0])).toBeLessThanOrEqual(2);
-  const scheduledPage = page.locator('.scheduled-page');
+
+  // The cap counts only active tasks: pausing five rows frees their slots, and
+  // the refilled list is taller than the shell and must scroll inside the page.
+  for (const id of createdIds.slice(0, 5)) {
+    const paused = await request.patch(`/api/v1/scheduled-tasks/${id}`, {
+      headers,
+      data: { state: 'paused' }
+    });
+    expect(paused.status(), await paused.text()).toBe(200);
+  }
+  for (let index = 11; index <= 15; index += 1) {
+    await createTask(index);
+  }
+  await page.reload();
+  await expect(page.locator('.scheduled-row')).toHaveCount(15);
   expect(await scheduledPage.evaluate(element => element.scrollHeight > element.clientHeight)).toBe(true);
   await scheduledPage.evaluate(element => { element.scrollTop = element.scrollHeight; });
   expect(await scheduledPage.evaluate(element => element.scrollTop)).toBeGreaterThan(0);

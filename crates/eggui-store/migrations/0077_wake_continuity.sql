@@ -35,4 +35,4 @@ CREATE TABLE memory_compaction_spans (
     UNIQUE(agent_id,conversation_id,branch_id,through_message_id)
 );
 CREATE INDEX memory_compaction_spans_agent_created ON memory_compaction_spans(agent_id,created_at_ms);
-PRAGMA user_version=52;
+PRAGMA user_version=77;

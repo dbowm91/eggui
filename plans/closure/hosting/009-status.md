@@ -105,6 +105,18 @@ a timing assertion would add a second.
    one that can change the recorded version. A failed write is still retried on
    the next open, so the inventory converges.
 
+## Reconciliation note (2026-12-20)
+
+When the Space line was merged with the six-plan audit line, the memory
+extraction and memory maintenance loops were found sharing the single `memory`
+schedule row: whichever ticked first advanced the row by 60 seconds and starved
+the other, so a queued consolidation waited until the test timeout. The memory
+maintenance loop now consumes the seeded `maintenance` row
+(`due_work::KIND_MAINTENANCE`), still bounded by the same lease and safety
+cadence, and a manual consolidation pulls that row forward. Memory extraction
+stays on `memory`. No schema or content migration is needed, and divergence 6
+above is superseded for `maintenance`.
+
 ## Divergences
 
 1. **The content schema is recorded by the registry, not by `Store::open`.** The

@@ -360,7 +360,7 @@ impl Store {
             let mut statement = connection.prepare(
                 "SELECT e.id,e.agent_id,e.scope,e.folder_id,e.conversation_id,e.group_id,
                         e.title,e.summary,e.source,e.started_at_ms,e.ended_at_ms,
-                        e.through_message_id,e.created_at_ms
+                        e.through_message_id,e.created_at_ms,e.cold_at_ms
                  FROM memory_episodes e JOIN agents a ON a.id=e.agent_id
                  WHERE a.bot_id=?1 AND a.kind='main' AND a.parent_agent_id IS NULL
                    AND e.retention_class IN ('hot','warm')
@@ -453,7 +453,7 @@ impl Store {
             let mut statement = connection.prepare(&format!(
                 "SELECT e.id,e.agent_id,e.scope,e.folder_id,e.conversation_id,e.group_id,
                         e.title,e.summary,e.source,e.started_at_ms,e.ended_at_ms,
-                        e.through_message_id,e.created_at_ms,e.retention_class,
+                        e.through_message_id,e.created_at_ms,e.cold_at_ms,e.retention_class,
                         bm25(memory_episode_fts, {EPISODE_BM25_COLUMNS})
                  FROM memory_episode_fts f JOIN memory_episodes e ON e.rowid=f.rowid
                  WHERE memory_episode_fts MATCH ?1
@@ -467,8 +467,8 @@ impl Store {
                 .query_map(
                     params![fts, scope.agent_id, scope.folder_id, candidates],
                     |row| {
-                        let retention_class: String = row.get(13)?;
-                        let rank: f64 = row.get(14)?;
+                        let retention_class: String = row.get(14)?;
+                        let rank: f64 = row.get(15)?;
                         Ok(EpisodeScore {
                             episode: row_episode(row)?,
                             score: -rank + episode_retention_boost(&retention_class),
@@ -544,7 +544,7 @@ impl Store {
         let (episode, node) = self
             .call(move |connection| {
                 let mut statement = connection.prepare(
-                    "SELECT id,agent_id,scope,folder_id,conversation_id,group_id,title,summary,source,started_at_ms,ended_at_ms,through_message_id,created_at_ms FROM memory_episodes WHERE agent_id=?1 AND folder_id=?2 AND retention_class IN ('hot','warm') ORDER BY ended_at_ms DESC,id DESC LIMIT 16",
+                    "SELECT id,agent_id,scope,folder_id,conversation_id,group_id,title,summary,source,started_at_ms,ended_at_ms,through_message_id,created_at_ms,cold_at_ms FROM memory_episodes WHERE agent_id=?1 AND folder_id=?2 AND retention_class IN ('hot','warm') ORDER BY ended_at_ms DESC,id DESC LIMIT 16",
                 )?;
                 let episodes = statement
                     .query_map(params![agent_id, folder_id], row_episode)?
@@ -556,7 +556,7 @@ impl Store {
                     .or_else(|| episodes.into_iter().next());
                 let node = connection
                     .query_row(
-                        "SELECT id,agent_id,scope,folder_id,parent_id,level,title,summary,through_message_id,version,updated_at_ms FROM memory_summary_nodes WHERE agent_id=?1 AND folder_id=?2 AND retention_class IN ('hot','warm') ORDER BY level DESC,updated_at_ms DESC,id LIMIT 1",
+                        "SELECT id,agent_id,scope,folder_id,parent_id,level,title,summary,through_message_id,version,updated_at_ms,cold_at_ms FROM memory_summary_nodes WHERE agent_id=?1 AND folder_id=?2 AND retention_class IN ('hot','warm') ORDER BY level DESC,updated_at_ms DESC,id LIMIT 1",
                         params![agent_id, folder_id],
                         row_summary_node,
                     )
@@ -2546,7 +2546,7 @@ impl Store {
         };
         let fact_query = query_terms.join(" ");
         let fact_scores = self
-            .retrieve_memories_with_policy_parts(
+            .retrieve_memories_for_agent_context(
                 Some(folder_id.clone()),
                 false,
                 fact_query,
@@ -3201,6 +3201,91 @@ mod tests {
             .unwrap();
         assert_eq!(deleted, 1);
         assert_eq!(remaining_scopes, 0);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_bot_clears_a_grouped_episode_without_an_awareness_conflict() {
+        let (_directory, store, root, lead, _ephemeral) = agents().await;
+        let bot = store
+            .get_bot(root.bot_id.clone().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let folder_id = lead.folder_id.clone().unwrap();
+        let group = store
+            .create_task_group(NewTaskGroup {
+                id: Some("awareness-group".into()),
+                lead_agent_id: lead.id.clone(),
+                parent_group_id: None,
+                title: "Awareness cascade".into(),
+                goal: "Leave no orphaned awareness state.".into(),
+                priority: 1,
+                budget_tokens: 0,
+                deadline_ms: None,
+            })
+            .await
+            .unwrap();
+        store
+            .call({
+                let agent_id = lead.id.clone();
+                let folder_id = folder_id.clone();
+                let group_id = group.id.clone();
+                move |connection| {
+                    connection.execute(
+                        "INSERT INTO memory_episodes(id,agent_id,scope,folder_id,group_id,title,summary,source,started_at_ms,ended_at_ms,created_at_ms) VALUES('grouped-episode',?1,'project',?2,?3,'Grouped episode','Grouped summary','task',1,2,2)",
+                        params![agent_id, folder_id, group_id],
+                    )?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        let scope_key = format!("project:{folder_id}");
+        let state_before = store
+            .call({
+                let scope_key = scope_key.clone();
+                move |connection| {
+                    connection
+                        .query_row(
+                            "SELECT count(*) FROM memory_awareness_state WHERE scope_key=?1",
+                            [scope_key],
+                            |row| row.get::<_, i64>(0),
+                        )
+                        .map_err(Into::into)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(state_before, 1);
+        assert!(store.delete_bot(bot.id).await.unwrap());
+        let remaining = store
+            .call({
+                let scope_key = scope_key.clone();
+                let lead_id = lead.id.clone();
+                let group_id = group.id.clone();
+                move |connection| {
+                    let episodes: i64 = connection.query_row(
+                        "SELECT count(*) FROM memory_episodes WHERE agent_id=?1",
+                        [&lead_id],
+                        |row| row.get(0),
+                    )?;
+                    let groups: i64 = connection.query_row(
+                        "SELECT count(*) FROM task_groups WHERE id=?1",
+                        [&group_id],
+                        |row| row.get(0),
+                    )?;
+                    let states: i64 = connection.query_row(
+                        "SELECT count(*) FROM memory_awareness_state WHERE scope_key=?1",
+                        [&scope_key],
+                        |row| row.get(0),
+                    )?;
+                    Ok((episodes, groups, states))
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(remaining, (0, 0, 0));
+        assert!(store.get_agent(lead.id).await.unwrap().is_none());
     }
 
     #[tokio::test]

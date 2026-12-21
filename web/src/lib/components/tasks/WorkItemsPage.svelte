@@ -313,7 +313,7 @@
   .work-items-layout { display: grid; grid-template-columns: minmax(18rem, .9fr) minmax(20rem, 1.1fr); align-items: start; gap: 1rem; }
   .work-items-list-section, .work-item-detail, .work-items-empty, .work-items-error { min-width: 0; padding: 1rem; border: 1px solid var(--border, #d5d5d5); border-radius: .75rem; }
   .work-items-list-section h2 { margin-top: 0; }
-  .work-items-list-section h2 span { color: var(--muted); font-size: .85em; font-weight: 400; }
+  .work-items-list-section h2 span { color: var(--muted); font-size: max(0.85em, var(--fs-md)); font-weight: 400; }
   .work-items-list { height: min(32rem, 65vh); min-height: 18rem; overflow: auto; overscroll-behavior: contain; border: 1px solid var(--border, #d5d5d5); border-radius: .5rem; }
   .work-item-slot { box-sizing: border-box; padding: .25rem; }
   .work-item-choice { display: grid; align-content: center; gap: .2rem; width: 100%; height: 100%; padding: .5rem .65rem; text-align: left; color: inherit; background: transparent; border: 0; border-radius: .4rem; cursor: pointer; }

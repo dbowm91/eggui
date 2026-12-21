@@ -18,6 +18,7 @@ use eggui_core::client_api_dtos as client_dto;
 use std::collections::HashMap;
 
 use crate::coding::WorkspaceError;
+use crate::locks::RecoverPoison as _;
 use crate::{AppState, api_error, now_ms, store_error};
 
 pub(crate) mod brief;
@@ -637,7 +638,7 @@ pub(crate) async fn stop_bot(state: AppState, AxumPath(id): AxumPath<String>) ->
             if let Some(cancel) = state
                 .cancellations
                 .lock()
-                .expect("cancel map poisoned")
+                .recover("run cancellation map")
                 .get(&run.id)
             {
                 let _ = cancel.send(true);
@@ -837,6 +838,9 @@ pub(crate) async fn wake_bot(
         .await
     {
         Ok(wake) => {
+            // H009: the wake is due work, so the tasks loop has to visit this
+            // account for it instead of waiting out the 60 s safety cadence.
+            state.reschedule_tasks().await;
             changed(&state);
             (StatusCode::ACCEPTED, Json(wake)).into_response()
         }
@@ -1661,6 +1665,8 @@ pub(crate) async fn dream_bot(state: AppState, AxumPath(id): AxumPath<String>) -
         .await
     {
         Ok(wake) => {
+            // H009: an owner-requested dream is a due wake like any other.
+            state.reschedule_tasks().await;
             changed(&state);
             (StatusCode::ACCEPTED, Json(wake)).into_response()
         }

@@ -1,8 +1,13 @@
 //! Bounded automatic retry policy for ordinary bot wakes (Bots M023).
 
 /// Number of automatic retry successors allowed before the wake line pauses.
-pub const BOT_WAKE_MAX_AUTOMATIC_RETRIES: i64 = 5;
+/// Reconciled with the later Agents 004/005 four-attempt wake bound.
+pub const BOT_WAKE_MAX_AUTOMATIC_RETRIES: i64 = 4;
+// Retained for the Bots M023 policy tests. Runtime settlement uses the
+// reconciled Agents 004/005 backoff in `continuity::retry_delay_ms`.
+#[allow(dead_code)]
 pub const BOT_WAKE_RETRY_BASE_MS: i64 = 60_000;
+#[allow(dead_code)]
 pub const BOT_WAKE_RETRY_CAP_MS: i64 = 30 * 60_000;
 
 /// Known wake error codes map explicitly to retryable or terminal outcomes.
@@ -38,6 +43,9 @@ pub fn retryable_wake_error(code: &str) -> Option<bool> {
 
 /// Delay after the Nth consecutive retryable failure, with saturating instant
 /// arithmetic mirrored on the dream path. The first failure waits one minute.
+/// Retained for the Bots M023 policy tests; runtime settlement uses the
+/// reconciled Agents 004/005 backoff in `continuity::retry_delay_ms`.
+#[allow(dead_code)]
 pub fn retry_delay_ms(consecutive_failures: i64) -> i64 {
     if consecutive_failures <= 0 {
         return 0;

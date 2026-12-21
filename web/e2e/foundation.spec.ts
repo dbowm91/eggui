@@ -1397,8 +1397,8 @@ test('settings tabs are routed panels with browser history and keyboard selectio
 });
 
 test('settings rows match the seven-tab authored inventory and IDs are unique per owner', async ({ page }) => {
-  const authored = { general: 2, search: 6, tools: 6, memory: 10, bots: 2, coding: 5, data: 7 };
-  expect(Object.values(authored).reduce((sum, count) => sum + count, 0)).toBe(38);
+  const authored = { general: 2, search: 6, tools: 6, memory: 11, bots: 2, coding: 5, data: 7 };
+  expect(Object.values(authored).reduce((sum, count) => sum + count, 0)).toBe(39);
   await page.setViewportSize({ width: 1280, height: 800 });
   const idOwners = new Map<string, string>();
 
@@ -1416,7 +1416,7 @@ test('settings rows match the seven-tab authored inventory and IDs are unique pe
       // are counted from their own ids because the fixture's list varies.
       : tab.id === 'search' ? 4 + providerRows
       : tab.id === 'tools' ? 6
-      : tab.id === 'memory' ? 10
+      : tab.id === 'memory' ? 11
       : tab.id === 'bots' ? 1 + retiredBotRows
       : tab.id === 'coding' ? 4 + runtimeRows
       : 5 + capabilityRows + storageRows;

@@ -109,4 +109,4 @@ CREATE TRIGGER memory_unified_entities_update AFTER UPDATE ON memory_entities BE
   UPDATE memory_unified_fts SET entities=coalesce((SELECT group_concat(entity,' ') FROM memory_entities WHERE memory_id=old.memory_id),'')
   WHERE rowid=(SELECT rowid FROM memory_unified_index WHERE object_kind='fact' AND object_id=old.memory_id) AND old.memory_id!=new.memory_id;
 END;
-PRAGMA user_version=49;
+PRAGMA user_version=74;

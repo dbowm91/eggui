@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::AppState;
+use crate::lifecycle::sleep_or_shutdown;
 
 /// Idle stop cadence.
 pub const TICK: Duration = Duration::from_secs(5 * 60);
@@ -62,15 +63,18 @@ pub(crate) async fn run_account_maintenance(state: &AppState) {
     run_ttl(state).await;
 }
 
-pub(crate) fn spawn(state: AppState) {
+pub(crate) fn spawn(
+    state: AppState,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         // H002: the tick visits every account that may serve content, and the
         // TTL cadence is per account.
         let mut last_ttl: HashMap<String, i64> = HashMap::new();
         let mut first = true;
         loop {
-            if !first {
-                tokio::time::sleep(TICK).await;
+            if !first && sleep_or_shutdown(TICK, &mut shutdown).await {
+                break;
             }
             first = false;
             // H009: the due index decides which accounts are visited, so a tick
@@ -91,7 +95,7 @@ pub(crate) fn spawn(state: AppState) {
                 visit.finish(next).await;
             }
         }
-    });
+    })
 }
 
 async fn run_idle(state: &AppState) {

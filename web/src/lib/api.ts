@@ -962,6 +962,7 @@ export async function deleteBot(id: string): Promise<void> {
 export function subscribeToWorkspaceEvents(onChanged: (scope: string) => void): () => void {
   if (typeof EventSource === 'undefined') return () => {};
   const source = new EventSource('/api/v1/notifications/events');
+  let dropped = false;
   const handler = (event: MessageEvent<string>) => {
     try {
       const payload = JSON.parse(event.data ?? '{}') as { scope?: string };
@@ -970,9 +971,25 @@ export function subscribeToWorkspaceEvents(onChanged: (scope: string) => void): 
       onChanged('notifications');
     }
   };
+  // The runtime closes a connection at its lifetime ceiling and the stream
+  // never replays rows. A changed event sent while the browser was between
+  // connections is gone, so the open after a failure refetches through the
+  // same workspace-change path; the first open follows the boot load.
+  const failed = () => {
+    dropped = true;
+  };
+  const opened = () => {
+    if (!dropped) return;
+    dropped = false;
+    onChanged('tasks');
+  };
   source.addEventListener('changed', handler as EventListener);
+  source.addEventListener('error', failed);
+  source.addEventListener('open', opened);
   return () => {
     source.removeEventListener('changed', handler as EventListener);
+    source.removeEventListener('error', failed);
+    source.removeEventListener('open', opened);
     source.close();
   };
 }

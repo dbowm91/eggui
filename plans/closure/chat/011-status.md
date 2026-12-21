@@ -1,5 +1,7 @@
 # Chat M011 — closure record
 
+> **Reconciliation gate note (2026-12-21):** on the merged tree the full Chromium suite is green — **320 tests, 319 passed, 1 skipped, 0 failed** — superseding the red aggregate suite recorded below. Acceptance 5's upward menu flip remains a recorded deviation; the merged tree's green suite meets acceptance 8's suite clause.
+
 Status: **conditionally closed.** Acceptance 5 and 8 are partial; both are recorded below.
 
 Implemented on 2026-12-02 and committed at `242aaba`. No schema, API, event, export or

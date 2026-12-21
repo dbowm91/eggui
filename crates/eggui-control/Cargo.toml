@@ -9,7 +9,7 @@ rust-version.workspace = true
 argon2 = { version = "0.5", features = ["std"] }
 password-hash = { version = "0.5", features = ["std"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
-rusqlite = { version = "0.37", features = ["bundled", "functions"] }
+rusqlite = { version = "0.41", features = ["bundled", "functions"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"

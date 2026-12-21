@@ -1,5 +1,7 @@
 # Chat M012 — closure record
 
+> **Reconciliation note (2026-12-21):** the merged Space memory line adds Memory M014's **Memory health** row to the Memory tab, so the merged authored inventory is **2 / 6 / 6 / 11 / 2 / 5 / 7 = 39** (11 Memory rows). The 38-row figures below record this milestone at its own closure; the rendered-count formula and every ID-ownership rule are unchanged.
+
 Status: **closed.** Acceptance 4 is met for the Tools & extensions tab: the panel
 measures **644 pixels** at 1280×800 against the 2,400-pixel ceiling. The owner was
 told on 2026-12-04 that the residual needed a decision and chose to record it and

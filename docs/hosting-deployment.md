@@ -895,7 +895,9 @@ holding the next instant at which that account has work and an expiring lease. T
 five ticking worker loops — scheduled tasks, library maintenance, memory extraction,
 memory maintenance and coding maintenance — ask it which accounts are due before
 opening a runtime, so a tick costs the work that is due rather than the number of
-accounts on the host. A row is claimed under a 60-second lease, so a second loop or a
+accounts on the host. Memory extraction and memory maintenance use distinct rows
+(`memory` and `maintenance`), so a claim by one loop cannot advance the other
+loop's due instant. A row is claimed under a 60-second lease, so a second loop or a
 second process waits for the lease instead of running the same account twice; the
 lease is what H013's worker fleet will rely on. Producers pull a row forward when a
 task, a bot wake or an extraction job is created. A loop never advances a row by more

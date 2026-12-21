@@ -7,7 +7,16 @@ tmp=$(mktemp -d)
 port=${EGGUI_SMOKE_PORT:-4189}
 data="$tmp/data"
 config="$tmp/config"
+admin_password=package-smoke-admin-2026
+cookie_jar="$tmp/cookies.txt"
 server_pid=
+
+login() {
+  rm -f "$cookie_jar"
+  curl --silent --fail --max-time 2 -c "$cookie_jar" -X POST "http://127.0.0.1:$port/api/v1/auth/login" \
+    -H "Origin: http://127.0.0.1:$port" -H 'Content-Type: application/json' \
+    -d "{\"username\":\"admin\",\"password\":\"$admin_password\"}" >/dev/null
+}
 
 cleanup() {
   if [ -n "$server_pid" ]; then
@@ -21,7 +30,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 "$binary" doctor --data-dir "$data" --config-dir "$config"
-"$binary" serve --bind "127.0.0.1:$port" --data-dir "$data" --config-dir "$config" >"$tmp/server.log" 2>&1 &
+EGGUI_BOOTSTRAP_ADMIN_PASSWORD="$admin_password" "$binary" serve --bind "127.0.0.1:$port" --data-dir "$data" --config-dir "$config" >"$tmp/server.log" 2>&1 &
 server_pid=$!
 ready=0
 attempt=0
@@ -42,7 +51,11 @@ case "$html" in
   *"<html lang=\"en\">"*) ;;
   *) echo "the packaged binary did not serve its embedded UI" >&2; exit 1 ;;
 esac
-conversation=$(curl --silent --fail -X POST "http://127.0.0.1:$port/api/v1/conversations" \
+if ! login; then
+  cat "$tmp/server.log"
+  exit 1
+fi
+conversation=$(curl --silent --fail -b "$cookie_jar" -X POST "http://127.0.0.1:$port/api/v1/conversations" \
   -H "Origin: http://127.0.0.1:$port" -H 'Content-Type: application/json' -d '{}')
 conversation_id=$(printf '%s' "$conversation" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
 if [ -z "$conversation_id" ]; then
@@ -55,7 +68,7 @@ wait "$server_pid"
 server_pid=
 "$binary" restore "$tmp/roundtrip.tar.gz" --data-dir "$data"
 "$binary" doctor --data-dir "$data" --config-dir "$config"
-"$binary" serve --bind "127.0.0.1:$port" --data-dir "$data" --config-dir "$config" >"$tmp/server-restored.log" 2>&1 &
+EGGUI_BOOTSTRAP_ADMIN_PASSWORD="$admin_password" "$binary" serve --bind "127.0.0.1:$port" --data-dir "$data" --config-dir "$config" >"$tmp/server-restored.log" 2>&1 &
 server_pid=$!
 ready=0
 attempt=0
@@ -71,5 +84,9 @@ if [ "$ready" -ne 1 ]; then
   cat "$tmp/server-restored.log"
   exit 1
 fi
-curl --silent --fail "http://127.0.0.1:$port/api/v1/conversations/$conversation_id" >/dev/null
+if ! login; then
+  cat "$tmp/server-restored.log"
+  exit 1
+fi
+curl --silent --fail -b "$cookie_jar" "http://127.0.0.1:$port/api/v1/conversations/$conversation_id" >/dev/null
 echo "Package smoke passed: embedded UI, health, chat persistence, backup, restore, restart."

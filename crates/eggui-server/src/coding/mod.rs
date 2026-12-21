@@ -72,11 +72,11 @@ pub use artifacts::{
 pub use host::{
     CodingDelegate, CodingError, CodingNetwork, CodingProgress, CodingTurnOutcome,
     CodingTurnRequest, CodingTurnStatus, HostReply, HostSession, HostTransportError,
-    MAX_ACTIVITY_ROWS, ModelMetadata, ProgressSink, ProviderDescriptor, Secret, TurnUsage,
-    build_brief, coding_deadline, coding_note, coding_result_part, discovery_metadata,
-    format_result, last_relevant_instruction, map_failure_class, network_env, provider_descriptor,
-    resolve_coding_agent, resolve_coding_model, resolve_provider_key, sanitize_label,
-    validate_proxy_url,
+    MAX_ACTIVITY_ROWS, ModelMetadata, PROGRESS_CHANNEL_CAPACITY, ProgressSink, ProviderDescriptor,
+    Secret, TurnUsage, build_brief, coding_deadline, coding_note, coding_result_part,
+    discovery_metadata, format_result, last_relevant_instruction, map_failure_class, network_env,
+    provider_descriptor, resolve_coding_agent, resolve_coding_model, resolve_provider_key,
+    sanitize_label, validate_proxy_url,
 };
 #[allow(unused_imports)]
 pub use workspace::{StagedInput, stage_inputs};

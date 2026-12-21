@@ -12,7 +12,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use eggui_core::GenerationEventKind;
@@ -27,6 +27,7 @@ use eggui_store::{
 };
 
 use crate::AppState;
+use crate::lifecycle::{RateLimitedWarn, sleep_or_shutdown};
 use crate::memory_quote::{
     SegmentRole, Transcript, normalize_quote, quote_is_verbatim, resolve_quote, transcript_segments,
 };
@@ -53,18 +54,100 @@ const IDLE_MS: i64 = 60_000;
 /// H009: how often the loops ask the due index.
 const POLL: Duration = Duration::from_secs(10);
 
-pub(crate) fn spawn(state: AppState) {
+/// A failed poll is warned at most once per minute so a broken store cannot
+/// flood stderr while the loop keeps retrying.
+const POLL_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// An RAII claim on one of the worker's bounded job slots. Dropping it
+/// (including while unwinding from a panicking job) releases the slot, so a
+/// panic cannot permanently shrink worker capacity.
+struct RunningSlot {
+    running: Arc<AtomicUsize>,
+}
+
+impl RunningSlot {
+    fn try_acquire(running: &Arc<AtomicUsize>) -> Option<Self> {
+        let mut current = running.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_CONCURRENT_JOBS {
+                return None;
+            }
+            match running.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        running: running.clone(),
+                    });
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for RunningSlot {
+    fn drop(&mut self) {
+        self.running.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Fetches and claims due extraction jobs against one store. A store error is
+/// logged through the rate limiter and yields no work, so the loop fails open.
+#[cfg(test)]
+async fn claim_due_jobs(
+    store: &Store,
+    running: &Arc<AtomicUsize>,
+    poll_warnings: &RateLimitedWarn,
+) -> Vec<(MemoryJob, RunningSlot)> {
+    let jobs = match store.due_memory_jobs(MAX_CONCURRENT_JOBS).await {
+        Ok(jobs) => jobs,
+        Err(_) => {
+            if let Some(suppressed) = poll_warnings.allow(Instant::now()) {
+                tracing::warn!(
+                    code = "memory_poll_failed",
+                    suppressed,
+                    "Memory worker job poll failed; retrying."
+                );
+            }
+            return Vec::new();
+        }
+    };
+    let mut claimed_jobs = Vec::new();
+    for job in jobs {
+        let Some(slot) = RunningSlot::try_acquire(running) else {
+            break;
+        };
+        let Ok(Some(claimed)) = store.claim_memory_job(job.id.clone()).await else {
+            continue;
+        };
+        claimed_jobs.push((claimed, slot));
+    }
+    claimed_jobs
+}
+
+pub(crate) fn spawn(
+    state: AppState,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let running = Arc::new(AtomicUsize::new(0));
         let mut recovered: Vec<String> = Vec::new();
+        let poll_warnings = RateLimitedWarn::new(POLL_WARN_INTERVAL);
         loop {
+            if sleep_or_shutdown(POLL, &mut shutdown).await {
+                break;
+            }
             // H009: the due index decides which accounts can have extraction
-            // work, so an idle account no longer costs a runtime open every two
-            // seconds.
+            // work, so an idle account no longer costs a runtime open every
+            // tick.
             let next = crate::now_ms() + IDLE_MS;
             for visit in state.due_visits(crate::due_work::KIND_MEMORY).await {
                 let account = visit.state.clone();
-                if running.load(Ordering::Relaxed) >= MAX_CONCURRENT_JOBS {
+                if running.load(Ordering::Acquire) >= MAX_CONCURRENT_JOBS {
                     // The remaining visits keep their leases until they expire,
                     // which bounds a saturated worker to one idle lease window.
                     visit.release().await;
@@ -79,33 +162,41 @@ pub(crate) fn spawn(state: AppState) {
                         );
                     }
                 }
-                let Ok(jobs) = account.store.due_memory_jobs(MAX_PER_ACCOUNT_JOBS).await else {
-                    visit.release().await;
-                    continue;
+                let jobs = match account.store.due_memory_jobs(MAX_PER_ACCOUNT_JOBS).await {
+                    Ok(jobs) => jobs,
+                    Err(_) => {
+                        if let Some(suppressed) = poll_warnings.allow(Instant::now()) {
+                            tracing::warn!(
+                                code = "memory_poll_failed",
+                                account_id = %account.account_id,
+                                suppressed,
+                                "Memory worker job poll failed; retrying."
+                            );
+                        }
+                        visit.release().await;
+                        continue;
+                    }
                 };
                 for job in jobs {
-                    if running.load(Ordering::Relaxed) >= MAX_CONCURRENT_JOBS {
+                    let Some(slot) = RunningSlot::try_acquire(&running) else {
                         break;
-                    }
+                    };
                     let Ok(Some(claimed)) = account.store.claim_memory_job(job.id.clone()).await
                     else {
                         continue;
                     };
-                    running.fetch_add(1, Ordering::Relaxed);
                     let store = account.store.clone();
                     let providers = account.providers.clone();
                     let notify = account.workspace_notify.clone();
-                    let running = running.clone();
                     tokio::spawn(async move {
+                        let _slot = slot;
                         process_job_with(&store, &providers, &claimed, Some(notify)).await;
-                        running.fetch_sub(1, Ordering::Relaxed);
                     });
                 }
                 visit.finish(next).await;
             }
-            tokio::time::sleep(POLL).await;
         }
-    });
+    })
 }
 
 const MAINTENANCE_TICK: Duration = Duration::from_secs(10);
@@ -116,15 +207,21 @@ const MAINTENANCE_THRESHOLD: usize = 25;
 /// durability contract: claim, run, finish, bounded retry, startup recovery.
 /// It never runs on the request path and at most one job is processed at a
 /// time so two scopes never interleave writes.
-pub(crate) fn spawn_maintenance(state: AppState) {
+pub(crate) fn spawn_maintenance(
+    state: AppState,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut next_sweep = std::time::Instant::now();
+        let mut next_sweep = Instant::now();
         let mut recovered: Vec<String> = Vec::new();
+        let poll_warnings = RateLimitedWarn::new(POLL_WARN_INTERVAL);
         loop {
-            tokio::time::sleep(MAINTENANCE_TICK).await;
-            let sweep = std::time::Instant::now() >= next_sweep;
+            if sleep_or_shutdown(MAINTENANCE_TICK, &mut shutdown).await {
+                break;
+            }
+            let sweep = Instant::now() >= next_sweep;
             if sweep {
-                next_sweep = std::time::Instant::now() + MAINTENANCE_SWEEP;
+                next_sweep = Instant::now() + MAINTENANCE_SWEEP;
             }
             // H009: the six-hourly sweep must still reach every account, so that
             // pass enumerates; the ten-second drain uses the due index.
@@ -133,17 +230,17 @@ pub(crate) fn spawn_maintenance(state: AppState) {
                     .account_states_timed(eggui_core::metrics::ScheduleLoop::Memory)
                     .await
                 {
-                    maintain_account(&account, sweep, &mut recovered).await;
+                    maintain_account(&account, sweep, &mut recovered, &poll_warnings).await;
                 }
             } else {
                 let next = crate::now_ms() + IDLE_MS;
-                for visit in state.due_visits(crate::due_work::KIND_MEMORY).await {
-                    maintain_account(&visit.state, sweep, &mut recovered).await;
+                for visit in state.due_visits(crate::due_work::KIND_MAINTENANCE).await {
+                    maintain_account(&visit.state, sweep, &mut recovered, &poll_warnings).await;
                     visit.finish(next).await;
                 }
             }
         }
-    });
+    })
 }
 
 /// H013: one account's memory extraction work for one claim.
@@ -172,7 +269,12 @@ pub(crate) async fn run_account_work(state: &AppState) -> Result<(), String> {
 }
 
 /// One account's memory maintenance work for one pass.
-async fn maintain_account(state: &AppState, sweep: bool, recovered: &mut Vec<String>) {
+async fn maintain_account(
+    state: &AppState,
+    sweep: bool,
+    recovered: &mut Vec<String>,
+    poll_warnings: &RateLimitedWarn,
+) {
     if !recovered.contains(&state.account_id) {
         recovered.push(state.account_id.clone());
         if state.store.recover_memory_maintenance_jobs().await.is_err() {
@@ -188,8 +290,19 @@ async fn maintain_account(state: &AppState, sweep: bool, recovered: &mut Vec<Str
     }
     // Drain a few due scopes per tick, still strictly one at a time.
     for _ in 0..4 {
-        let Ok(jobs) = state.store.due_memory_maintenance_jobs(1).await else {
-            break;
+        let jobs = match state.store.due_memory_maintenance_jobs(1).await {
+            Ok(jobs) => jobs,
+            Err(_) => {
+                if let Some(suppressed) = poll_warnings.allow(Instant::now()) {
+                    tracing::warn!(
+                        code = "memory_maintenance_poll_failed",
+                        account_id = %state.account_id,
+                        suppressed,
+                        "Memory maintenance poll failed; retrying."
+                    );
+                }
+                break;
+            }
         };
         let Some(job) = jobs.into_iter().next() else {
             break;
@@ -1431,6 +1544,92 @@ mod tests {
             "quote": quote,
             "supersedes": null
         })
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    struct LogWriter(LogBuffer);
+
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+        type Writer = LogWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            LogWriter(self.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn panicking_memory_job_releases_its_worker_slot() {
+        let running = Arc::new(AtomicUsize::new(0));
+        let handles = (0..MAX_CONCURRENT_JOBS)
+            .map(|_| {
+                let slot = RunningSlot::try_acquire(&running).expect("slot");
+                tokio::spawn(async move {
+                    let _slot = slot;
+                    panic!("simulated panic inside a memory job");
+                })
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            RunningSlot::try_acquire(&running).is_none(),
+            "the slot cap is full"
+        );
+        for handle in handles {
+            assert!(handle.await.is_err(), "the fixture job panicked");
+        }
+        assert_eq!(running.load(Ordering::Acquire), 0);
+        assert!(
+            RunningSlot::try_acquire(&running).is_some(),
+            "panicking jobs return their slots"
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_poll_failure_is_warned_but_rate_limited() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let connection = rusqlite::Connection::open(store.path()).unwrap();
+        connection
+            .execute(
+                "ALTER TABLE memory_jobs RENAME TO memory_jobs_unavailable",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+        let buffer = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_ansi(false)
+            .with_env_filter("eggui=warn")
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let running = Arc::new(AtomicUsize::new(0));
+        let warnings = RateLimitedWarn::new(Duration::from_secs(60));
+        assert!(claim_due_jobs(&store, &running, &warnings).await.is_empty());
+        assert!(claim_due_jobs(&store, &running, &warnings).await.is_empty());
+        assert_eq!(running.load(Ordering::Acquire), 0);
+        drop(_guard);
+        let rendered = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            rendered.matches("Memory worker job poll failed").count(),
+            1,
+            "one warning is emitted for the first failure: {rendered}"
+        );
+        assert!(rendered.contains("suppressed=0"), "{rendered}");
     }
 
     #[tokio::test]

@@ -412,6 +412,8 @@ class AppState {
   authResolved = $state(false);
   authBusy = $state(false);
   authError = $state<AuthFailure | null>(null);
+  offlineReason = $state<'browser-offline' | 'server-unavailable' | ''>('');
+  retrying = $state(false);
 
   connections = $state<Connection[]>([]);
   modelsByConnection = $state<Record<string, Model[]>>({});
@@ -689,6 +691,8 @@ class AppState {
   private memoryStatusToken = 0;
   private started = false;
   private effectiveContextRequest = 0;
+  private bootLoaded = false;
+  private retryPromise: Promise<void> | null = null;
   private workspaceSubscription: (() => void) | null = null;
   private focusReturn: HTMLElement | null = null;
   private documentViewerFocusReturn: HTMLElement | null = null;
@@ -697,6 +701,15 @@ class AppState {
    * surface outside the chat route owns the selection.
    */
   private leasedDraft: { content: string; ownerId: string } | null = null;
+
+  private onBrowserOffline = () => {
+    this.online = false;
+    this.offlineReason = 'browser-offline';
+  };
+
+  private onBrowserOnline = () => {
+    void this.retryConnection();
+  };
 
   get isGenerating(): boolean {
     return Boolean(this.activeRun && !terminalStatuses.includes(this.activeRun.status));
@@ -1276,6 +1289,8 @@ class AppState {
     petState.init();
     document.addEventListener('click', this.onDocumentClick);
     document.addEventListener('keydown', this.onGlobalKeydown);
+    window.addEventListener('online', this.onBrowserOnline);
+    window.addEventListener('offline', this.onBrowserOffline);
     this.defaultModel = this.readStorage('eggui.defaultModel') ?? '';
     try {
       const storedFavorites = this.readStorage('eggui.favoriteModels');
@@ -1283,6 +1298,7 @@ class AppState {
     } catch {
       this.favoriteModels = [];
     }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) this.onBrowserOffline();
     // H001: the boot guard. The session resolves before any content is
     // loaded, so a signed-out client never reaches the workspace.
     try {
@@ -1299,38 +1315,89 @@ class AppState {
       return;
     }
     this.authResolved = true;
-    await this.loadWorkspace();
+    await this.connectAndLoad();
   }
 
   /** Load the workspace content. The session is already resolved. */
   async loadWorkspace() {
+    await this.connectAndLoad();
+  }
+
+  async retryConnection(): Promise<void> {
+    if (this.retryPromise) return this.retryPromise;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      this.onBrowserOffline();
+      return;
+    }
+    this.retrying = true;
+    this.retryPromise = (async () => {
+      if (!this.session) {
+        // H001: a retry after a failed boot still resolves the session before
+        // loading any workspace content.
+        try {
+          this.session = await fetchSession();
+          this.authResolved = true;
+        } catch (cause) {
+          this.authResolved = true;
+          if (!this.isUnauthenticated(cause)) {
+            this.bootError = this.message(cause);
+            this.offlineReason = typeof navigator !== 'undefined' && !navigator.onLine
+              ? 'browser-offline'
+              : 'server-unavailable';
+          } else {
+            this.session = null;
+          }
+          this.booting = false;
+          return;
+        }
+      }
+      await this.connectAndLoad();
+    })().finally(() => {
+      this.retrying = false;
+      this.retryPromise = null;
+    });
+    return this.retryPromise;
+  }
+
+  private async connectAndLoad(): Promise<void> {
     try {
       await health();
       this.online = true;
-      this.generationPollTimer = setInterval(() => {
-        if (this.conversations.some(item => item.generating)) void this.loadConversationList();
-      }, 3_000);
-      void scheduledState.loadNotifications();
-      this.workspaceSubscription = subscribeToWorkspaceEvents(scope => {
-        scheduledState.onWorkspaceChanged(scope);
-        botsState.onWorkspaceChanged(scope);
-        petState.notifyWorkspaceChanged();
-      });
-      await Promise.all([
-        this.loadConnections(),
-        this.loadConversationList(),
-        this.loadFolders(),
-        this.loadPlugins(),
-        botsState.load(),
-        eggsearchStatus().then(status => this.applyEggsearchStatus(status)).catch(() => {
-          this.eggsearchEnabled = false;
-          this.eggsearchConfigured = false;
-          this.eggsearchMessage = 'Web search status could not be checked.';
-        }),
-        appSettings().then(settings => this.applyAppSettings(settings)).catch(() => {})
-      ]);
+      this.offlineReason = '';
+      this.bootError = '';
+      if (!this.bootLoaded) {
+        if (!this.generationPollTimer) {
+          this.generationPollTimer = setInterval(() => {
+            if (this.conversations.some(item => item.generating)) void this.loadConversationList();
+          }, 3_000);
+        }
+        void scheduledState.loadNotifications();
+        this.workspaceSubscription ??= subscribeToWorkspaceEvents(scope => {
+          scheduledState.onWorkspaceChanged(scope);
+          botsState.onWorkspaceChanged(scope);
+          petState.notifyWorkspaceChanged();
+        });
+        await Promise.all([
+          this.loadConnections(),
+          this.loadConversationList(),
+          this.loadFolders(),
+          this.loadPlugins(),
+          botsState.load(),
+          eggsearchStatus().then(status => this.applyEggsearchStatus(status)).catch(() => {
+            this.eggsearchEnabled = false;
+            this.eggsearchConfigured = false;
+            this.eggsearchMessage = 'Web search status could not be checked.';
+          }),
+          appSettings().then(settings => this.applyAppSettings(settings)).catch(() => {})
+        ]);
+        this.bootLoaded = true;
+      }
     } catch (cause) {
-      this.bootError = this.message(cause);
+      this.online = false;
+      this.offlineReason = typeof navigator !== 'undefined' && !navigator.onLine
+        ? 'browser-offline'
+        : 'server-unavailable';
+      this.bootError = this.bootLoaded ? '' : this.message(cause);
     } finally {
       this.booting = false;
     }
@@ -2526,6 +2593,8 @@ class AppState {
   dispose() {
     document.removeEventListener('click', this.onDocumentClick);
     document.removeEventListener('keydown', this.onGlobalKeydown);
+    window.removeEventListener('online', this.onBrowserOnline);
+    window.removeEventListener('offline', this.onBrowserOffline);
     theme.dispose();
     router.dispose();
     if (this.generationPollTimer) clearInterval(this.generationPollTimer);

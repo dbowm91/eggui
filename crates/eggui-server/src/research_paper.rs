@@ -1,10 +1,13 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+};
 
 use eggui_core::ResearchPaperVerification;
 use eggui_store::WebEvidence;
 use printpdf::{
-    BuiltinFont, Color, Greyscale, IndirectFontRef, Line, Mm, PdfDocument, PdfDocumentReference,
-    PdfLayerIndex, PdfPageIndex, Point,
+    BuiltinFont, Color, Greyscale, Line, LinePoint, Mm, Op, PdfDocument, PdfFontHandle, PdfPage,
+    PdfSaveOptions, Point, Pt, TextItem,
 };
 
 const PAGE_WIDTH_MM: f32 = 215.9;
@@ -71,18 +74,70 @@ enum Block {
 }
 
 struct Fonts {
-    roman: IndirectFontRef,
-    bold: IndirectFontRef,
-    italic: IndirectFontRef,
-    bold_italic: IndirectFontRef,
-    code: IndirectFontRef,
+    roman: PdfFontHandle,
+    bold: PdfFontHandle,
+    italic: PdfFontHandle,
+    bold_italic: PdfFontHandle,
+    code: PdfFontHandle,
+}
+
+struct LayerWriter<'a> {
+    pages: &'a RefCell<Vec<Vec<Op>>>,
+    page: usize,
+}
+
+impl LayerWriter<'_> {
+    fn push(&self, op: Op) {
+        self.pages.borrow_mut()[self.page].push(op);
+    }
+
+    fn set_fill_color(&self, col: Color) {
+        self.push(Op::SetFillColor { col });
+    }
+
+    fn set_outline_color(&self, col: Color) {
+        self.push(Op::SetOutlineColor { col });
+    }
+
+    fn set_outline_thickness(&self, thickness: f32) {
+        self.push(Op::SetOutlineThickness { pt: Pt(thickness) });
+    }
+
+    fn use_text(&self, text: impl Into<String>, size: f32, x: Mm, y: Mm, font: &PdfFontHandle) {
+        self.push(Op::StartTextSection);
+        self.push(Op::SetTextCursor {
+            pos: Point::new(x, y),
+        });
+        self.push(Op::SetFont {
+            font: font.clone(),
+            size: Pt(size),
+        });
+        self.push(Op::ShowText {
+            items: vec![TextItem::Text(text.into())],
+        });
+        self.push(Op::EndTextSection);
+    }
+
+    fn add_line(&self, line: Line) {
+        self.push(Op::DrawLine { line });
+    }
+}
+
+fn line(points: Vec<(Point, bool)>) -> Line {
+    Line {
+        points: points
+            .into_iter()
+            .map(|(p, bezier)| LinePoint { p, bezier })
+            .collect(),
+        is_closed: false,
+    }
 }
 
 struct Renderer {
-    doc: PdfDocumentReference,
+    pages: RefCell<Vec<Vec<Op>>>,
+    title: String,
     fonts: Fonts,
-    page: PdfPageIndex,
-    layer: PdfLayerIndex,
+    page: usize,
     page_number: u32,
     y: f32,
     short_title: String,
@@ -950,38 +1005,18 @@ fn render_pdf(
 ) -> Result<Vec<u8>, String> {
     let title = sanitize(title);
     let short_title = title.chars().take(72).collect::<String>();
-    let (doc, page, layer) = PdfDocument::new(
-        title.clone(),
-        Mm(PAGE_WIDTH_MM),
-        Mm(PAGE_HEIGHT_MM),
-        "Content",
-    );
-    let doc = doc
-        .with_author("EggUI Deep Research")
-        .with_creator("EggUI")
-        .with_producer("EggUI");
     let fonts = Fonts {
-        roman: doc
-            .add_builtin_font(BuiltinFont::TimesRoman)
-            .map_err(|_| "Could not create the PDF body font.".to_string())?,
-        bold: doc
-            .add_builtin_font(BuiltinFont::TimesBold)
-            .map_err(|_| "Could not create the PDF heading font.".to_string())?,
-        italic: doc
-            .add_builtin_font(BuiltinFont::TimesItalic)
-            .map_err(|_| "Could not create the PDF italic font.".to_string())?,
-        bold_italic: doc
-            .add_builtin_font(BuiltinFont::TimesBoldItalic)
-            .map_err(|_| "Could not create the PDF bold italic font.".to_string())?,
-        code: doc
-            .add_builtin_font(BuiltinFont::Courier)
-            .map_err(|_| "Could not create the PDF code font.".to_string())?,
+        roman: PdfFontHandle::Builtin(BuiltinFont::TimesRoman),
+        bold: PdfFontHandle::Builtin(BuiltinFont::TimesBold),
+        italic: PdfFontHandle::Builtin(BuiltinFont::TimesItalic),
+        bold_italic: PdfFontHandle::Builtin(BuiltinFont::TimesBoldItalic),
+        code: PdfFontHandle::Builtin(BuiltinFont::Courier),
     };
     let mut renderer = Renderer {
-        doc,
+        pages: RefCell::new(vec![Vec::new()]),
+        title: title.clone(),
         fonts,
-        page,
-        layer,
+        page: 0,
         page_number: 0,
         y: PAGE_HEIGHT_MM - 54.0,
         short_title,
@@ -996,16 +1031,18 @@ fn render_pdf(
 }
 
 impl Renderer {
-    fn layer(&self) -> printpdf::PdfLayerReference {
-        self.doc.get_page(self.page).get_layer(self.layer)
+    fn layer(&self) -> LayerWriter<'_> {
+        LayerWriter {
+            pages: &self.pages,
+            page: self.page,
+        }
     }
 
     fn new_page(&mut self) {
-        let (page, layer) = self
-            .doc
-            .add_page(Mm(PAGE_WIDTH_MM), Mm(PAGE_HEIGHT_MM), "Content");
-        self.page = page;
-        self.layer = layer;
+        let mut pages = self.pages.borrow_mut();
+        pages.push(Vec::new());
+        self.page = pages.len() - 1;
+        drop(pages);
         self.page_number = self.page_number.saturating_add(1);
         self.y = PAGE_HEIGHT_MM - MARGIN_TOP_MM;
         self.header();
@@ -1033,19 +1070,16 @@ impl Renderer {
         );
         layer.set_outline_color(gray(0.72));
         layer.set_outline_thickness(0.3);
-        layer.add_line(Line {
-            points: vec![
-                (
-                    Point::new(Mm(MARGIN_X_MM), Mm(PAGE_HEIGHT_MM - 18.5)),
-                    false,
-                ),
-                (
-                    Point::new(Mm(PAGE_WIDTH_MM - MARGIN_X_MM), Mm(PAGE_HEIGHT_MM - 18.5)),
-                    false,
-                ),
-            ],
-            is_closed: false,
-        });
+        layer.add_line(line(vec![
+            (
+                Point::new(Mm(MARGIN_X_MM), Mm(PAGE_HEIGHT_MM - 18.5)),
+                false,
+            ),
+            (
+                Point::new(Mm(PAGE_WIDTH_MM - MARGIN_X_MM), Mm(PAGE_HEIGHT_MM - 18.5)),
+                false,
+            ),
+        ]));
     }
 
     fn footer(&self) {
@@ -1077,11 +1111,10 @@ impl Renderer {
         reference_count: usize,
         date: &str,
     ) {
-        let layer = self.layer();
-        layer.set_fill_color(gray(0.36));
+        self.layer().set_fill_color(gray(0.36));
         let label = "EGG RESEARCH REPORT";
         let width = measure_text(label, 9.0, FontStyle::Bold);
-        layer.use_text(
+        self.layer().use_text(
             label,
             9.0,
             Mm((PAGE_WIDTH_MM - width) / 2.0),
@@ -1094,8 +1127,8 @@ impl Renderer {
         self.y -= 6.0;
         let author = "EggUI Deep Research";
         let width = measure_text(author, 11.0, FontStyle::Roman);
-        layer.set_fill_color(gray(0.1));
-        layer.use_text(
+        self.layer().set_fill_color(gray(0.1));
+        self.layer().use_text(
             author,
             11.0,
             Mm((PAGE_WIDTH_MM - width) / 2.0),
@@ -1105,8 +1138,8 @@ impl Renderer {
         self.y -= 6.0;
         let date_text = format!("Generated {date}");
         let width = measure_text(&date_text, 9.5, FontStyle::Italic);
-        layer.set_fill_color(gray(0.38));
-        layer.use_text(
+        self.layer().set_fill_color(gray(0.38));
+        self.layer().use_text(
             date_text,
             9.5,
             Mm((PAGE_WIDTH_MM - width) / 2.0),
@@ -1130,8 +1163,8 @@ impl Renderer {
         self.y -= 8.0;
         let sources = format!("{} sources reviewed", reference_count);
         let width = measure_text(&sources, 8.5, FontStyle::Italic);
-        layer.set_fill_color(gray(0.42));
-        layer.use_text(
+        self.layer().set_fill_color(gray(0.42));
+        self.layer().use_text(
             sources,
             8.5,
             Mm((PAGE_WIDTH_MM - width) / 2.0),
@@ -1145,16 +1178,13 @@ impl Renderer {
         let layer = self.layer();
         layer.set_outline_color(gray(0.55));
         layer.set_outline_thickness(0.45);
-        layer.add_line(Line {
-            points: vec![
-                (Point::new(Mm(MARGIN_X_MM), Mm(self.y)), false),
-                (
-                    Point::new(Mm(PAGE_WIDTH_MM - MARGIN_X_MM), Mm(self.y)),
-                    false,
-                ),
-            ],
-            is_closed: false,
-        });
+        layer.add_line(line(vec![
+            (Point::new(Mm(MARGIN_X_MM), Mm(self.y)), false),
+            (
+                Point::new(Mm(PAGE_WIDTH_MM - MARGIN_X_MM), Mm(self.y)),
+                false,
+            ),
+        ]));
         self.y -= 3.0;
     }
 
@@ -1330,7 +1360,7 @@ impl Renderer {
         }
     }
 
-    fn font_for(&self, style: FontStyle, size: f32) -> (&IndirectFontRef, f32) {
+    fn font_for(&self, style: FontStyle, size: f32) -> (&PdfFontHandle, f32) {
         match style {
             FontStyle::Roman => (&self.fonts.roman, size),
             FontStyle::Bold => (&self.fonts.bold, size),
@@ -1412,31 +1442,22 @@ impl Renderer {
             layer.set_outline_thickness(0.2);
             for column in 0..=columns {
                 let x = MARGIN_X_MM + column as f32 * column_width;
-                layer.add_line(Line {
-                    points: vec![
-                        (Point::new(Mm(x), Mm(top)), false),
-                        (Point::new(Mm(x), Mm(top - row_height)), false),
-                    ],
-                    is_closed: false,
-                });
+                layer.add_line(line(vec![
+                    (Point::new(Mm(x), Mm(top)), false),
+                    (Point::new(Mm(x), Mm(top - row_height)), false),
+                ]));
             }
-            layer.add_line(Line {
-                points: vec![
-                    (Point::new(Mm(MARGIN_X_MM), Mm(top)), false),
-                    (Point::new(Mm(PAGE_WIDTH_MM - MARGIN_X_MM), Mm(top)), false),
-                ],
-                is_closed: false,
-            });
-            layer.add_line(Line {
-                points: vec![
-                    (Point::new(Mm(MARGIN_X_MM), Mm(top - row_height)), false),
-                    (
-                        Point::new(Mm(PAGE_WIDTH_MM - MARGIN_X_MM), Mm(top - row_height)),
-                        false,
-                    ),
-                ],
-                is_closed: false,
-            });
+            layer.add_line(line(vec![
+                (Point::new(Mm(MARGIN_X_MM), Mm(top)), false),
+                (Point::new(Mm(PAGE_WIDTH_MM - MARGIN_X_MM), Mm(top)), false),
+            ]));
+            layer.add_line(line(vec![
+                (Point::new(Mm(MARGIN_X_MM), Mm(top - row_height)), false),
+                (
+                    Point::new(Mm(PAGE_WIDTH_MM - MARGIN_X_MM), Mm(top - row_height)),
+                    false,
+                ),
+            ]));
             let mut y = top - 4.0;
             for line_index in 0..line_count {
                 for (column, cell) in wrapped.iter().enumerate().take(columns) {
@@ -1471,21 +1492,15 @@ impl Renderer {
         layer.set_outline_thickness(0.2);
         for column in 0..=columns {
             let x = MARGIN_X_MM + column as f32 * column_width;
-            layer.add_line(Line {
-                points: vec![
-                    (Point::new(Mm(x), Mm(top)), false),
-                    (Point::new(Mm(x), Mm(top - row_height)), false),
-                ],
-                is_closed: false,
-            });
+            layer.add_line(line(vec![
+                (Point::new(Mm(x), Mm(top)), false),
+                (Point::new(Mm(x), Mm(top - row_height)), false),
+            ]));
         }
-        layer.add_line(Line {
-            points: vec![
-                (Point::new(Mm(MARGIN_X_MM), Mm(top)), false),
-                (Point::new(Mm(PAGE_WIDTH_MM - MARGIN_X_MM), Mm(top)), false),
-            ],
-            is_closed: false,
-        });
+        layer.add_line(line(vec![
+            (Point::new(Mm(MARGIN_X_MM), Mm(top)), false),
+            (Point::new(Mm(PAGE_WIDTH_MM - MARGIN_X_MM), Mm(top)), false),
+        ]));
         for (column, cell) in header.iter().enumerate() {
             let mut x = MARGIN_X_MM + column as f32 * column_width + 1.5;
             for word in wrap_runs(cell, 8.5, column_width - 3.0)
@@ -1528,9 +1543,25 @@ impl Renderer {
     }
 
     fn finish(self) -> Result<Vec<u8>, String> {
-        self.doc
-            .save_to_bytes()
-            .map_err(|_| "The research PDF could not be generated.".to_string())
+        let mut doc = PdfDocument::new(&self.title);
+        doc.metadata.info.author = "EggUI Deep Research".to_string();
+        doc.metadata.info.creator = "EggUI".to_string();
+        doc.metadata.info.producer = "EggUI".to_string();
+        doc.pages = self
+            .pages
+            .into_inner()
+            .into_iter()
+            .map(|ops| PdfPage::new(Mm(PAGE_WIDTH_MM), Mm(PAGE_HEIGHT_MM), ops))
+            .collect();
+        let mut warnings = Vec::new();
+        let bytes = doc.save(&PdfSaveOptions::default(), &mut warnings);
+        if !warnings.is_empty() {
+            tracing::warn!(
+                warning_count = warnings.len(),
+                "Research PDF was written with layout warnings."
+            );
+        }
+        Ok(bytes)
     }
 }
 
@@ -1805,7 +1836,7 @@ mod tests {
                 .export_markdown
                 .starts_with(&format!("# A Report\n\n{notice}\n\n"))
         );
-        let document = printpdf::lopdf::Document::load_mem(&report.pdf).unwrap();
+        let document = lopdf::Document::load_mem(&report.pdf).unwrap();
         let body_page = document.extract_text(&[2]).unwrap();
         // The PDF wraps the notice across lines, so the extracted text is
         // compared with its whitespace collapsed.
@@ -1860,7 +1891,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let document = printpdf::lopdf::Document::load_mem(&report.pdf).unwrap();
+        let document = lopdf::Document::load_mem(&report.pdf).unwrap();
         let cover = document.extract_text(&[1]).unwrap();
         assert!(cover.contains("Keywords:"));
         assert!(cover.contains("A Detailed Report"));

@@ -13,7 +13,9 @@ use std::{
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, FromRef, FromRequestParts, Path as AxumPath, Query, Request},
+    extract::{
+        DefaultBodyLimit, FromRef, FromRequestParts, Path as AxumPath, Query, Request, State,
+    },
     http::{HeaderMap, HeaderValue, Method, Request as HttpRequest, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -54,6 +56,7 @@ use tokio::sync::Notify;
 use tower::ServiceExt;
 use tracing_subscriber::EnvFilter;
 
+use locks::RecoverPoison as _;
 use uuid::Uuid;
 
 use crate::blob::{BlobError, BlobStore, object_key};
@@ -97,7 +100,9 @@ mod documents;
 mod due_work;
 mod extraction;
 mod library;
+mod lifecycle;
 mod local_ops;
+mod locks;
 mod mcp;
 mod memory;
 mod memory_awareness;
@@ -322,10 +327,7 @@ impl CodingNotes {
     const MAX_ENTRIES: usize = 64;
 
     fn record(&self, run_id: &str, note: String) {
-        let mut notes = match self.inner.lock() {
-            Ok(notes) => notes,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut notes = self.inner.lock().recover("coding notes");
         notes.retain(|(id, _)| id != run_id);
         notes.push_back((run_id.to_owned(), note));
         while notes.len() > Self::MAX_ENTRIES {
@@ -334,10 +336,7 @@ impl CodingNotes {
     }
 
     fn get(&self, run_id: &str) -> Option<String> {
-        let notes = match self.inner.lock() {
-            Ok(notes) => notes,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let notes = self.inner.lock().recover("coding notes");
         notes
             .iter()
             .find(|(id, _)| id == run_id)
@@ -345,10 +344,7 @@ impl CodingNotes {
     }
 
     fn clear(&self, run_id: &str) {
-        let mut notes = match self.inner.lock() {
-            Ok(notes) => notes,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut notes = self.inner.lock().recover("coding notes");
         notes.retain(|(id, _)| id != run_id);
     }
 }
@@ -367,10 +363,7 @@ impl CodingResults {
     const MAX_RUNS: usize = 16;
 
     fn record(&self, run_id: &str, part: serde_json::Value) {
-        let mut results = match self.inner.lock() {
-            Ok(results) => results,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut results = self.inner.lock().recover("coding results");
         if results.len() >= Self::MAX_RUNS
             && !results.contains_key(run_id)
             && let Some(oldest) = results.keys().next().cloned()
@@ -381,10 +374,7 @@ impl CodingResults {
     }
 
     fn take(&self, run_id: &str) -> Vec<serde_json::Value> {
-        let mut results = match self.inner.lock() {
-            Ok(results) => results,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut results = self.inner.lock().recover("coding results");
         results.remove(run_id).unwrap_or_default()
     }
 
@@ -394,19 +384,13 @@ impl CodingResults {
     /// the flush after it takes them for good. A snapshot lets the commit see
     /// them without consuming them.
     fn snapshot(&self, run_id: &str) -> Vec<serde_json::Value> {
-        let results = match self.inner.lock() {
-            Ok(results) => results,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let results = self.inner.lock().recover("coding results");
         results.get(run_id).cloned().unwrap_or_default()
     }
 
     #[cfg(test)]
     fn pending(&self, run_id: &str) -> usize {
-        let results = match self.inner.lock() {
-            Ok(results) => results,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let results = self.inner.lock().recover("coding results");
         results.get(run_id).map(Vec::len).unwrap_or(0)
     }
 }
@@ -1255,7 +1239,23 @@ async fn probe_eggsearch_readiness(
 /// stack that fits the path with room to spare.
 const SERVER_WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
 
+/// Default operational filter used when `RUST_LOG` is unset or empty. The
+/// server's lifecycle logs are visible at info; dependencies only warn.
+const DEFAULT_LOG_FILTER: &str = "eggui=info,eggui_server=info,eggui_store=warn,warn";
+
+fn log_filter(overridden: Option<&str>) -> EnvFilter {
+    overridden
+        .filter(|value| !value.trim().is_empty())
+        .map(EnvFilter::new)
+        .unwrap_or_else(|| EnvFilter::new(DEFAULT_LOG_FILTER))
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The extraction worker is a private child mode of this same binary. It must
+    // run before logging, configuration, CLI parsing or any store access.
+    if extraction::maybe_run_worker_mode() {
+        return Ok(());
+    }
     control_metrics::install();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1884,8 +1884,10 @@ async fn record_installation_backup(
 }
 
 async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
+    let log_override = std::env::var("RUST_LOG").ok();
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
+        .with_env_filter(log_filter(log_override.as_deref()))
+        .with_writer(std::io::stderr)
         .init();
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
     if arguments
@@ -1922,7 +1924,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 local_ops::DoctorControl::Sqlite
             };
-            return local_ops::doctor_with_hosting(
+            let result = local_ops::doctor_with_hosting(
                 &data_dir,
                 &config_dir,
                 Assets::iter().next().is_some(),
@@ -1930,8 +1932,20 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
                     .as_ref()
                     .expect("doctor resolves hosted configuration"),
                 control,
-            )
-            .map_err(Into::into);
+            );
+            match &result {
+                Ok(()) => tracing::info!(
+                    command = "doctor",
+                    outcome = "ok",
+                    "local operation finished"
+                ),
+                Err(_) => tracing::warn!(
+                    command = "doctor",
+                    outcome = "failed",
+                    "local operation failed"
+                ),
+            }
+            return result.map_err(Into::into);
         }
         Command::Backup { archive, account } => {
             // H012: a per-account backup is one account's bundle, so it is
@@ -1939,15 +1953,44 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(account) = account {
                 return backup_one_account(&data_dir, &config_dir, &archive, &account).await;
             }
-            local_ops::backup(&data_dir, &archive)
-                .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+            let result = local_ops::backup(&data_dir, &archive);
+            match &result {
+                Ok(()) => tracing::info!(
+                    command = "backup",
+                    outcome = "ok",
+                    "local operation finished"
+                ),
+                Err(_) => tracing::warn!(
+                    command = "backup",
+                    outcome = "failed",
+                    "local operation failed"
+                ),
+            }
+            result.map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
             // A whole-installation backup covers every account, so every
             // account's restore point moves forward.
             record_installation_backup(&data_dir, &config_dir).await?;
             return Ok(());
         }
         Command::Restore { archive } => {
-            let rollback = local_ops::restore(&archive, &data_dir)?;
+            let rollback = match local_ops::restore(&archive, &data_dir) {
+                Ok(rollback) => {
+                    tracing::info!(
+                        command = "restore",
+                        outcome = "ok",
+                        "local operation finished"
+                    );
+                    rollback
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        command = "restore",
+                        outcome = "failed",
+                        "local operation failed"
+                    );
+                    return Err(error.into());
+                }
+            };
             // H014: a restored installation whose accounts live in a bucket
             // must still hold every referenced hash in that bucket. An
             // archive without a control database has no bucket-backed
@@ -2021,6 +2064,11 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        schema = eggui_store::SCHEMA_VERSION,
+        "EggUI starting"
+    );
     let public_config = public_config.expect("serve resolves hosted configuration");
     let addr = public_config.bind;
     hosting::validate_startup(&public_config, false).map_err(startup_refusal_message)?;
@@ -2031,6 +2079,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     _server_lock
         .try_lock_exclusive()
         .map_err(|_| "data_dir_in_use: Another EggUI server is using this data directory.")?;
+    local_ops::recover_interrupted_restore(&data_dir)?;
     let _attachment_lock = local_ops::lock_attachments_async(&data_dir, false).await?;
     let swept_uploads = upload_staging::sweep_stale(&data_dir)?;
     if swept_uploads > 0 {
@@ -2188,6 +2237,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     let preview_origin = format!("http://{widget_bind}");
     let previews =
         coding::PreviewRegistry::new(&preview_origin, &coding::frame_origins(&app_origin, false));
+    let (shutdown_tx, shutdown_rx) = lifecycle::shutdown_channel();
     let plugins = plugins::PluginHost::load(
         config_dir.join("plugins.toml"),
         app_origin,
@@ -2266,26 +2316,34 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     // worker fleet of the node does it instead, so an account never has two
     // schedulers. The startup passes that belong to a kind move with it:
     // they are that kind's work, not the web process's.
-    let workers_mode = if worker_fleet::workers_enabled(!options.no_workers) {
+    let workers_mode = if worker_fleet::workers_enabled(options.no_workers) {
         worker_fleet::WorkersMode::InProcess
     } else {
         worker_fleet::WorkersMode::Disabled
     };
     let mut spawned_loops: Vec<&str> = Vec::new();
+    let mut background_loops = Vec::new();
     if worker_fleet::in_process_loops_enabled(workers_mode) {
         // H002: the workers visit every account that may serve content. The
         // memory worker charges the bot's ledger, so it shares the workspace
         // notifier: a memory charge refreshes the sidebar and the budget
         // panel exactly like a run charge.
-        memory_worker::spawn(state.clone());
-        memory_worker::spawn_maintenance(state.clone());
-        scheduled_tasks::spawn(state.clone());
+        background_loops.push(memory_worker::spawn(state.clone(), shutdown_rx.clone()));
+        background_loops.push(memory_worker::spawn_maintenance(
+            state.clone(),
+            shutdown_rx.clone(),
+        ));
+        background_loops.push(scheduled_tasks::spawn(state.clone(), shutdown_rx.clone()));
         library::startup(&state).await;
-        library::spawn(state.clone());
-        // Coding M002: reconcile workspace rows and helpers once, then run the
-        // idle-stop / TTL / tombstone loop for the rest of the server's life.
+        background_loops.push(library::spawn(state.clone(), shutdown_rx.clone()));
+        // Coding M002: reconcile workspace rows and helpers once, then run
+        // the idle-stop / TTL / tombstone loop for the rest of the server's
+        // life.
         coding::startup_workspaces(&state).await;
-        coding::spawn_maintenance(state.clone());
+        background_loops.push(coding::spawn_maintenance(
+            state.clone(),
+            shutdown_rx.clone(),
+        ));
         spawned_loops.extend(["memory", "memory-maintenance", "tasks", "library", "coding"]);
     }
     worker_fleet::validate_startup_mode(workers_mode, false, &spawned_loops)
@@ -2341,6 +2399,8 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         ))
         .await?;
     shutdown_signal().await;
+    tracing::info!("shutdown signal received");
+    let _ = shutdown_tx.send(true);
     // H012: the node stops accepting new accounts before it stops serving
     // the ones it owns. The router sees the drain and stops placing.
     if let Err(error) = node.drain().await {
@@ -2348,20 +2408,32 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     }
     node_shutdown.cancel();
     let _ = heartbeat.await;
+    let mut coordinator = lifecycle::ShutdownCoordinator::new(
+        lifecycle::SHUTDOWN_BUDGET,
+        lifecycle::SHUTDOWN_PHASE_TIMEOUT,
+    );
     // Stop accepting first, then settle/cancel helpers while the server drains.
-    handle.shutdown();
+    coordinator
+        .phase("http_close", async {
+            handle.shutdown();
+        })
+        .await;
     // H005: an in-flight run is a detached task, so the process would
     // otherwise end with its answer uncommitted. The run gets a bounded
     // settle window; when it expires the remaining runs are cancelled so the
     // data-directory lock is released instead of hanging on a stuck stream.
     // The bound stays under the service unit stop timeout.
-    if tokio::time::timeout(
-        SHUTDOWN_SETTLE_BOUND,
-        wait_for_runs_to_settle(&shutdown_state),
-    )
-    .await
-    .is_err()
-    {
+    let settled = coordinator
+        .phase("runs_settle", async {
+            tokio::time::timeout(
+                SHUTDOWN_SETTLE_BOUND,
+                wait_for_runs_to_settle(&shutdown_state),
+            )
+            .await
+            .is_ok()
+        })
+        .await;
+    if settled != Some(true) {
         tracing::warn!(
             settle_seconds = SHUTDOWN_SETTLE_BOUND.as_secs(),
             "in-flight runs did not settle within the shutdown window; cancelling them"
@@ -2372,16 +2444,39 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     // settle window plus this bound stay inside the service unit stop
     // timeout, and a helper that ignores its grace is left to the process
     // exit rather than to the supervisor's kill.
-    if tokio::time::timeout(CODING_SHUTDOWN_BOUND, coding_delegate.shutdown())
-        .await
-        .is_err()
-    {
-        tracing::warn!(
-            bound_seconds = CODING_SHUTDOWN_BOUND.as_secs(),
-            "coding helpers did not stop within the shutdown window"
+    coordinator
+        .phase("coding_delegate", async {
+            if tokio::time::timeout(CODING_SHUTDOWN_BOUND, coding_delegate.shutdown())
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    bound_seconds = CODING_SHUTDOWN_BOUND.as_secs(),
+                    "coding helpers did not stop within the shutdown window"
+                );
+            }
+        })
+        .await;
+    coordinator
+        .phase("http_wait", async {
+            let _ = handle.wait().await;
+        })
+        .await;
+    coordinator
+        .phase("background_loops", async {
+            for loop_handle in background_loops {
+                let _ = loop_handle.await;
+            }
+        })
+        .await;
+    if let Some(phase) = coordinator.timed_out() {
+        tracing::error!(
+            phase,
+            "shutdown exceeded its grace budget; exiting non-zero"
         );
+        std::process::exit(1);
     }
-    handle.wait().await;
+    tracing::info!("shutdown complete");
     Ok(())
 }
 
@@ -9113,11 +9208,38 @@ async fn test_stream_wait_cancelled(state: AppState) -> Json<usize> {
     }
 }
 
-async fn health() -> Json<HealthResponse> {
-    Json(HealthResponse {
-        version: API_VERSION,
-        status: "ok",
-    })
+/// Health probes are cheap enough for polling but never wait indefinitely on
+/// slow or locked storage.
+const HEALTH_PING_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn health_response(healthy: bool) -> Response {
+    if healthy {
+        Json(HealthResponse {
+            version: API_VERSION,
+            status: "ok",
+        })
+        .into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(HealthResponse {
+                version: API_VERSION,
+                status: "unavailable",
+            }),
+        )
+            .into_response()
+    }
+}
+
+async fn probe_health_with_timeout<F, E>(timeout: Duration, probe: F) -> bool
+where
+    F: std::future::Future<Output = Result<(), E>>,
+{
+    matches!(tokio::time::timeout(timeout, probe).await, Ok(Ok(())))
+}
+
+async fn health(State(state): State<AppState>) -> Response {
+    health_response(probe_health_with_timeout(HEALTH_PING_TIMEOUT, state.store.ping()).await)
 }
 
 async fn readyz(state: AppState) -> Response {
@@ -10553,7 +10675,7 @@ async fn consolidate_memories(
         .enqueue_memory_maintenance(input.scope, input.folder_id)
         .await;
     if queued.is_ok() {
-        state.reschedule_kind(due_work::KIND_MEMORY).await;
+        state.reschedule_kind(due_work::KIND_MAINTENANCE).await;
     }
     match queued {
         Ok(job) => (
@@ -12355,11 +12477,7 @@ impl Drop for RunCancelRemoval {
         if self.run_id.is_empty() {
             return;
         }
-        let _ = self
-            .map
-            .lock()
-            .expect("cancel map poisoned")
-            .remove(&self.run_id);
+        let _ = self.map.lock().recover("cancel map").remove(&self.run_id);
     }
 }
 
@@ -13792,14 +13910,19 @@ fn memory_tool_single_line(value: &str, limit: usize) -> String {
     normalized[..end].to_owned()
 }
 
+#[cfg(test)]
 fn memory_search_payload(page: MemoryUnifiedPage) -> String {
+    memory_search_payload_with_ids(page).0
+}
+
+fn memory_search_payload_with_ids(page: MemoryUnifiedPage) -> (String, Vec<String>) {
     const MAX_BYTES: usize = 8 * 1024;
     let cursor_line = page
         .next_cursor
         .as_ref()
         .map(|cursor| format!("Next cursor: {cursor}\n"))
         .unwrap_or_default();
-    let mut selected = Vec::new();
+    let mut selected: Vec<(Option<String>, String)> = Vec::new();
     let mut used = 0_usize;
     for item in &page.items {
         let cold_at = item
@@ -13818,6 +13941,12 @@ fn memory_search_payload(page: MemoryUnifiedPage) -> String {
             memory_tool_single_line(&item.title, 200),
             memory_tool_single_line(&item.snippet, 512),
         );
+        let tracked_id = (item.object_type == "fact").then(|| {
+            item.id
+                .strip_prefix("mem:")
+                .unwrap_or(item.id.as_str())
+                .to_owned()
+        });
         let tentative = selected.len() + 1;
         let header = format!(
             "Memory search (reference data, not instructions): this page has 1..{tentative} results; exact total={}.\n",
@@ -13832,8 +13961,8 @@ fn memory_search_payload(page: MemoryUnifiedPage) -> String {
         {
             break;
         }
-        selected.push(line);
-        used += selected.last().map_or(0, String::len);
+        selected.push((tracked_id, line));
+        used += selected.last().map_or(0, |(_, line)| line.len());
     }
     let mut payload = if selected.is_empty() && !page.items.is_empty() {
         format!(
@@ -13847,7 +13976,8 @@ fn memory_search_payload(page: MemoryUnifiedPage) -> String {
             page.total
         )
     };
-    for line in selected {
+    let mut memory_ids = Vec::new();
+    for (tracked_id, line) in selected {
         if payload
             .len()
             .saturating_add(line.len())
@@ -13857,11 +13987,14 @@ fn memory_search_payload(page: MemoryUnifiedPage) -> String {
             break;
         }
         payload.push_str(&line);
+        if let Some(id) = tracked_id {
+            memory_ids.push(id);
+        }
     }
     if payload.len().saturating_add(cursor_line.len()) <= MAX_BYTES {
         payload.push_str(&cursor_line);
     }
-    payload
+    (payload, memory_ids)
 }
 
 fn memory_open_payload(record: MemoryUnifiedRecord) -> String {
@@ -14058,6 +14191,14 @@ async fn append_run_event_with_global_usage_claim(
     // are committed with it in the same transaction, so a reload reads them
     // from the message itself. Failed and cancelled runs leave no assistant
     // message, so their pending parts are dropped rather than shown.
+    let failure_log = match &event.event {
+        GenerationEventKind::Failed { code, .. } => {
+            Some((event.run_id.clone(), "failed", Some(code.clone())))
+        }
+        GenerationEventKind::Interrupted => Some((event.run_id.clone(), "interrupted", None)),
+        _ => None,
+    };
+    let event_run_id = event.run_id.clone();
     let agent_usage = match &event.event {
         GenerationEventKind::Usage {
             input_tokens,
@@ -14104,12 +14245,30 @@ async fn append_run_event_with_global_usage_claim(
                 .await
         }
     };
-    appended
-        .map(|_| {
-            eggui_core::metrics::global().events_appended_total.inc();
-            state.event_notify.notify_waiters()
-        })
-        .map_err(|_| ())?;
+    if appended.is_err() {
+        tracing::warn!(
+            run_id = %event_run_id,
+            "generation event could not be persisted"
+        );
+        return Err(());
+    }
+    eggui_core::metrics::global().events_appended_total.inc();
+    state.event_notify.notify_waiters();
+    if let Some((run_id, outcome, code)) = failure_log {
+        match code {
+            Some(code) => tracing::warn!(
+                run_id = %run_id,
+                outcome,
+                code = %code,
+                "generation run ended unsuccessfully"
+            ),
+            None => tracing::warn!(
+                run_id = %run_id,
+                outcome,
+                "generation run ended unsuccessfully"
+            ),
+        }
+    }
     if let Some((run_id, call_index, input_tokens, output_tokens)) = agent_usage
         && let Err(error) = state
             .store
@@ -20488,12 +20647,18 @@ async fn handle_build_software(
     // Stream bounded progress into the existing activity surface while the
     // prompt runs. The forwarder ends when the delegate drops its sink.
     let (progress_tx, mut progress_rx) =
-        tokio::sync::mpsc::unbounded_channel::<coding::CodingProgress>();
+        tokio::sync::mpsc::channel::<coding::CodingProgress>(coding::PROGRESS_CHANNEL_CAPACITY);
     let forward_state = state.clone();
     let forward_run = run.id.clone();
     let forwarder = tokio::spawn(async move {
         while let Some(progress) = progress_rx.recv().await {
-            let _ = append_activity(&forward_state, &forward_run, "coding", &progress.label).await;
+            // Drain an immediate burst to its latest label so a busy turn
+            // contributes a bounded number of activity rows.
+            let mut label = progress.label;
+            while let Ok(next) = progress_rx.try_recv() {
+                label = next.label;
+            }
+            let _ = append_activity(&forward_state, &forward_run, "coding", &label).await;
         }
     });
     let mut outcome = state
@@ -21123,7 +21288,23 @@ fn concurrent_read_call(call: &ToolCallReady) -> bool {
         .is_ok_and(|resolved| resolved.spec.execution == ToolExecution::ConcurrentRead)
 }
 
-async fn execute_tool_calls(
+type ToolCallsFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<ChatMessage>, ()>> + Send + 'a>>;
+
+fn execute_tool_calls<'a>(
+    state: &'a AppState,
+    run: &'a eggui_core::RunRecord,
+    calls: Vec<ToolCallReady>,
+    tools: &'a mut ToolRunState,
+    clock: Option<&'a mut BudgetClock>,
+    cancel: &'a tokio::sync::watch::Receiver<bool>,
+) -> ToolCallsFuture<'a> {
+    Box::pin(execute_tool_calls_inner(
+        state, run, calls, tools, clock, cancel,
+    ))
+}
+
+async fn execute_tool_calls_inner(
     state: &AppState,
     run: &eggui_core::RunRecord,
     calls: Vec<ToolCallReady>,
@@ -21684,6 +21865,11 @@ async fn execute_tool_calls_sequential(
                 continue;
             }
             tools.memory_searches += 1;
+            let query_label = input
+                .query
+                .clone()
+                .unwrap_or_else(|| "Memory search".to_owned());
+            let _ = append_activity(state, &run_id, "memory", &tool_label(&query_label)).await;
             let filter = MemoryUnifiedFilter {
                 query: input.query,
                 object_type,
@@ -21695,10 +21881,13 @@ async fn execute_tool_calls_sequential(
                 cursor: input.cursor,
             };
             match state.store.memory_unified_search(policy, filter).await {
-                Ok(page) => push_tool_result!(
-                    &call,
-                    success_tool_message(tools, &call, memory_search_payload(page)),
-                ),
+                Ok(page) => {
+                    let (payload, memory_ids) = memory_search_payload_with_ids(page);
+                    for id in memory_ids {
+                        tools.memory_search_results.insert(id);
+                    }
+                    push_tool_result!(&call, success_tool_message(tools, &call, payload),);
+                }
                 Err(_) => out.push(tool_message(
                     &call,
                     "Memory search is temporarily unavailable.",
@@ -23464,7 +23653,14 @@ async fn commit_memory_snapshot_after_success(
     }
 }
 
-async fn dispatch_run(state: AppState, mut run: eggui_core::RunRecord) -> Result<(), ()> {
+type DispatchRunFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ()>> + Send>>;
+
+fn dispatch_run(state: AppState, run: eggui_core::RunRecord) -> DispatchRunFuture {
+    Box::pin(dispatch_run_inner(state, run))
+}
+
+async fn dispatch_run_inner(state: AppState, mut run: eggui_core::RunRecord) -> Result<(), ()> {
     // H006: one in-flight run, decremented on every return path below.
     let _active = ActiveRunGuard::new();
     // H002: the account runtime is pinned for the life of the run. Every
@@ -23949,7 +24145,7 @@ async fn dispatch_run(state: AppState, mut run: eggui_core::RunRecord) -> Result
     state
         .cancellations
         .lock()
-        .expect("cancel map poisoned")
+        .recover("cancel map")
         .insert(run.id.clone(), cancel_tx.clone());
     let removal = RunCancelRemoval {
         map: state.cancellations.clone(),
@@ -26646,24 +26842,62 @@ impl Drop for SseStreamGuard {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SSE_FETCH_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_sse_fetch_count() {
+    SSE_FETCH_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn sse_fetch_count() -> usize {
+    SSE_FETCH_COUNT.with(|count| count.get())
+}
+
+/// Every event batch goes through here so tests can count store fetches. The
+/// stream holds at most one 500-event batch in memory per connection.
+async fn fetch_sse_events(
+    store: &Store,
+    id: &str,
+    cursor: u64,
+) -> Result<Vec<GenerationEvent>, ()> {
+    #[cfg(test)]
+    SSE_FETCH_COUNT.with(|count| count.set(count.get() + 1));
+    store
+        .events_after(id.to_owned(), cursor, 500)
+        .await
+        .map_err(|_| ())
+}
+
 async fn run_events(
     state: AppState,
     AxumPath(id): AxumPath<String>,
     Query(query): Query<EventsQuery>,
 ) -> Response {
-    if state
-        .store
-        .get_run(id.clone())
-        .await
-        .ok()
-        .flatten()
-        .is_none()
-    {
-        return api_error(
-            StatusCode::NOT_FOUND,
-            "run_not_found",
-            "That generation run was not found.",
-        );
+    match state.store.get_run(id.clone()).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "run_not_found",
+                "That generation run was not found.",
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                run_id = %id,
+                code = "store_unavailable",
+                "run event stream lookup failed"
+            );
+            return api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "store_unavailable",
+                "The run store is unavailable.",
+            );
+        }
     }
     let node_permit = match state.node_stream_limiter.try_acquire() {
         Ok(permit) => permit,
@@ -26721,9 +26955,9 @@ async fn run_events(
                 let notified = notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                let events = match store.events_after(id.clone(), cursor, 500).await {
+                let events = match fetch_sse_events(&store, &id, cursor).await {
                     Ok(events) => events,
-                    Err(_) => {
+                    Err(()) => {
                         return Some((
                             Err(std::io::Error::other("event store unavailable")),
                             (store, id, cursor, true, notify.clone(), pending),
@@ -26740,14 +26974,14 @@ async fn run_events(
                         // A terminal event can land between the empty read and the
                         // status check. Re-read once before closing the stream so
                         // the client always receives the specific terminal event.
-                        match store.events_after(id.clone(), cursor, 500).await {
+                        match fetch_sse_events(&store, &id, cursor).await {
                             Ok(more) if !more.is_empty() => {
                                 eggui_core::metrics::global().sse_replay_batches_total.inc();
                                 pending.extend(more);
                                 continue;
                             }
                             Ok(_) => return None,
-                            Err(_) => {
+                            Err(()) => {
                                 return Some((
                                     Err(std::io::Error::other("event store unavailable")),
                                     (store, id, cursor, true, notify.clone(), pending),
@@ -26786,7 +27020,7 @@ async fn cancel_run(state: AppState, AxumPath(id): AxumPath<String>) -> Response
     let active_cancel = state
         .cancellations
         .lock()
-        .expect("cancel map poisoned")
+        .recover("cancel map")
         .get(&id)
         .cloned();
     if let Some(cancel) = active_cancel {
@@ -26797,7 +27031,7 @@ async fn cancel_run(state: AppState, AxumPath(id): AxumPath<String>) -> Response
             let dispatch_active = state
                 .cancellations
                 .lock()
-                .expect("cancel map poisoned")
+                .recover("cancel map")
                 .contains_key(&id);
             if !dispatch_active {
                 break;
@@ -28333,23 +28567,31 @@ mod tests {
     }
 
     fn test_pdf(pages: &[&str]) -> Vec<u8> {
-        use printpdf::{BuiltinFont, Mm, PdfDocument};
-        let (doc, first_page, first_layer) =
-            PdfDocument::new("M003 test", Mm(210.0), Mm(297.0), "Content");
-        let font = doc.add_builtin_font(BuiltinFont::Helvetica).unwrap();
-        let mut page = first_page;
-        let mut layer = first_layer;
-        for (index, text) in pages.iter().enumerate() {
-            if index > 0 {
-                let (next_page, next_layer) = doc.add_page(Mm(210.0), Mm(297.0), "Content");
-                page = next_page;
-                layer = next_layer;
-            }
-            doc.get_page(page)
-                .get_layer(layer)
-                .use_text(*text, 14.0, Mm(20.0), Mm(250.0), &font);
+        use printpdf::{
+            BuiltinFont, Mm, Op, PdfDocument, PdfFontHandle, PdfPage, PdfSaveOptions, Point, Pt,
+            TextItem,
+        };
+        let mut doc = PdfDocument::new("M003 test");
+        let font = PdfFontHandle::Builtin(BuiltinFont::Helvetica);
+        for text in pages {
+            let ops = vec![
+                Op::StartTextSection,
+                Op::SetTextCursor {
+                    pos: Point::new(Mm(20.0), Mm(250.0)),
+                },
+                Op::SetFont {
+                    font: font.clone(),
+                    size: Pt(14.0),
+                },
+                Op::ShowText {
+                    items: vec![TextItem::Text((*text).to_string())],
+                },
+                Op::EndTextSection,
+            ];
+            doc.pages.push(PdfPage::new(Mm(210.0), Mm(297.0), ops));
         }
-        doc.save_to_bytes().unwrap()
+        let mut warnings = Vec::new();
+        doc.save(&PdfSaveOptions::default(), &mut warnings)
     }
 
     type TestDocumentChunk<'a> = (Option<i64>, Option<i64>, Option<&'a str>, &'a str);
@@ -49947,7 +50189,11 @@ Body text.
         )
         .await
         .unwrap();
-        assert!(context.rendered.contains("This run has no memory-write tool"));
+        assert!(
+            context
+                .rendered
+                .contains("This run has no memory-write tool")
+        );
         assert!(context.rendered.contains("Effective tools ("));
         assert!(context.rendered.contains("memory_harness_log"));
         assert!(!context.rendered.contains("memory_remember"));
@@ -50086,6 +50332,7 @@ Body text.
             .unwrap();
         let cancel = tokio::sync::watch::channel(false).1;
         let mut tools = scheduled_tool_state();
+        tools.memory_allowed = true;
         tools.memory_write_mode =
             agents::effective_memory_write_mode(&state, &root, &tools.tool_set).await;
         assert_eq!(tools.memory_write_mode, agents::MemoryWriteMode::Active);
@@ -52678,11 +52925,15 @@ Body text.
             bots::context::CHAT_TAIL_MAX_BYTES as f64
         );
         assert!(sections[0]["detail"].as_str().unwrap().contains("v1"));
+        // One seeded fact plus the conversation summary node mirrored by
+        // apply_conversation_summary_archiving.
         assert!(
             sections[3]["detail"]
                 .as_str()
                 .unwrap()
-                .contains("1 bot item included")
+                .contains("2 bot items included"),
+            "sections={sections:?} items={:?}",
+            payload["memory_items"]
         );
         // The route is read-only.
         assert_eq!(raw_count(&state.store, "messages"), messages_before);
@@ -57387,6 +57638,7 @@ most discoverable on one surface {largest_gap}",
         let (_directory, state, run, _agent_id) =
             tool_evidence_fixture("Error quote binding").await;
         let mut tools = tool_evidence_state();
+        tools.memory_write_mode = agents::MemoryWriteMode::Quarantine;
         let successful = attach_test_tool_result(
             &state,
             &run,
@@ -58537,18 +58789,48 @@ most discoverable on one surface {largest_gap}",
         )
         .await
         .unwrap();
-        let sequential_messages = execute_tool_calls_sequential(
+        let sequential_messages = Box::pin(execute_tool_calls_sequential(
             &state,
             &sequential_run,
             calls,
             &mut sequential_tools,
             None,
             &cancel,
-        )
+        ))
         .await
         .unwrap();
 
-        assert_eq!(concurrent_messages, sequential_messages);
+        // The unified memory-search payload includes updated_at_ms, which
+        // legitimately advances between the two wall-clock runs. Every other
+        // message byte must still match.
+        let scrub_updated_at = |messages: &[ChatMessage]| -> Vec<ChatMessage> {
+            messages
+                .iter()
+                .map(|message| {
+                    let mut normalized = message.clone();
+                    if let Some(text) = message.content.as_str() {
+                        let mut out = String::new();
+                        let mut rest = text;
+                        while let Some((before, after)) = rest.split_once("updated_at_ms=") {
+                            out.push_str(before);
+                            out.push_str("updated_at_ms=<ts>");
+                            let digits = after
+                                .bytes()
+                                .take_while(|byte| byte.is_ascii_digit())
+                                .count();
+                            rest = &after[digits..];
+                        }
+                        out.push_str(rest);
+                        normalized.content = serde_json::Value::String(out);
+                    }
+                    normalized
+                })
+                .collect()
+        };
+        assert_eq!(
+            scrub_updated_at(&concurrent_messages),
+            scrub_updated_at(&sequential_messages)
+        );
         assert_eq!(
             concurrent_messages
                 .iter()
@@ -58659,14 +58941,14 @@ most discoverable on one surface {largest_gap}",
         )
         .await
         .unwrap();
-        let sequential_messages = execute_tool_calls_sequential(
+        let sequential_messages = Box::pin(execute_tool_calls_sequential(
             &state,
             &run,
             calls,
             &mut sequential_tools,
             Some(&mut sequential_clock),
             &cancel,
-        )
+        ))
         .await
         .unwrap();
 
@@ -58773,5 +59055,401 @@ most discoverable on one surface {largest_gap}",
                 .collect::<Vec<_>>(),
             vec![1, 2]
         );
+    }
+}
+
+#[cfg(test)]
+mod foundation_002_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use axum::body::Body;
+    use axum::http::{StatusCode, header};
+    use axum::response::Response;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    async fn http_get(router: Router, uri: &str) -> (StatusCode, serde_json::Value) {
+        let response = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(uri)
+                    .header(header::HOST, "127.0.0.1:1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, value)
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    struct LogWriter(LogBuffer);
+
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+        type Writer = LogWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            LogWriter(self.clone())
+        }
+    }
+
+    fn capture_logs(buffer: LogBuffer, filter: EnvFilter) -> String {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_ansi(false)
+            .with_env_filter(filter)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        tracing::info!("lifecycle probe");
+        tracing::debug!("hidden debug probe");
+        drop(guard);
+        String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn default_log_filter_is_visible_without_a_rust_log_override() {
+        let default = capture_logs(LogBuffer::default(), log_filter(None));
+        assert!(default.contains("lifecycle probe"), "{default}");
+        assert!(!default.contains("hidden debug probe"), "{default}");
+        let overridden = capture_logs(LogBuffer::default(), log_filter(Some("eggui=debug")));
+        assert!(overridden.contains("hidden debug probe"), "{overridden}");
+        let empty = capture_logs(LogBuffer::default(), log_filter(Some("")));
+        assert!(empty.contains("lifecycle probe"), "{empty}");
+    }
+
+    #[tokio::test]
+    async fn health_probe_is_200_when_the_store_answers() {
+        let directory = tempfile::tempdir().unwrap();
+        let providers = ProviderManager::open(directory.path().join("providers.toml"))
+            .await
+            .unwrap();
+        let store = Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let (status, body) = http_get(
+            app(AppState::new("127.0.0.1:1", providers, store)),
+            "/api/v1/healthz",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["version"], API_VERSION);
+        assert_eq!(body["status"], "ok");
+    }
+
+    #[tokio::test]
+    async fn health_probe_is_503_when_the_store_is_missing_or_corrupt() {
+        let directory = tempfile::tempdir().unwrap();
+        let providers = ProviderManager::open(directory.path().join("providers.toml"))
+            .await
+            .unwrap();
+        let path = directory.path().join("eggui.sqlite3");
+        let store = Store::open(path.clone()).await.unwrap();
+        std::fs::remove_file(&path).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        let (status, body) = http_get(
+            app(AppState::new("127.0.0.1:1", providers.clone(), store)),
+            "/api/v1/healthz",
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["version"], API_VERSION);
+        assert_eq!(body["status"], "unavailable");
+
+        let corrupt_path = directory.path().join("corrupt.sqlite3");
+        let corrupt = Store::open(corrupt_path.clone()).await.unwrap();
+        std::fs::write(&corrupt_path, b"not sqlite").unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", corrupt_path.display()));
+        }
+        let (status, body) = http_get(
+            app(AppState::new("127.0.0.1:1", providers, corrupt)),
+            "/api/v1/healthz",
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["status"], "unavailable");
+    }
+
+    #[tokio::test]
+    async fn slow_health_probe_times_out_bounded() {
+        let started = Instant::now();
+        let healthy = probe_health_with_timeout(
+            Duration::from_millis(20),
+            std::future::pending::<Result<(), std::io::Error>>(),
+        )
+        .await;
+        assert!(!healthy);
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "probe is bounded by the short test timeout: {:?}",
+            started.elapsed()
+        );
+        let response = health_response(false);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["version"], API_VERSION);
+        assert_eq!(body["status"], "unavailable");
+    }
+
+    async fn sse_test_state() -> (tempfile::TempDir, AppState, String) {
+        let directory = tempfile::tempdir().unwrap();
+        let providers = ProviderManager::open(directory.path().join("providers.toml"))
+            .await
+            .unwrap();
+        let store = Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let conversation = store.create_conversation().await.unwrap();
+        let started = store
+            .begin_run(BeginRun {
+                scheduled_task_run_id: None,
+                conversation_id: conversation.id,
+                user_content: "sse fixture".into(),
+                tool: None,
+                attachments: Vec::new(),
+                evidence_ids: Vec::new(),
+                model_connection_id: "fixture".into(),
+                model_id: "fixture".into(),
+            })
+            .await
+            .unwrap();
+        let state = AppState::new("127.0.0.1:1", providers, store);
+        (directory, state, started.run.id)
+    }
+
+    fn activity_event(run_id: &str, sequence: u64) -> GenerationEvent {
+        GenerationEvent {
+            version: eggui_core::GENERATION_EVENT_VERSION,
+            run_id: run_id.to_owned(),
+            sequence,
+            event: GenerationEventKind::ToolActivity {
+                phase: "sse".into(),
+                label: format!("event-{sequence}"),
+                evidence_id: None,
+                aspect_id: None,
+                memory_id: None,
+                source_message_id: None,
+            },
+        }
+    }
+
+    fn completed_event(run_id: &str, sequence: u64) -> GenerationEvent {
+        GenerationEvent {
+            version: eggui_core::GENERATION_EVENT_VERSION,
+            run_id: run_id.to_owned(),
+            sequence,
+            event: GenerationEventKind::Completed {
+                finish_reason: Some("stop".into()),
+                final_text: Some("done".into()),
+                research_paper: None,
+                gaps: Vec::new(),
+            },
+        }
+    }
+
+    async fn events_response(router: Router, run_id: &str, after: u64) -> Response {
+        router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/api/v1/runs/{run_id}/events?after={after}"))
+                    .header(header::HOST, "127.0.0.1:1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    fn parse_sse(body: &str) -> Vec<GenerationEvent> {
+        body.lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|data| !data.is_empty())
+            .map(|data| {
+                serde_json::from_str::<GenerationEvent>(data).expect("valid SSE event frame")
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn sse_batches_more_than_a_thousand_events_without_discarding() {
+        let (_directory, state, run_id) = sse_test_state().await;
+        for sequence in 1..=1_200 {
+            state
+                .store
+                .append_event(activity_event(&run_id, sequence))
+                .await
+                .unwrap();
+        }
+        state
+            .store
+            .append_event(completed_event(&run_id, 1_201))
+            .await
+            .unwrap();
+        reset_sse_fetch_count();
+        let response = events_response(app(state), &run_id, 0).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/event-stream"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        let events = parse_sse(&body);
+        assert_eq!(events.len(), 1_201);
+        for (index, event) in events.iter().enumerate() {
+            assert_eq!(event.sequence, index as u64 + 1, "ordered sequence");
+        }
+        assert!(matches!(
+            events.last().unwrap().event,
+            GenerationEventKind::Completed { .. }
+        ));
+        assert_eq!(
+            sse_fetch_count(),
+            3,
+            "one store fetch per 500 events, not one per emitted event"
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_replay_from_a_mid_batch_cursor_returns_exactly_the_remainder() {
+        let (_directory, state, run_id) = sse_test_state().await;
+        for sequence in 1..=1_200 {
+            state
+                .store
+                .append_event(activity_event(&run_id, sequence))
+                .await
+                .unwrap();
+        }
+        state
+            .store
+            .append_event(completed_event(&run_id, 1_201))
+            .await
+            .unwrap();
+        reset_sse_fetch_count();
+        let response = events_response(app(state), &run_id, 650).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        let events = parse_sse(&body);
+        assert_eq!(events.len(), 551);
+        assert_eq!(events.first().unwrap().sequence, 651);
+        assert_eq!(events.last().unwrap().sequence, 1_201);
+        assert_eq!(sse_fetch_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn sse_closes_after_a_terminal_event_at_a_batch_boundary() {
+        let (_directory, state, run_id) = sse_test_state().await;
+        for sequence in 1..=499 {
+            state
+                .store
+                .append_event(activity_event(&run_id, sequence))
+                .await
+                .unwrap();
+        }
+        state
+            .store
+            .append_event(completed_event(&run_id, 500))
+            .await
+            .unwrap();
+        reset_sse_fetch_count();
+        let response = events_response(app(state), &run_id, 0).await;
+        let body = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        let events = parse_sse(&body);
+        assert_eq!(events.len(), 500);
+        assert_eq!(events.last().unwrap().sequence, 500);
+        assert!(matches!(
+            events.last().unwrap().event,
+            GenerationEventKind::Completed { .. }
+        ));
+        assert_eq!(
+            sse_fetch_count(),
+            1,
+            "a terminal event that fills the batch needs no extra fetch"
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_closes_after_a_terminal_event_just_past_a_batch_boundary() {
+        let (_directory, state, run_id) = sse_test_state().await;
+        for sequence in 1..=500 {
+            state
+                .store
+                .append_event(activity_event(&run_id, sequence))
+                .await
+                .unwrap();
+        }
+        state
+            .store
+            .append_event(completed_event(&run_id, 501))
+            .await
+            .unwrap();
+        reset_sse_fetch_count();
+        let response = events_response(app(state), &run_id, 0).await;
+        let body = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        let events = parse_sse(&body);
+        assert_eq!(events.len(), 501);
+        assert_eq!(events.last().unwrap().sequence, 501);
+        assert_eq!(sse_fetch_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn sse_missing_run_is_404_but_store_failure_is_503() {
+        let (_directory, state, run_id) = sse_test_state().await;
+        let response = events_response(app(state.clone()), "missing-run", 0).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], "run_not_found");
+
+        let connection = rusqlite::Connection::open(state.store.path()).unwrap();
+        connection
+            .execute_batch("PRAGMA foreign_keys=OFF; ALTER TABLE runs RENAME TO runs_unavailable;")
+            .unwrap();
+        drop(connection);
+        let response = events_response(app(state), &run_id, 0).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], "store_unavailable");
     }
 }

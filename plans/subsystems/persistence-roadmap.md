@@ -1,6 +1,6 @@
 # Local Persistence and Conversation Model Roadmap
 
-Status: M001 and M002 closed.
+Status: M001 and M002 closed; corrective plan 003 closed (2026-12-20).
 Refs: `plans/000-long-term-specification.md`, `plans/001-terminology-and-domain-model.md`, ADR-0001.
 
 ## Purpose / owner
@@ -21,6 +21,7 @@ Memory M001 adds migration `0009` for scoped memory items, memory FTS/entities, 
 
 - **M001 — SQLite conversation/branch/run persistence and recovery** (infrastructure; closed). Numbered v1 migration, typed APIs, checkpointing, replay cursor and killed-process recovery. See `plans/closure/persistence/001-status.md`.
 - **M002 — Local search, titles, organization and exports** (capability; closed; hard: M001, Chat M001 and Chat M002). SQLite FTS5, deterministic initial titles with manual override, pin/folder/archive, bounded JSON export/import and draft preservation. See `plans/closure/persistence/002-status.md`. Consistent live backup and attachment export remain Local Ops/Attachments scope.
+- **003 — SQLite connection and upgrade safety** (corrective; closed, 2026-12-20). Moves newer-schema refusal before any file-mutating pragma across initialize, backup, doctor and restore; makes every connection's pragmas explicit; adds bounded connection reuse; adds immutable-refusal, migration-atomicity and upgrade evidence. No migration; `SCHEMA_VERSION` stays 53. See [plan](../implementation/persistence/003-sqlite-connection-and-upgrade-safety.md) and [closure](../closure/persistence/003-status.md).
 
 ## User-visible exit / risks
 

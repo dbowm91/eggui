@@ -12,4 +12,4 @@ CREATE TABLE run_tool_evidence (
 );
 CREATE INDEX run_tool_evidence_agent_run_created ON run_tool_evidence(agent_id,run_id,created_at_ms);
 CREATE INDEX run_tool_evidence_expiry ON run_tool_evidence(expires_at_ms);
-PRAGMA user_version=51;
+PRAGMA user_version=76;

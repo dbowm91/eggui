@@ -1131,8 +1131,11 @@ pub(crate) async fn archive_agent(state: AppState, AxumPath(id): AxumPath<String
     };
     for run_id in run_ids {
         let _ = state.store.cancel_run(run_id.clone()).await;
-        if let Ok(cancellations) = state.cancellations.lock()
-            && let Some(sender) = cancellations.get(&run_id)
+        if let Some(sender) = state
+            .cancellations
+            .lock()
+            .recover("run cancellation map")
+            .get(&run_id)
         {
             let _ = sender.send(true);
         }
@@ -1335,8 +1338,11 @@ pub(crate) async fn cancel_task_group(state: AppState, AxumPath(id): AxumPath<St
         Ok(Some((group, run_ids))) => {
             for run_id in run_ids {
                 let _ = state.store.cancel_run(run_id.clone()).await;
-                if let Ok(cancellations) = state.cancellations.lock()
-                    && let Some(sender) = cancellations.get(&run_id)
+                if let Some(sender) = state
+                    .cancellations
+                    .lock()
+                    .recover("run cancellation map")
+                    .get(&run_id)
                 {
                     let _ = sender.send(true);
                 }
@@ -1737,8 +1743,11 @@ async fn reconcile_inner(state: &AppState) {
                 continue;
             }
             let _ = state.store.cancel_run(run_id.clone()).await;
-            if let Ok(cancellations) = state.cancellations.lock()
-                && let Some(sender) = cancellations.get(&run_id)
+            if let Some(sender) = state
+                .cancellations
+                .lock()
+                .recover("run cancellation map")
+                .get(&run_id)
             {
                 let _ = sender.send(true);
             }
@@ -2071,8 +2080,11 @@ async fn reconcile_inner(state: &AppState) {
                                 .await
                             {
                                 let _ = state.store.cancel_run(run_id.clone()).await;
-                                if let Ok(cancellations) = state.cancellations.lock()
-                                    && let Some(sender) = cancellations.get(&run_id)
+                                if let Some(sender) = state
+                                    .cancellations
+                                    .lock()
+                                    .recover("run cancellation map")
+                                    .get(&run_id)
                                 {
                                     let _ = sender.send(true);
                                 }
@@ -2525,7 +2537,7 @@ pub(crate) async fn build_agent_context(
         .map(|policy| policy.tools.as_slice())
         .unwrap_or(&[]);
     let tool_text = format!(
-        "Effective tools ({}; catalog policy, with runtime surface/readiness still applied): {}.",
+        "Effective tools ({}): {}.",
         effective_tools.len(),
         effective_tools.join(", ")
     );
@@ -2549,7 +2561,7 @@ pub(crate) async fn build_agent_context(
         .await
         .unwrap_or(0);
     let tool_budget_context = format!(
-        "Daily token budget: {} tokens. Spent today: {} tokens. Remaining: {} tokens. Budget increases must be requested upward with request_budget; the root budget is controlled by its owner. Delegation slots: {}. {}{}\n{}",
+        "Daily token budget: {} tokens. Spent today: {} tokens. Remaining: {} tokens. Use request_budget for increases; owner controls the root budget. Slots: {}. {}{}\n{}",
         agent.daily_token_budget,
         spent_today,
         agent.daily_token_budget.saturating_sub(spent_today).max(0),
@@ -2696,9 +2708,7 @@ pub(crate) async fn build_agent_context(
                 .quarantined_memory_segment(agent.id.clone())
                 .await
                 .unwrap_or_default();
-            let memory_tools_available = effective_tools
-                .iter()
-                .any(|tool| tool == "memory_search")
+            let memory_tools_available = effective_tools.iter().any(|tool| tool == "memory_search")
                 && effective_tools.iter().any(|tool| tool == "memory_open")
                 && crate::memory_awareness::memory_search_enabled(&state.store).await
                 && crate::memory_awareness::memory_open_enabled(&state.store).await;
@@ -3725,7 +3735,7 @@ async fn handle_ask_parent(
     state
         .agent_questions
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .recover("agent question map")
         .insert(message.id.clone(), sender);
     if !wake_parent(
         state,
@@ -3738,7 +3748,7 @@ async fn handle_ask_parent(
         state
             .agent_questions
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .recover("agent question map")
             .remove(&message.id);
         let _ = state
             .store
@@ -3767,7 +3777,7 @@ async fn handle_ask_parent(
     state
         .agent_questions
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .recover("agent question map")
         .remove(&message.id);
     match outcome {
         Outcome::Answer(Some(answer)) => super::success_tool_message(
@@ -3804,8 +3814,11 @@ async fn handle_ask_parent(
                     .close_agent_message(report.id, "closed".into())
                     .await;
             }
-            if let Ok(cancel_sender) = state.cancellations.lock()
-                && let Some(sender) = cancel_sender.get(&run.id)
+            if let Some(sender) = state
+                .cancellations
+                .lock()
+                .recover("run cancellation map")
+                .get(&run.id)
             {
                 let _ = sender.send(true);
             }
@@ -3853,7 +3866,7 @@ async fn handle_answer_agent(
             let sender = state
                 .agent_questions
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .recover("agent question map")
                 .remove(message_id);
             let resumed = sender.is_some_and(|sender| sender.send(Some(answer.to_owned())).is_ok());
             if !resumed
@@ -4810,16 +4823,6 @@ async fn handle_memory_remember(
     tools: &mut super::ToolRunState,
 ) -> eggui_integrations::openai::ChatMessage {
     let mode = tools.memory_write_mode;
-    if !tools.memory_allowed || !tools.tool_set.is_enabled("memory_remember") {
-        return super::tool_message(
-            call,
-            "memory_remember is unavailable while memory is off, incognito, or disallowed by policy.",
-        );
-    }
-    if tools.memory_remembers >= 4 {
-        return super::tool_message(call, "memory_remember is limited to four calls per run.");
-    }
-    tools.memory_remembers += 1;
     let Some(agent) = run_agent(state, run).await else {
         return memory_write_error(
             call,
@@ -4838,6 +4841,16 @@ async fn handle_memory_remember(
             "This run has no memory_remember write path in the agent's own scope.",
         );
     }
+    if !tools.memory_allowed || !tools.tool_set.is_enabled("memory_remember") {
+        return super::tool_message(
+            call,
+            "memory_remember is unavailable while memory is off, incognito, or disallowed by policy.",
+        );
+    }
+    if tools.memory_remembers >= 4 {
+        return super::tool_message(call, "memory_remember is limited to four calls per run.");
+    }
+    tools.memory_remembers += 1;
     let Some(value) = super::parse_tool_arguments(call, 12 * 1024) else {
         return super::tool_message(call, "Invalid memory_remember arguments.");
     };
@@ -5418,8 +5431,11 @@ fn tree_contains(nodes: &[eggui_store::AgentTreeNode], id: &str) -> bool {
 async fn cancel_agent_runs(state: &AppState, run_ids: Vec<String>) {
     for run_id in run_ids {
         let _ = state.store.cancel_run(run_id.clone()).await;
-        if let Ok(cancellations) = state.cancellations.lock()
-            && let Some(sender) = cancellations.get(&run_id)
+        if let Some(sender) = state
+            .cancellations
+            .lock()
+            .recover("run cancellation map")
+            .get(&run_id)
         {
             let _ = sender.send(true);
         }
@@ -7353,10 +7369,14 @@ mod tests {
                 .iter()
                 .all(|id| !id.starts_with("mem:mem:"))
         );
-        let ephemeral_context =
-            build_agent_context(&state, &ephemeral, MemoryWriteMode::None, resolved_catalog())
-                .await
-                .unwrap();
+        let ephemeral_context = build_agent_context(
+            &state,
+            &ephemeral,
+            MemoryWriteMode::None,
+            resolved_catalog(),
+        )
+        .await
+        .unwrap();
         assert!(!ephemeral_context.rendered.contains("AGENT MEMORY"));
         assert!(!ephemeral_context.rendered.contains(&note_title));
         assert!(ephemeral_context.memory_snapshot.is_none());
@@ -8426,5 +8446,4 @@ mod tests {
             "archived"
         );
     }
-
 }

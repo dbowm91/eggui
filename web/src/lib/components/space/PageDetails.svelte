@@ -220,7 +220,7 @@
   .space-asset-list, .space-revision-list, .space-chat-list { display: grid; gap: .55rem; margin: .5rem 0 0; padding: 0; list-style: none; }
   .space-asset-row { display: flex; align-items: center; gap: .5rem; min-width: 0; }
   .space-asset-row img, .space-asset-icon { width: 2.5rem; height: 2.5rem; object-fit: cover; border-radius: .35rem; background: var(--surface-hover, rgba(127,127,127,.12)); }
-  .space-asset-icon { display: grid; place-items: center; flex: 0 0 2.5rem; font-size: var(--fs-xs); color: var(--text-muted, #888); }
+  .space-asset-icon { display: grid; place-items: center; flex: 0 0 2.5rem; font-size: var(--fs-md); color: var(--text-muted, #888); }
   .space-asset-copy { display: grid; min-width: 0; flex: 1; font-size: var(--fs-md); }
   .space-asset-copy a, .space-asset-copy span { overflow: hidden; color: inherit; text-overflow: ellipsis; white-space: nowrap; }
   .space-asset-copy small { color: var(--text-muted, #888); overflow: hidden; text-overflow: ellipsis; }
@@ -235,9 +235,9 @@
   .space-revision-copy { display: flex; flex-wrap: wrap; align-items: center; gap: .2rem .35rem; min-width: 0; }
   .space-revision-copy small { width: 100%; color: var(--text-muted, #888); }
   .space-revision-copy .space-revision-note { color: var(--text, inherit); }
-  .space-agent-badge { font-size: var(--fs-sm); }
-  .space-bot-badge { font-size: var(--fs-sm); }
-  .space-run-id { max-width: 100%; overflow-wrap: anywhere; font-size: var(--fs-sm); }
+  .space-agent-badge { font-size: var(--fs-md); }
+  .space-bot-badge { font-size: var(--fs-md); }
+  .space-run-id { max-width: 100%; overflow-wrap: anywhere; font-size: var(--fs-md); }
   .space-revision-actions { display: flex; align-items: center; gap: .25rem; }
   .space-diff-select { border: 1px solid var(--border, rgba(127,127,127,.3)); border-radius: .35rem; padding: .25rem .4rem; color: inherit; background: transparent; cursor: pointer; }
   .space-diff-select[aria-pressed="true"] { background: var(--surface-hover, rgba(127,127,127,.15)); }
@@ -245,7 +245,7 @@
   .space-diff-lines { display: grid; gap: .15rem; margin: 0; padding: 0; list-style: none; }
   .space-diff-line { display: grid; grid-template-columns: 4.5rem minmax(0, 1fr); gap: .4rem; padding: .15rem .3rem; overflow-wrap: anywhere; }
   .space-diff-line code { white-space: pre-wrap; }
-  .space-diff-kind { font-size: var(--fs-sm); font-weight: 650; }
+  .space-diff-kind { font-size: var(--fs-md); font-weight: 650; }
   .space-diff-line--added { background: color-mix(in srgb, #268b48 12%, transparent); }
   .space-diff-line--removed { background: color-mix(in srgb, #c43e3e 12%, transparent); text-decoration: line-through; }
   .space-diff-line--added .space-diff-kind { color: #268b48; }

@@ -11,7 +11,28 @@ permissions:
   contents: read
 
 jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.89.0 --profile minimal
+      - name: Install pinned cargo-audit
+        run: cargo +1.89.0 install cargo-audit --version 0.23.0 --locked
+      - name: Rust advisory gate
+        run: cargo +1.89.0 audit
+      - name: Web advisory gate
+        run: npm audit --prefix web --audit-level=high
+
   package:
+    needs: audit
     strategy:
       fail-fast: false
       matrix:
@@ -23,15 +44,21 @@ jobs:
           - runner: macos-26
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 22.23.5
+          node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: web/package-lock.json
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.89.0 --profile minimal --component rustfmt --component clippy
+      - name: Install pinned SBOM generator
+        run: cargo +1.89.0 install cargo-cyclonedx --version 0.5.10 --locked
       - name: Install frontend dependencies and build embedded UI
         run: |
           npm ci --prefix web
@@ -49,7 +76,7 @@ jobs:
         working-directory: web
         run: |
           npx playwright install --with-deps chromium
-          npm run test:e2e
+          npm run test:e2e -- --project=chromium
       - name: Build native release binary
         run: cargo +1.89.0 build --locked --release -p eggui-server
       - name: Package and smoke test
@@ -62,15 +89,41 @@ jobs:
           cp docs/local-operations.md "$package_dir/LOCAL-OPERATIONS.md"
           release_name=$(printf '%s' "$GITHUB_REF_NAME" | tr '/' '-')
           archive="eggui-${release_name}-${{ matrix.target }}.tar.gz"
-          tar -czf "$archive" -C "$package_dir" .
-          shasum -a 256 "$archive" > "$archive.sha256"
+          mkdir -p dist
+          tar -czf "dist/$archive" -C "$package_dir" .
+          (cd dist && shasum -a 256 "$archive" > "$archive.sha256")
+          (cd dist && shasum -a 256 -c "$archive.sha256")
           extracted="$RUNNER_TEMP/eggui-extracted"
           mkdir -p "$extracted"
-          tar -xzf "$archive" -C "$extracted"
+          tar -xzf "dist/$archive" -C "$extracted"
           scripts/package-smoke.sh "$extracted/eggui"
-          mkdir -p dist
-          mv "$archive" "$archive.sha256" dist/
-      - uses: actions/upload-artifact@v4
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+      - name: Generate CycloneDX SBOMs
+        shell: bash
+        run: |
+          target="${{ matrix.target }}"
+          cargo +1.89.0 cyclonedx --manifest-path crates/eggui-server/Cargo.toml --target "$target" --format json --spec-version 1.5 --override-filename "eggui-rust-$target"
+          mv "crates/eggui-server/eggui-rust-$target.json" "dist/eggui-rust-$target.cdx.json"
+          (cd web && npm sbom --sbom-format cyclonedx --sbom-type application) > "dist/eggui-web-$target.cdx.json"
+          node -e 'for (const file of process.argv.slice(1)) { const bom = JSON.parse(require("fs").readFileSync(file, "utf8")); if (bom.bomFormat !== "CycloneDX" || !Array.isArray(bom.components)) { console.error("invalid SBOM", file); process.exit(1); } }' "dist/eggui-rust-$target.cdx.json" "dist/eggui-web-$target.cdx.json"
+      - name: Attest build provenance
+        id: provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/${{ env.ARCHIVE }}
+      - name: Attest Rust SBOM
+        id: rust-sbom
+        uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
+        with:
+          subject-path: dist/${{ env.ARCHIVE }}
+          sbom-path: dist/eggui-rust-${{ matrix.target }}.cdx.json
+      - name: Attest web SBOM
+        id: web-sbom
+        uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
+        with:
+          subject-path: dist/${{ env.ARCHIVE }}
+          sbom-path: dist/eggui-web-${{ matrix.target }}.cdx.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: eggui-${{ matrix.target }}
           path: dist/*
@@ -83,13 +136,14 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: eggui-*
           path: release-assets
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: release-assets/*
           generate_release_notes: true

@@ -20,6 +20,8 @@ use std::{
 
 use tokio::sync::{Notify, watch};
 
+use crate::locks::RecoverPoison as _;
+
 pub const MAX_GLOBAL_WORKERS: usize = 20;
 pub const MAX_PER_RUN_WORKERS: usize = 5;
 
@@ -153,7 +155,7 @@ impl WorkerRegistry {
         self.global.set_limit(global.clamp(1, MAX_GLOBAL_WORKERS));
         let per_run = per_run.clamp(1, MAX_PER_RUN_WORKERS);
         self.per_run_limit.store(per_run, Ordering::SeqCst);
-        let runs = self.runs.lock().expect("worker registry poisoned");
+        let runs = self.runs.lock().recover("worker registry");
         for gate in runs.values() {
             gate.set_limit(per_run);
         }
@@ -162,7 +164,7 @@ impl WorkerRegistry {
     /// Returns the run's gate, creating it with the current per-run limit.
     pub fn per_run(&self, run_id: &str) -> Arc<ConcurrencyGate> {
         let limit = self.per_run_limit.load(Ordering::SeqCst);
-        let mut runs = self.runs.lock().expect("worker registry poisoned");
+        let mut runs = self.runs.lock().recover("worker registry");
         runs.entry(self.run_key(run_id))
             .or_insert_with(|| ConcurrencyGate::new(limit))
             .clone()
@@ -172,13 +174,13 @@ impl WorkerRegistry {
     pub fn remove_run(&self, run_id: &str) {
         self.runs
             .lock()
-            .expect("worker registry poisoned")
+            .recover("worker registry")
             .remove(&self.run_key(run_id));
     }
 
     #[cfg(test)]
     fn run_count(&self) -> usize {
-        self.runs.lock().expect("worker registry poisoned").len()
+        self.runs.lock().recover("worker registry").len()
     }
 }
 

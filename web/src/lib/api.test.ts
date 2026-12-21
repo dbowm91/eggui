@@ -50,6 +50,7 @@ import {
   startCodingWorkspace,
   streamRunEvents,
   stopCodingWorkspace,
+  subscribeToWorkspaceEvents,
   testPlugin,
   updateAppSettings,
   updateFolder,
@@ -843,5 +844,61 @@ describe('bot context preview request', () => {
       '/api/v1/bots/bot%2F1/context-preview?branch_id=branch%202'
     );
     expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/bots/b1/context-preview');
+  });
+});
+
+describe('workspace change stream', () => {
+  class FakeEventSource {
+    static instances: FakeEventSource[] = [];
+    closed = false;
+    readonly listeners = new Map<string, Array<(event: { data?: string }) => void>>();
+    constructor(readonly url: string) {
+      FakeEventSource.instances.push(this);
+    }
+    addEventListener(type: string, listener: (event: { data?: string }) => void): void {
+      const current = this.listeners.get(type) ?? [];
+      current.push(listener);
+      this.listeners.set(type, current);
+    }
+    removeEventListener(type: string, listener: (event: { data?: string }) => void): void {
+      this.listeners.set(type, (this.listeners.get(type) ?? []).filter(entry => entry !== listener));
+    }
+    close(): void {
+      this.closed = true;
+    }
+    emit(type: string, event: { data?: string } = {}): void {
+      for (const listener of this.listeners.get(type) ?? []) listener(event);
+    }
+  }
+
+  it('refetches through the change path after the stream reconnects', () => {
+    FakeEventSource.instances = [];
+    vi.stubGlobal('EventSource', FakeEventSource);
+    const scopes: string[] = [];
+    const unsubscribe = subscribeToWorkspaceEvents(scope => scopes.push(scope));
+    const source = FakeEventSource.instances[0];
+    expect(source.url).toBe('/api/v1/notifications/events');
+
+    // The first open follows the boot load; it does not repeat it.
+    source.emit('open');
+    expect(scopes).toEqual([]);
+
+    source.emit('changed', { data: JSON.stringify({ scope: 'notifications' }) });
+    expect(scopes).toEqual(['notifications']);
+
+    // A dropped stream has no replay: the open after the failure refetches
+    // the durable lists through the same workspace-change path.
+    source.emit('error');
+    source.emit('open');
+    expect(scopes).toEqual(['notifications', 'tasks']);
+
+    // Only the open that follows a failure refetches.
+    source.emit('open');
+    expect(scopes).toEqual(['notifications', 'tasks']);
+
+    unsubscribe();
+    expect(source.closed).toBe(true);
+    source.emit('open');
+    expect(scopes).toEqual(['notifications', 'tasks']);
   });
 });

@@ -111,7 +111,7 @@ test('owner-facing agent lifecycle, paused slots, move, repurpose and supersede'
   expect(queue).toEqual([]);
 
   await page.goto('/#/agents');
-  await expect(page.getByRole('heading', { name: 'Agents', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Agents', exact: true, level: 1 })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Owner queue' })).toBeVisible();
   await expect(page.getByText('No items need owner attention.')).toBeVisible();
   const queueAccessibility = await new AxeBuilder({ page }).include('.agents-page').analyze();

@@ -98,8 +98,9 @@ CREATE TRIGGER awareness_episodes_insert AFTER INSERT ON memory_episodes BEGIN
   INSERT INTO memory_awareness_scopes(scope_key,folder_id,artifact,status,item_count,latest_at_ms,updated_at_ms,cold_count)
     SELECT CASE WHEN scope='global' THEN 'global' ELSE 'project:'||folder_id END,folder_id,'episode','active',count(*),max(ended_at_ms),max(created_at_ms),sum(CASE WHEN cold_at_ms IS NOT NULL THEN 1 ELSE 0 END)
     FROM memory_episodes WHERE scope=new.scope AND folder_id IS new.folder_id GROUP BY scope,folder_id;
-  INSERT OR IGNORE INTO memory_awareness_state(scope_key,folder_id,facets_dirty,rebuilt_at_ms,updated_at_ms)
-    VALUES(CASE WHEN new.scope='global' THEN 'global' ELSE 'project:'||new.folder_id END,new.folder_id,1,NULL,new.created_at_ms);
+  INSERT INTO memory_awareness_state(scope_key,folder_id,facets_dirty,rebuilt_at_ms,updated_at_ms)
+    SELECT CASE WHEN new.scope='global' THEN 'global' ELSE 'project:'||new.folder_id END,new.folder_id,1,NULL,new.created_at_ms
+    WHERE NOT EXISTS (SELECT 1 FROM memory_awareness_state WHERE scope_key=CASE WHEN new.scope='global' THEN 'global' ELSE 'project:'||new.folder_id END);
   UPDATE memory_awareness_state SET facets_dirty=1,updated_at_ms=new.created_at_ms WHERE scope_key=CASE WHEN new.scope='global' THEN 'global' ELSE 'project:'||new.folder_id END;
 END;
 CREATE TRIGGER awareness_episodes_delete AFTER DELETE ON memory_episodes BEGIN
@@ -114,8 +115,9 @@ CREATE TRIGGER awareness_episodes_update AFTER UPDATE ON memory_episodes BEGIN
   INSERT INTO memory_awareness_scopes(scope_key,folder_id,artifact,status,item_count,latest_at_ms,updated_at_ms,cold_count)
     SELECT CASE WHEN scope='global' THEN 'global' ELSE 'project:'||folder_id END,folder_id,'episode','active',count(*),max(ended_at_ms),max(created_at_ms),sum(CASE WHEN cold_at_ms IS NOT NULL THEN 1 ELSE 0 END)
     FROM memory_episodes WHERE (scope=old.scope AND folder_id IS old.folder_id) OR (scope=new.scope AND folder_id IS new.folder_id) GROUP BY scope,folder_id;
-  INSERT OR IGNORE INTO memory_awareness_state(scope_key,folder_id,facets_dirty,rebuilt_at_ms,updated_at_ms)
-    VALUES(CASE WHEN new.scope='global' THEN 'global' ELSE 'project:'||new.folder_id END,new.folder_id,1,NULL,new.created_at_ms);
+  INSERT INTO memory_awareness_state(scope_key,folder_id,facets_dirty,rebuilt_at_ms,updated_at_ms)
+    SELECT CASE WHEN new.scope='global' THEN 'global' ELSE 'project:'||new.folder_id END,new.folder_id,1,NULL,new.created_at_ms
+    WHERE NOT EXISTS (SELECT 1 FROM memory_awareness_state WHERE scope_key=CASE WHEN new.scope='global' THEN 'global' ELSE 'project:'||new.folder_id END);
   UPDATE memory_awareness_state SET facets_dirty=1,updated_at_ms=new.created_at_ms WHERE scope_key IN (CASE WHEN old.scope='global' THEN 'global' ELSE 'project:'||old.folder_id END,CASE WHEN new.scope='global' THEN 'global' ELSE 'project:'||new.folder_id END);
 END;
 
@@ -147,4 +149,4 @@ CREATE TRIGGER awareness_summaries_update AFTER UPDATE ON memory_summary_nodes B
   UPDATE memory_awareness_state SET facets_dirty=1,updated_at_ms=new.updated_at_ms WHERE scope_key IN (CASE WHEN old.scope='global' THEN 'global' ELSE 'project:'||old.folder_id END,CASE WHEN new.scope='global' THEN 'global' ELSE 'project:'||new.folder_id END);
 END;
 
-PRAGMA user_version=50;
+PRAGMA user_version=75;

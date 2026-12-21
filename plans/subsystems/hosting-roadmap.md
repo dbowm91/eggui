@@ -366,8 +366,8 @@ the hosting line and can land on the single-tenant tree:
   and shows that the capture never promotes it. Acceptance item 1 is met only
   on the per-step-evidence path; fallback
   tool-call steps carry no evidence and deterministic admission refuses the
-  draft. The store suite's p95 guard is still red, for a reason that predates
-  this milestone; the aggregate browser suite is green with
+  draft. The store suite's p95 guard was still red at closure, for a reason that predates
+  this milestone (it passes on the merged tree's serial run); the aggregate browser suite is green with
   [Chat M021](../closure/chat/021-status.md).
 - **Owner task queue** —
   [Autonomy A014](../implementation/autonomy/014-owner-task-queue.md): a

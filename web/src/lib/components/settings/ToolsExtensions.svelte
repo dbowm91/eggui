@@ -105,7 +105,7 @@
     aria-labelledby="browser-title"
     hidden={selected !== 'browser'}
   >
-    <h2 id="browser-title">Browser</h2>
+    <h2 tabindex="-1" id="browser-title">Browser</h2>
     <p>
       An accessibility-first browser for pages that need JavaScript, a click or a login. It is ordinary-chat only
       and never a deep-research, scheduled or bot tool.
@@ -119,7 +119,7 @@
     aria-labelledby="plugins-title"
     hidden={selected !== 'plugins'}
   >
-    <h2 id="plugins-title">Plugins</h2>
+    <h2 tabindex="-1" id="plugins-title">Plugins</h2>
     <p>Loopback MCP Apps servers can offer tools and sandboxed widgets inside chats. Plugins are opt-in per conversation.</p>
     <PluginSettings />
   </section>
@@ -130,7 +130,7 @@
     aria-labelledby="tools-mcp-title"
     hidden={selected !== 'mcp'}
   >
-    <h2 id="tools-mcp-title">MCP servers</h2>
+    <h2 tabindex="-1" id="tools-mcp-title">MCP servers</h2>
     {#if store.mcpAvailable}
       <!-- Integration M015: the section is self-contained. The catalog toggle
            can only hide an approved server's tools; it can never expose an

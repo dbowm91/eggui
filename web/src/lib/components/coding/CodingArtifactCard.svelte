@@ -310,7 +310,7 @@
     align-items: center;
     gap: 5px;
     color: var(--accent-text);
-    font-size: var(--fs-sm);
+    font-size: var(--fs-md);
     font-weight: 650;
     letter-spacing: 0.02em;
     text-transform: uppercase;
@@ -331,7 +331,7 @@
 
   .coding-artifact-size {
     color: var(--faint);
-    font: var(--fs-sm)/1.5 var(--font-mono);
+    font: var(--fs-md)/1.5 var(--font-mono);
     white-space: nowrap;
   }
 
@@ -356,7 +356,7 @@
     gap: 5px;
     margin: 0;
     color: var(--faint);
-    font-size: var(--fs-sm);
+    font-size: var(--fs-md);
     line-height: 1.45;
   }
 

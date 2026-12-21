@@ -230,7 +230,7 @@
   }
 
   .question-progress {
-    font-size: var(--fs-sm);
+    font-size: var(--fs-md);
     color: var(--text-muted);
   }
 
@@ -284,7 +284,7 @@
   }
 
   .question-freeform-label {
-    font-size: var(--fs-sm);
+    font-size: var(--fs-md);
     color: var(--text-muted);
   }
 

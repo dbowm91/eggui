@@ -81,7 +81,7 @@
 
 <div class="search-settings-grid">
   <section class="card settings-section" aria-labelledby="search-web-title">
-    <h2 id="search-web-title">Web search</h2>
+    <h2 tabindex="-1" id="search-web-title">Web search</h2>
         <p>Model capabilities available across conversations.</p>
         <div class="settings-row" id="settings-row-search-web-enabled">
           <div class="settings-row-label">
@@ -132,7 +132,7 @@
   </section>
 
   <section class="card settings-section" aria-labelledby="search-behaviour-title">
-    <h2 id="search-behaviour-title">Search behaviour</h2>
+    <h2 tabindex="-1" id="search-behaviour-title">Search behaviour</h2>
         <div class="settings-subsection" aria-labelledby="eggsearch-health-title">
           <h3 id="eggsearch-health-title">Eggsearch health</h3>
           <p class="hint">
@@ -249,7 +249,7 @@
   </section>
 
   <section class="card settings-section" aria-labelledby="research-deadline-card-title">
-    <h2 id="research-deadline-card-title">Research depth</h2>
+    <h2 tabindex="-1" id="research-deadline-card-title">Research depth</h2>
 <form class="deadline-controls" onsubmit={saveDeepResearchDeadline}>
             <label class="field">
               <span>Deep research deadline (minutes)</span>
@@ -374,7 +374,8 @@
   }
 
   .research-depth-select {
-    min-width: 210px;
+    min-width: min(210px, 100%);
+    max-width: 100%;
   }
 
   .deadline-controls {
@@ -386,12 +387,14 @@
   }
 
   .deadline-controls .field {
-    min-width: 190px;
+    min-width: min(190px, 100%);
+    max-width: 100%;
     flex: 1;
   }
 
   .resolver-domains-field {
-    min-width: 320px;
+    min-width: min(320px, 100%);
+    max-width: 100%;
   }
 
   .research-depth-note {
@@ -413,12 +416,13 @@
 
   .subagent-model-controls .field {
     flex: 1;
-    min-width: 240px;
+    min-width: min(240px, 100%);
   }
 
   .subagent-concurrency-controls .field {
-    min-width: 170px;
-    flex: 1;
+    min-width: min(170px, 100%);
+    max-width: 100%;
+    flex: 1 1 170px;
   }
 
   .subagent-note {

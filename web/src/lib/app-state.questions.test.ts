@@ -36,7 +36,7 @@ function freeformSet(): WireSet {
 
 describe('Chat M022 — a pending question survives a reload', () => {
   beforeEach(() => {
-    vi.mocked(api.answerQuestion).mockResolvedValue(undefined);
+    vi.mocked(api.answerQuestion).mockResolvedValue({ answered: true });
     vi.mocked(api.conversationQuestions).mockResolvedValue([]);
     app.pendingQuestions = {};
     app.questionBusy = '';

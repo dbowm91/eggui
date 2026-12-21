@@ -104,7 +104,7 @@ test('A007 owner console routes, privacy, safeguards, queue action and axe', asy
   }
 
   await page.goto('/#/agents');
-  await expect(page.getByRole('heading', { name: 'Agents', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Agents', exact: true, level: 1 })).toBeVisible();
   // The hierarchy lives under the Agents tab of the console.
   await page.getByRole('tab', { name: 'Agents' }).click();
   await expect(page.locator('#agents-panel-agents').getByRole('link', { name: 'A007 mover', exact: true })).toBeVisible();

@@ -154,7 +154,7 @@
   .bundle-meta {
     margin-left: auto;
     color: var(--faint);
-    font-size: var(--fs-sm);
+    font-size: var(--fs-md);
     white-space: nowrap;
   }
 
@@ -186,7 +186,7 @@
     background: var(--surface-raised);
     padding: 2px 8px;
     color: var(--muted);
-    font-size: var(--fs-sm);
+    font-size: var(--fs-md);
     line-height: 1.4;
   }
 
@@ -222,7 +222,7 @@
   .bundle-section-label {
     margin: 0 0 4px;
     color: var(--muted);
-    font-size: var(--fs-sm);
+    font-size: var(--fs-md);
     font-weight: 650;
     letter-spacing: 0.04em;
     text-transform: uppercase;
@@ -266,7 +266,7 @@
     background: var(--surface-raised);
     padding: 0 5px;
     color: var(--faint);
-    font: var(--fs-xs)/1.6 var(--font-mono);
+    font: var(--fs-md)/1.6 var(--font-mono);
   }
 
   .claim-conflicts {
@@ -282,7 +282,7 @@
     align-items: baseline;
     gap: 6px;
     color: var(--warning);
-    font-size: var(--fs-sm);
+    font-size: var(--fs-md);
     line-height: 1.45;
   }
 
@@ -292,7 +292,7 @@
     border-radius: var(--radius-full);
     background: var(--warning-weak);
     padding: 0 6px;
-    font-size: var(--fs-xs);
+    font-size: var(--fs-md);
     font-weight: 650;
     letter-spacing: 0.02em;
     text-transform: uppercase;
@@ -381,7 +381,7 @@
   .source-url {
     margin: 2px 0 0;
     color: var(--faint);
-    font: var(--fs-sm)/1.4 var(--font-mono);
+    font: var(--fs-md)/1.4 var(--font-mono);
     overflow-wrap: anywhere;
   }
 
@@ -391,7 +391,7 @@
     gap: 4px 8px;
     margin: 3px 0 0;
     color: var(--muted);
-    font-size: var(--fs-sm);
+    font-size: var(--fs-md);
   }
 
   .source-id {

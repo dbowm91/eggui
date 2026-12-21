@@ -717,7 +717,32 @@ impl Runner {
         id
     }
 
+    /// Production compaction and wake maintenance create summary nodes under
+    /// the bot's own folder; the fixture ownership map must account for those
+    /// rows so the leak classifier judges them by their stored folder.
+    fn sync_owned_summary_nodes(&mut self) {
+        let connection = rusqlite::Connection::open(self.store.path()).unwrap();
+        if !table_exists(&connection, "memory_summary_nodes") {
+            return;
+        }
+        let Ok(mut statement) = connection
+            .prepare("SELECT id,folder_id FROM memory_summary_nodes WHERE folder_id IS NOT NULL")
+        else {
+            return;
+        };
+        let Ok(rows) = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) else {
+            return;
+        };
+        for row in rows.flatten() {
+            self.owners
+                .insert(format!("summary:{}", row.0), Some(row.1));
+        }
+    }
+
     async fn run_event(&mut self, scenario: &LongHorizonScenario, event: &TimelineEvent) {
+        self.sync_owned_summary_nodes();
         match event.kind {
             EventKind::Wake {
                 index,

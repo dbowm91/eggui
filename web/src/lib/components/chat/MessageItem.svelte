@@ -346,7 +346,7 @@
   .message-notice-code {
     margin: 0;
     color: var(--faint);
-    font: var(--fs-sm)/1.4 var(--font-mono);
+    font: var(--fs-md)/1.4 var(--font-mono);
     overflow-wrap: anywhere;
   }
 </style>

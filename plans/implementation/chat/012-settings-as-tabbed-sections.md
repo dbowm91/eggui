@@ -1,5 +1,7 @@
 # Chat M012 — Settings as tabbed sections
 
+> **Reconciliation note (2026-12-21):** the merged Space memory line adds Memory M014's **Memory health** row to the Memory tab, so the merged authored inventory is **2 / 6 / 6 / 11 / 2 / 5 / 7 = 39** (11 Memory rows). The 38-row figures below record this milestone at its own closure; the rendered-count formula and every ID-ownership rule are unchanged.
+
 Status: **closed** (2026-12-02, [closure record](../../closure/chat/012-status.md)).
 Implemented on `feat/reconcile-agent-web-memory-20261122` and committed at `242aaba`
 (base `56e0bab`). No schema, no API, no

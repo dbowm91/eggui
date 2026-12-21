@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 import { mockProviderOrigin } from './test-config';
+import { gotoSettings } from './settings-nav';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
@@ -146,7 +147,7 @@ test('memory health, cold filter, warm, restore and protected conflict are keybo
   const restoreFolder = await createFolder(request, `Restore success project ${Date.now()}`);
   const restorePair = await consolidateDuplicates(request, restoreFolder, 'Restore unprotected target');
 
-  await page.goto('/#/settings');
+  await gotoSettings(page, 'memory');
   await expect(page.getByRole('heading', { name: 'Memory health', exact: true })).toBeVisible();
   const healthCounts = page.locator('.memory-health-counts');
   const activeCount = new RegExp(`^Active ${activeExpected}$`);
