@@ -573,30 +573,43 @@ impl super::PostgresControl {
         source: Option<&str>,
         now: i64,
     ) -> Result<(), ControlError> {
+        self.set_server_settings_audited(&[(key.to_owned(), value.to_owned())], actor, source, now)
+            .await
+    }
+
+    pub async fn set_server_settings_audited(
+        &self,
+        settings: &[(String, String)],
+        actor: Option<&str>,
+        source: Option<&str>,
+        now: i64,
+    ) -> Result<(), ControlError> {
         let actor = actor.map(str::to_owned);
         let source = source.map(str::to_owned);
         let mut tx = self.pool().begin().await?;
-        sqlx::query(
-            "INSERT INTO server_settings(key, value) VALUES($1, $2) ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value",
-        )
-        .bind(key)
-        .bind(value)
-        .execute(&mut *tx)
-        .await?;
-        Self::audit_in(
-            &mut *tx,
-            &AuditEntry {
-                id: Uuid::new_v4().to_string(),
-                actor_account_id: actor,
-                action: "server.settings.write".into(),
-                target: Some(key.to_owned()),
-                result: "success".into(),
-                detail_json: Some("{}".into()),
-                source_addr: source,
-                created_at_ms: now,
-            },
-        )
-        .await?;
+        for (key, value) in settings {
+            sqlx::query(
+                "INSERT INTO server_settings(key, value) VALUES($1, $2) ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value",
+            )
+            .bind(key)
+            .bind(value)
+            .execute(&mut *tx)
+            .await?;
+            Self::audit_in(
+                &mut *tx,
+                &AuditEntry {
+                    id: Uuid::new_v4().to_string(),
+                    actor_account_id: actor.clone(),
+                    action: "server.settings.write".into(),
+                    target: Some(key.clone()),
+                    result: "success".into(),
+                    detail_json: Some("{}".into()),
+                    source_addr: source.clone(),
+                    created_at_ms: now,
+                },
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(())
     }

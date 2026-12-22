@@ -1,4 +1,4 @@
-//! H009: the due-work index, exercised through the public control API.
+//! The due-work index, exercised through the public control API.
 //!
 //! The server's loops map one claimed row to one runtime open, so these are the
 //! acceptance measurements: one due row among two hundred accounts, a lease that
@@ -167,7 +167,7 @@ async fn one_due_row_among_two_hundred_accounts_is_the_only_one_claimed() {
             .await
             .unwrap();
     }
-    // The number the closure record quotes: one indexed query over 200 accounts,
+    // The measured number: one indexed query over 200 accounts,
     // most of them parked, returns exactly the due row.
     let started = std::time::Instant::now();
     let due = store

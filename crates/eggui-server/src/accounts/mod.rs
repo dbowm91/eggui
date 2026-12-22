@@ -1,4 +1,4 @@
-//! Hosting H002: the account boundary.
+//! Hosting the account boundary.
 //!
 //! The control plane holds identity; the account runtime holds content. A
 //! request never names an account: the session names it and the account's

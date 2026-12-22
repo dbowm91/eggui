@@ -17,7 +17,7 @@ pub(crate) use eggui_store::{ConfigError, MemoryHarnessConfig};
 fn profile_source(source: &str) -> client_dto::BotMemoryProfileSource {
     match source {
         "bot" => client_dto::BotMemoryProfileSource::Bot,
-        // Memory M022: an expired, unsettled canary resolves to the previous
+        // An expired, unsettled canary resolves to the previous
         // profile, which is neither the bot overlay nor the default.
         "canary_unsettled" => client_dto::BotMemoryProfileSource::CanaryUnsettled,
         _ => client_dto::BotMemoryProfileSource::Default,
@@ -753,7 +753,7 @@ pub(crate) struct CreateRunRequest {
 
 /// A small, deterministic, provider-free held-out ranking fixture. Each row is
 /// [relevance, importance, recency, confidence, use, pinned, profile, owner
-/// evidence, project scope]. It deliberately tests only M018's tunable weights.
+/// evidence, project scope]. It deliberately tests only tunable weights.
 const HELDOUT_CASES: [[[f64; 9]; 3]; 4] = [
     [
         [0.95, 0.55, 0.55, 0.85, 0.20, 0.0, 0.0, 1.0, 0.2],

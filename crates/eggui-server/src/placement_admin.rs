@@ -1,4 +1,4 @@
-//! H012: the administrator's view of the cluster topology.
+//! The administrator's view of the cluster topology.
 //!
 //! ADR-0045 gives one control plane a node registry and an account
 //! placement table. An administrator needs to see that topology: which

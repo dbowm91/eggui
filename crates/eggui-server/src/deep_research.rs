@@ -950,9 +950,9 @@ async fn planner_call(
                 GenerationEventKind::Interrupted => {
                     return Err("The planner stream ended before completion.".to_string());
                 }
-                // Coding M004: not part of a planner/verifier provider stream.
+                // Not part of a planner/verifier provider stream.
                 GenerationEventKind::CodingArtifact { .. } => {}
-                // Questions M001: the server emits this, never the provider.
+                // The server emits this, never the provider.
                 GenerationEventKind::QuestionReady { .. } => {}
                 GenerationEventKind::Failed { code, message } => {
                     return Err(provider_failure(
@@ -1012,7 +1012,7 @@ async fn planner_call(
         planner_output_tokens = output_tokens.unwrap_or_default(),
         "deep research planner request completed"
     );
-    // Bots M007: one provider call, one charge row, keyed by the Usage event's
+    // One provider call, one charge row, keyed by the Usage event's
     // sequence. A provider that reported nothing is recorded as unmetered.
     sink.record(state, input_tokens, output_tokens).await;
     Ok(text)
@@ -1204,9 +1204,9 @@ async fn report_model_call(
                 GenerationEventKind::Interrupted => {
                     return Err("The report stream ended before completion.".to_string());
                 }
-                // Coding M004: not part of a planner/verifier provider stream.
+                // Not part of a planner/verifier provider stream.
                 GenerationEventKind::CodingArtifact { .. } => {}
-                // Questions M001: the server emits this, never the provider.
+                // The server emits this, never the provider.
                 GenerationEventKind::QuestionReady { .. } => {}
                 GenerationEventKind::Failed { code, message } => {
                     return Err(provider_failure(
@@ -1268,7 +1268,7 @@ async fn report_model_call(
         verifier_chars = text.chars().count(),
         "deep research report stage completed"
     );
-    // Bots M007: the verifier/repair call is charged like the planner call.
+    // The verifier/repair call is charged like the planner call.
     sink.record(state, input_tokens, output_tokens).await;
     Ok(text)
 }
@@ -4853,7 +4853,7 @@ mod tests {
         );
     }
 
-    // ---- M019 WP1: a stop is a stop ----
+    // ---- A stop is a stop ----
 
     /// The tool calls the deep-research fixture received.
     #[derive(Default)]
@@ -5356,7 +5356,7 @@ mod tests {
         assert!(outcome.context.contains("stopped"), "{}", outcome.context);
     }
 
-    // ---- M019 WP4: the read stage names its cause ----
+    // ---- The read stage names its cause ----
 
     #[tokio::test]
     async fn a_read_failure_carries_its_cause() {
@@ -5404,7 +5404,7 @@ mod tests {
         assert!(!read.contains("Eggsearch could not"), "{read}");
     }
 
-    // ---- M019 WP3: one citation set ----
+    // ---- One citation set ----
 
     #[tokio::test]
     async fn an_unlinked_source_is_absent_from_every_surface() {

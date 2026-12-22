@@ -1,4 +1,4 @@
-//! H012: the node agent and the node-side ownership check.
+//! The node agent and the node-side ownership check.
 //!
 //! ADR-0045 gives every content node a row in the shared control plane, a
 //! heartbeat that says it is alive, and a check that refuses a request for an
@@ -362,7 +362,7 @@ mod tests {
             .insert_account(&account(account_id))
             .await
             .expect("insert the account");
-        // H012: the control store refuses a placement on a node it has never
+        // The control store refuses a placement on a node it has never
         // seen, so the fixture registers the node before it places on it.
         if control
             .node_by_id(node_id)

@@ -22,7 +22,7 @@
   import { petSprite } from '../../pets/pet-library.svelte';
   import { petState } from '../../pets/pet-state.svelte';
 
-  // Bots M002: one sidebar row. The row container is not a button, so the open
+  // One sidebar row. The row container is not a button, so the open
   // action and the `...` trigger are siblings rather than nested buttons.
   let { bot }: { bot: BotRecord } = $props();
 
@@ -35,7 +35,7 @@
   const sprite = $derived(petSprite(petState.binding(bot.id).spriteId));
   const pausedByOwner = $derived(bot.state === 'paused');
   const blocked = $derived(outOfBudget(bot));
-  // Bots M003: a budget-paused row never shows the working indicator.
+  // A budget-paused row never shows the working indicator.
   const working = $derived(botIsWorking(bot));
   const wakeBlocked = $derived(wakeBlockedExplanation(bot));
   const nextWake = $derived(

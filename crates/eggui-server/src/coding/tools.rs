@@ -1,4 +1,4 @@
-//! Coding M009: the six model-callable workspace tools.
+//! The six model-callable workspace tools.
 //!
 //! One closed surface over a single workspace root: `workspace_list`,
 //! `workspace_read`, `workspace_write`, `workspace_edit`, `workspace_search`

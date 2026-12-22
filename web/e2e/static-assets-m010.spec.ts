@@ -1,7 +1,7 @@
 import { expect, test, type Page, type Response } from '@playwright/test';
 
-// H010 browser gate: hashed assets are cached immutably, the shell revalidates,
-// and a deep client route still boots.
+// The browser gate checks that hashed assets are cached immutably, the shell
+// revalidates, and a deep client route still boots.
 //
 // The Rust tests in the server prove the header contract one response at a time.
 // Only a browser proves that Chromium honours it: that a reload re-downloads no

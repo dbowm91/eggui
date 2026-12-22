@@ -67,7 +67,7 @@ const mcp = row({
   enabled: false,
   available: false,
   effective: false,
-  unavailable_reason: 'Waiting for Integration M015 (ADR-0023).'
+  unavailable_reason: 'No MCP tool is approved.'
 });
 const browser = row({
   id: 'browser',
@@ -80,7 +80,7 @@ const browser = row({
   enabled: false,
   available: false,
   effective: false,
-  unavailable_reason: 'Waiting for Integration M014 (ADR-0022).'
+  unavailable_reason: 'The browser is not available. Turn it on in Settings and install Chrome, Chromium, Edge or Brave.'
 });
 
 function list(tools: ToolRow[]): ToolList {
@@ -163,10 +163,10 @@ describe('ToolsSettings', () => {
   it('renders capability and surface badges and the unavailable reason', async () => {
     const { getByText, container } = await mount([browser]);
     const badges = Array.from(container.querySelectorAll('.tools-row .badge')).map(node => node.textContent?.trim());
-    // Tools M007: the tier comes first, so a row says whether a new chat is
+    // The tier comes first, so a row says whether a new chat is
     // given the tool or has to ask for it before it says anything else.
     expect(badges).toEqual(['on request', 'Egress', 'Chat']);
-    expect(getByText(/Unavailable: Waiting for Integration M014/)).toBeTruthy();
+    expect(getByText(/Unavailable: The browser is not available\./)).toBeTruthy();
     const toggle = container.querySelector('input[type="checkbox"]') as HTMLInputElement;
     expect(toggle.disabled).toBe(true);
   });
@@ -212,7 +212,7 @@ describe('ToolsSettings', () => {
     await waitFor(() => expect(getByText('1 of 1 active for a new chat')).toBeTruthy());
   });
 
-  // Chat M016: the MCP server manager moved to ToolsExtensions.svelte, and
+  // The MCP server manager moved to ToolsExtensions.svelte, and
   // with it the explanation for a build that carries no MCP. Its own test
   // file covers it.
 });

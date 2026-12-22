@@ -1,4 +1,4 @@
-//! H004 global provider administration and account-aware resolution.
+//! Global provider administration and account-aware resolution.
 use axum::{
     Json,
     extract::{Extension, Path as AxumPath},
@@ -121,7 +121,7 @@ impl GlobalProviderWriteJournal {
     }
 }
 
-// H005 supports one daemon per data directory, so this process-wide gate
+// Supports one daemon per data directory, so this process-wide gate
 // serializes the file/metadata pair across all account request states.
 static GLOBAL_PROVIDER_MUTATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 

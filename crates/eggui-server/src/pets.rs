@@ -1,4 +1,4 @@
-//! Pets M002: the pet sheets the owner brought.
+//! The pet sheets the owner brought.
 //!
 //! A pet that ships with the app is drawn from the web bundle. A pet the
 //! owner brought is a sheet the server keeps, so the same pet shows up in

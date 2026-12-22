@@ -62,7 +62,7 @@ pub const MOVE_STATES: [&str; 4] = [
 ///
 /// generation is monotonic per node and increments when the node restarts, so
 /// a lease held by a previous process of the same node cannot be confused
-/// with one held now. capacity_runtimes and capacity_streams are what the
+/// with one held now. Capacity_runtimes and capacity_streams are what the
 /// node currently holds, which is what the router reads to decide whether the
 /// node is full.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -586,10 +586,19 @@ impl SqliteControl {
     pub async fn complete_move(&self, account_id: &str, now_ms: i64) -> Result<bool, ControlError> {
         let account_id = account_id.to_owned();
         self.call(move |connection| {
-            let changed = connection.execute(
+            let transaction =
+                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let changed = transaction.execute(
                 "UPDATE account_move SET state='verified',verified_at_ms=?2 WHERE account_id=?1 AND state='moving'",
                 rusqlite::params![account_id, now_ms],
             )?;
+            if changed == 1 {
+                transaction.execute(
+                    "UPDATE account_placement SET state='ready',updated_at_ms=?2 WHERE account_id=?1 AND state='moving'",
+                    rusqlite::params![account_id, now_ms],
+                )?;
+            }
+            transaction.commit()?;
             Ok(changed == 1)
         })
         .await

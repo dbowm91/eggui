@@ -1,6 +1,6 @@
 //! Coding 008: the CodeGG embedding host client and the delegation loop.
 //!
-//! CodeGG runs as the guest process of a Coding M002 workspace VM, spoken to
+//! CodeGG runs as the guest process of a workspace VM, spoken to
 //! over the helper's piped stdio with CodeGG's embedding host protocol:
 //! JSON-RPC 2.0, one object per line, `apiVersion: 1`. There is no ACP, no seed
 //! configuration file, no in-VM relay and no shell wrapper: one
@@ -8,7 +8,7 @@
 //!
 //! The provider connection is supplied inline in `session/open` as a descriptor
 //! on stdin. It is never an argv value, never a file and never persisted. The
-//! reader bounds one frame at 1 MiB (the stricter bound retained from M003; the
+//! reader bounds one frame at 1 MiB (the stricter bound; the
 //! contract's own limit is 8 MiB), the writer is serialized, stdout carries
 //! protocol frames only and the helper's stderr ring is redacted before it can
 //! reach a log line.
@@ -46,7 +46,7 @@ use super::{
     workspace::{self, WorkspaceLayout},
 };
 
-/// One host-protocol frame may not exceed 1 MiB. M003's bound is kept: a larger
+/// One host-protocol frame may not exceed 1 MiB. Bound is kept: a larger
 /// line drops the connection instead of buffering without a limit.
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// The helper's stderr ring is bounded at 64 KiB and only feeds a redacted
@@ -1001,7 +1001,7 @@ pub fn format_result(title: &str, outcome: &CodingTurnOutcome) -> String {
 }
 
 /// The persisted `coding_result` message part. It is what the result card reads
-/// after a reload; its shape is unchanged from M003 and it carries no host path,
+/// after a reload; its shape is unchanged and it carries no host path,
 /// credential or raw output.
 pub fn coding_result_part(
     workspace_id: &str,
@@ -2033,7 +2033,7 @@ impl ProgressSink {
     fn with_interval(sender: mpsc::Sender<CodingProgress>, interval: Duration) -> Self {
         Self {
             sender,
-            // The first row is always emitted, as in M003.
+            // The first row is always emitted.
             last: StdMutex::new(Instant::now() - interval),
             count: StdMutex::new(0),
             last_label: StdMutex::new(String::new()),

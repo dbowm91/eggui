@@ -80,10 +80,10 @@ pub(crate) fn install_fake_runtime(runtime_root: &Path, behavior: FakeBehavior) 
            *'sleep infinity'*)\n\
              {ready}{hold} ;;\n\
          esac\n\
-         # Coding M003/M008: run the guest command with the helper's stdio so\n\
+         # Run the guest command with the helper's stdio so\n\
          # host-protocol frames and a fixture CodeGG binary flow exactly as in a\n\
          # real VM.\n\
-         # Coding M009: the one-shot exec wrapper writes its capture files by\n\
+         # The one-shot exec wrapper writes its capture files by\n\
          # absolute guest path. Map /workspace onto the fake helper's workspace\n\
          # so the fixture exercises the real wrapper contract without a VM.\n\
          if [ \"$1\" = \"/bin/sh\" ] && [ \"$2\" = \"-c\" ]; then\n\

@@ -13,8 +13,8 @@ async function resetTools(request: APIRequestContext) {
   expect(response.status()).toBe(200);
 }
 
-/** Chat M014: the catalog opens closed, so a category control is one
- * interaction away from the rows it holds. */
+/** The catalog opens closed, so a category control is one interaction away
+ * from the rows it holds. */
 async function openCategory(page: Page, category: string) {
   await page.locator('.tools-group-button[data-group="' + category + '"]').click();
   await expect(page.locator('#tools-group-' + category)).toBeVisible();
@@ -45,8 +45,8 @@ test.afterAll(async ({ request }) => {
 });
 
 /**
- * Tools M007's browser gate (ADR-0038): the page says which tools a new chat is
- * given without asking, and every row says whether it is one of them.
+ * The browser gate (ADR-0038) checks which tools a new chat is given without
+ * asking, and every row says whether it is one of them.
  */
 test('the page says what a new chat starts with, at 1280 and 390', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });

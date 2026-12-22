@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Integration M015 fixture MCP server (Streamable HTTP, loopback).
+// Fixture MCP server (Streamable HTTP, loopback).
 //
 // One `lookup` tool over POST /mcp. It writes the chosen port to
 // `EGGUI_MCP_HTTP_PORT_FILE` and logs each request to stdout without the auth

@@ -1,4 +1,4 @@
-//! The Bots M028 round loop.
+//! The round loop.
 //!
 //! One program run is a bounded sequence of script executions against the
 //! durable call ledger. A call is recorded before it executes and settled once,
@@ -902,7 +902,7 @@ mod tests {
             root,
         } = run_row(&state, "Program plain").await;
         prepare_program_files(root.path(), &script).unwrap();
-        // A Python check that never calls a helper is the M027 script shape:
+        // A Python check that never calls a helper is one valid script shape:
         // it completes with no terminal request and the condition decides.
         let runner = ScriptedRounds::new(vec![Step::Exit(0)]);
         let context = ProgramContext {

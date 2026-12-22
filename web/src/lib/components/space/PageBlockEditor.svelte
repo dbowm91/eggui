@@ -16,7 +16,7 @@
   import PageEditableText from './PageEditableText.svelte';
 
   /**
-   * Space M014: the document surface.
+   * The document surface.
    *
    * The owner reads the page as formatted blocks and writes into the blocks
    * themselves. The Markdown is produced behind the scenes, so the stored body
@@ -292,7 +292,7 @@
       </div>
       {#if block.kind === 'checklist'}
         <div class="page-block-checklist">
-          <!-- Space M015: the input is the target and the mark beside it is
+          <!-- The input is the target and the mark beside it is
                painted, so a phone shows a small box in a 44 pixel target
                rather than a native 44 pixel tick. -->
           <span class="page-task">
@@ -417,7 +417,7 @@
   .page-block-row :global(.page-block-text) { flex: 1; min-width: 0; }
   .page-block-marker { flex: 0 0 auto; min-width: 1.15rem; color: var(--text-muted, #888); font-variant-numeric: tabular-nums; text-align: right; }
   .page-block-checklist { display: flex; align-items: flex-start; gap: .45rem; margin: 0 0 .45rem; min-width: 0; }
-  /* Space M015: the checklist target keeps the house sizes in the shared
+  /* The checklist target keeps the house sizes in the shared
      .page-task rules: the 24 pixel WCAG 2.5.8 minimum on the desktop and
      the 44 pixel phone target, with the mark painted small inside it. The
      mark sits on the first line of the task rather than in the middle of
@@ -427,7 +427,7 @@
   .page-block-divider { margin: 1rem 0; border: 0; border-top: 1px solid var(--border, rgba(127,127,127,.22)); }
   .page-block-plain { margin: 0 0 .7rem; overflow-wrap: anywhere; }
   @media (max-width: 639px) {
-    /* Space M015: on a phone there is no hover, so the controls appear when
+    /* On a phone there is no hover, so the controls appear when
        the owner is in the block rather than on every block at once. They
        keep the gutter beside the text, so a block no longer carries an
        empty row for controls nobody can see. */

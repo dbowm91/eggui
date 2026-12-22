@@ -107,7 +107,7 @@ pub fn server_lock(data_dir: &Path) -> Result<File, String> {
     open_lock(&control_lock_path(data_dir, "server"))
 }
 
-/// H013: the worker lock.
+/// The worker lock.
 ///
 /// A worker opens the account stores of the node it serves, so it shares the
 /// data directory with the content node. The content node keeps its exclusive
@@ -121,7 +121,7 @@ pub fn worker_lock(data_dir: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-/// H033: the one canonical node-wide attachment/backup barrier root.
+/// The one canonical node-wide attachment/backup barrier root.
 ///
 /// A hosted node roots every account under `<data_dir>/accounts/<id>`, so an
 /// account content store's parent is the per-account root and must never be
@@ -154,8 +154,19 @@ pub fn lock_attachments(data_dir: &Path, shared: bool) -> Result<File, String> {
     Ok(file)
 }
 
+const ATTACHMENT_LOCK_WAIT: Duration = Duration::from_secs(10);
+
 /// Waits for the attachment barrier without blocking an async runtime worker.
 pub async fn lock_attachments_async(data_dir: &Path, shared: bool) -> Result<File, String> {
+    let deadline = tokio::time::Instant::now() + ATTACHMENT_LOCK_WAIT;
+    lock_attachments_until(data_dir, shared, deadline).await
+}
+
+async fn lock_attachments_until(
+    data_dir: &Path,
+    shared: bool,
+    deadline: tokio::time::Instant,
+) -> Result<File, String> {
     let file = open_lock(&control_lock_path(data_dir, "attachments"))?;
     let message = if shared {
         "Could not lock attachment storage for backup."
@@ -171,6 +182,9 @@ pub async fn lock_attachments_async(data_dir: &Path, shared: bool) -> Result<Fil
         match result {
             Ok(()) => return Ok(file),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(format!("{message} The lock stayed busy; retry."));
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             Err(_) => return Err(message.into()),
@@ -578,7 +592,7 @@ fn doctor_control_accounts(
                             "control account count could not be read; remedy: repair or restore control.sqlite3.".into(),
                         ),
                     }
-                    // H009: an account that has not been opened since an upgrade
+                    // An account that has not been opened since an upgrade
                     // still runs on the old content schema. Name it here, so a
                     // deploy can finish the job before the loops reach it.
                     match connection
@@ -666,7 +680,7 @@ fn doctor_control_accounts(
     );
     println!("ok  {report}");
     reports.push(report);
-    // H002: the plan asks the doctor for the descriptor budget. The doctor
+    // The doctor reports the descriptor budget. The doctor
     // is a separate process, so it cannot see the running server's open
     // descriptors; it reports the host limit and the worst-case footprint
     // of the bound instead.
@@ -774,7 +788,7 @@ fn require_real_directory(path: &Path, label: &str) -> Result<(), String> {
 /// configuration and the attachment, coding and library directories.
 const DESCRIPTORS_PER_RUNTIME_BASE: u64 = 16;
 
-/// H007: how many content-database connections one open runtime holds.
+/// How many content-database connections one open runtime holds.
 fn store_pool_size() -> u64 {
     u64::try_from(eggui_store::pool::configured_pool_size()).unwrap_or(1)
 }
@@ -1407,7 +1421,7 @@ pub async fn verify_restored_bucket(data_dir: &Path) -> Result<(), String> {
     verify_restored_bucket_with_store(data_dir, store.as_ref()).await
 }
 
-/// H020: verify a restored data directory against a supplied bucket store.
+/// Verify a restored data directory against a supplied bucket store.
 ///
 /// The shipped restore command resolves the configured bucket and then
 /// verifies the restored tree; the gate supplies a test store so a complete,
@@ -2666,15 +2680,15 @@ fn validate_database_connection(
     Ok(schema)
 }
 
-/// Every attachment the backup must include. Coding M004 unions three
+/// Every attachment the backup must include. Unions three
 /// sources: a message reference, a Library asset (which may be a standalone
 /// generated research PDF or a coding deliverable) and a coding artifact.
-/// Space M001 adds a fourth: a page asset reference. A message-referenced
+/// The fourth is a page asset reference. A message-referenced
 /// attachment still appears once because the set is deduplicated.
 ///
 /// The sources are read one table at a time, and only where the table is
 /// there. A backup or a restore reads a database this build may be newer
-/// than: an archive made before Space M001 has no `page_assets` table, and
+/// than: an archive made before that point has no `page_assets` table, and
 /// that must skip the source rather than fail the whole reference set.
 fn referenced_ids(connection: &Connection) -> Result<BTreeSet<String>, String> {
     let mut ids = BTreeSet::new();
@@ -2946,7 +2960,7 @@ mod tests {
     }
 
     /// A backup or a restore reads a database this build may be newer than: an
-    /// archive made before Space M001 has no `page_assets` table. Reading the
+    /// archive made before that point has no `page_assets` table. Reading the
     /// attachment references must skip the absent source instead of failing,
     /// so an older archive can still be read and restored.
     #[test]
@@ -3042,6 +3056,19 @@ mod tests {
                 "staging artifact remains: {name}"
             );
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn waiting_for_attachment_lock_gives_up_at_its_deadline() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let held = lock_attachments(&data, false).unwrap();
+        let result = lock_attachments_until(&data, false, tokio::time::Instant::now()).await;
+        assert!(
+            matches!(result, Err(message) if message.contains("stayed busy")),
+            "the barrier reports a retryable busy error"
+        );
+        drop(held);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3269,7 +3296,7 @@ mod tests {
         assert!(!restore_journal_path(&target).exists());
     }
 
-    /// Coding M004 backup closure: a standalone generated Library asset and a
+    /// Backup closure: a standalone generated Library asset and a
     /// coding artifact are included even though no message references their
     /// bytes, and a message-referenced attachment still appears exactly once.
     #[tokio::test]
@@ -3490,7 +3517,7 @@ mod tests {
         }
     }
 
-    /// Space M001: an attachment referenced only by a page is still a live
+    /// An attachment referenced only by a page is still a live
     /// reference. The backup must carry its bytes, otherwise the orphan GC
     /// would delete bytes a page still renders.
     #[tokio::test]
@@ -3772,7 +3799,7 @@ mod tests {
         assert!(backup(&alias, &root.path().join("unsafe.tar.gz")).is_err());
     }
 
-    /// Integration M015: MCP approvals are local configuration state. A backup
+    /// MCP approvals are local configuration state. A backup
     /// must not carry them; a restore starts every tool quarantined.
     #[tokio::test]
     async fn backup_scrubs_mcp_tool_metadata_and_restore_starts_quarantined() {
@@ -4209,7 +4236,7 @@ mod tests {
         );
     }
 
-    /// H020: whole-install restore verification accepts a complete bucket,
+    /// Whole-install restore verification accepts a complete bucket,
     /// names the account and hash for a missing or tampered object, and a
     /// failed verification leaves the previous data recoverable.
     #[tokio::test]
@@ -4686,7 +4713,7 @@ api_key = "sk-backup-secret"
         doctor(&data, &config, true).expect("a healthy install passes the doctor");
         let bound = crate::accounts::registry::MAX_OPEN_ACCOUNTS as u64;
         assert_eq!(bound, 32);
-        // H007: the base footprint plus the content-database pool.
+        // The base footprint plus the content-database pool.
         assert_eq!(
             bound * descriptors_per_runtime(),
             32 * (16 + store_pool_size())

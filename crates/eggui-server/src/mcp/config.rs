@@ -1,4 +1,4 @@
-//! Integration M015: `mcp.toml` — owner-managed MCP server definitions.
+//! `mcp.toml` — owner-managed MCP server definitions.
 //!
 //! One 0600 TOML file beside `plugins.toml`, parsed and validated here. The
 //! module owns the *shape* and the *write path*; the client and the approval

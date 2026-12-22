@@ -1,4 +1,4 @@
-//! Coding M009 workspace tool tests: the path guard, every bound, atomic
+//! Workspace tool tests: the path guard, every bound, atomic
 //! write, edit semantics, search filters, the exec wrapper contract and the
 //! one-shot exec lifecycle against the shell fake runtime.
 
@@ -1058,7 +1058,7 @@ async fn exec_rejects_a_bad_argument_vector_before_any_lock() {
 
 // ---- live qualification (ignored by default) -----------------------------
 
-/// Coding M009 acceptance: exec p95 at most 5 s on the qualification host.
+/// Acceptance: exec p95 at most 5 s on the qualification host.
 ///
 /// This is the only test that boots a real VM. It needs the installed
 /// `eggui-vm` runtime and the pinned coding qualifications image, so it is
@@ -1137,9 +1137,9 @@ async fn live_measure(
     elapsed
 }
 
-// ---- A011 live qualification (ignored by default) ------------------------
+// ---- Live qualification (ignored by default) ------------------------
 
-/// A011 acceptance: a delegated child allocated `own` gets its own workspace,
+/// Acceptance: a delegated child allocated `own` gets its own workspace,
 /// boots nothing at delegation time, and the first exec boots exactly one
 /// helper whose guest write lands in the child's own host tree.
 ///
@@ -1245,7 +1245,7 @@ async fn live_delegated_child_execs_in_its_own_tree() {
         "a delegation with own boots no VM"
     );
 
-    // WP5: the first workspace_exec is what boots the VM. `start` is not used
+    // The first workspace_exec is what boots the VM. `start` is not used
     // because a persistent helper and a one-shot exec are mutually exclusive on
     // one workspace by design (run_command_once refuses while a helper is live).
     // Each one-shot exec spawns its own helper and stops it before returning, so

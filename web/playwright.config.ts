@@ -2,7 +2,7 @@ import { defineConfig, devices } from '@playwright/test';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
-// H005: a gate against a deployment that is already running. The harness
+// A gate against a deployment that is already running. The harness
 // targets that origin and does not start a server of its own.
 const remoteBaseUrl = process.env.EGGUI_E2E_BASE_URL?.replace(/\/+$/, '');
 const mockPort = process.env.EGGUI_MOCK_PROVIDER_PORT ?? '4174';
@@ -19,7 +19,7 @@ export default defineConfig({
   fullyParallel: false,
   workers: 1,
   reporter: 'list',
-  // H001: the shared login. The global setup signs the administrator in
+  // The shared login. The global setup signs the administrator in
   // once and every spec starts with that session.
   globalSetup: './e2e/global-setup.ts',
   use: {
@@ -39,7 +39,7 @@ export default defineConfig({
   },
   projects: [
     { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
-    // A014: the owner task queue also passes the gate at a second viewport.
+    // The owner task queue also passes the gate at a second viewport.
     { name: 'chromium-mobile', use: { ...devices['Pixel 7'] }, testMatch: /tasks\.spec\.ts/ },
     { name: 'firefox', testMatch: '**/responsive-a11y.spec.ts', use: { ...devices['Desktop Firefox'] } },
     { name: 'webkit', testMatch: '**/responsive-a11y.spec.ts', use: { ...devices['Desktop Safari'] } }
@@ -74,12 +74,12 @@ export default defineConfig({
         EGGUI_WIDGET_PORT: widgetPort,
         // Test-fixtures-only deep deadline override (5-120s); not a Settings value.
         EGGUI_TEST_DEEP_DEADLINE_SECONDS: process.env.EGGUI_TEST_DEEP_DEADLINE_SECONDS ?? '30',
-        // H001: the e2e administrator. The server bootstraps it with this
+        // The e2e administrator. The server bootstraps it with this
         // password, so the account never carries the default one and no
         // spec has to change it before the others run.
         EGGUI_BOOTSTRAP_ADMIN_PASSWORD:
           process.env.EGGUI_E2E_ADMIN_PASSWORD ?? 'e2e-admin-password-2026',
-        // Bots M011: deterministic check runs without booting a VM in the gate.
+        // Deterministic check runs without booting a VM in the gate.
         EGGUI_TEST_CHECK_RUNNER: 'fixture'
       },
       url: `${origin}/api/v1/healthz`,

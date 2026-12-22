@@ -22,7 +22,7 @@ function decodeSegment(raw: string): string {
 
 export function parseHash(hash: string): Route {
   const value = hash.replace(/^#/, '');
-  // Space M005: a section link carries a second fragment, as in
+  // A section link carries a second fragment, as in
   // `#/space/pages/<id>#sec-<slug>`. The route is the path; the fragment
   // belongs to the surface that owns it and is read from the raw hash.
   const fragmentStart = value.indexOf('#');
@@ -64,11 +64,11 @@ export function parseHash(hash: string): Route {
     return { name: 'groups', groupId: parts[1] ? decodeSegment(parts[1]) : null };
   }
   if (parts[0] === 'queue') return { name: 'queue' };
-  // A014: the owner's work queue over the agent tree.
+  // The owner's work queue over the agent tree.
   if (parts[0] === 'tasks') return { name: 'tasks' };
-  // H001: the sign-in screen lives outside the app shell.
+  // The sign-in screen lives outside the app shell.
   if (parts[0] === 'login') return { name: 'login' };
-  // H003: routed administration tabs. Unknown sections fall back to Users in the console.
+  // Routed administration tabs. Unknown sections fall back to Users in the console.
   if (parts[0] === 'admin') return { name: 'admin', section: parts[1] ? decodeSegment(parts[1]) : null };
   if (parts[0] === 'connections') return { name: 'connections' };
   if (parts[0] === 'space') {
@@ -92,7 +92,7 @@ export function parseHash(hash: string): Route {
     return { name: 'space', view: 'files', pageId: null, assetId: asset || null, conversationId: null };
   }
   if (parts[0] === 'settings') {
-    // Tools M001: `#/settings/tools` opens the tool catalog. An unknown section
+    // `#/settings/tools` opens the tool catalog. An unknown section
     // renders the ordinary Settings page, so an older link never strands.
     const section = parts[1] ? decodeSegment(parts[1]) : null;
     return { name: 'settings', section };

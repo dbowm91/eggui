@@ -42,7 +42,7 @@
       "type": "object"
     },
     "AdminAccount": {
-      "description": "H002: one account as the administrator sees it. It carries control-plane\nfields only: no content row, no password hash and no data root.",
+      "description": "One account as the administrator sees it. It carries control-plane\nfields only: no content row, no password hash and no data root.",
       "properties": {
         "created_at_ms": {
           "format": "int64",
@@ -72,7 +72,7 @@
           "type": "boolean"
         },
         "open_runtime": {
-          "description": "H002: whether this account's runtime is open right now.",
+          "description": "Whether this account's runtime is open right now.",
           "type": "boolean"
         },
         "role": {
@@ -100,7 +100,7 @@
       "type": "object"
     },
     "AdminAccountList": {
-      "description": "H002: the accounts the administrator may see.",
+      "description": "The accounts the administrator may see.",
       "properties": {
         "accounts": {
           "items": {
@@ -109,20 +109,20 @@
           "type": "array"
         },
         "next_cursor": {
-          "description": "H026: continue the account keyset when another page exists.",
+          "description": "Continue the account keyset when another page exists.",
           "type": [
             "string",
             "null"
           ]
         },
         "open_runtime_count": {
-          "description": "H002: how many account runtimes are open right now.",
+          "description": "How many account runtimes are open right now.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
         "open_runtime_limit": {
-          "description": "H002: the bound on open account runtimes.",
+          "description": "The bound on open account runtimes.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -137,7 +137,7 @@
       "type": "object"
     },
     "AdminAccountResponse": {
-      "description": "H002: one account in a response.",
+      "description": "One account in a response.",
       "properties": {
         "account": {
           "$ref": "#/$defs/AdminAccount"
@@ -232,7 +232,7 @@
       "type": "object"
     },
     "AdminRole": {
-      "description": "H003: a control-plane role and its effective membership.",
+      "description": "A control-plane role and its effective membership.",
       "properties": {
         "builtin": {
           "type": "boolean"
@@ -352,7 +352,7 @@
       "type": "object"
     },
     "AdminSession": {
-      "description": "H003: safe session metadata; no token or token hash is exposed.",
+      "description": "Safe session metadata; no token or token hash is exposed.",
       "properties": {
         "account_id": {
           "type": "string"
@@ -2935,7 +2935,7 @@
       "type": "object"
     },
     "ApiVerifyTaskItemRequest": {
-      "description": "A014: the owner verifies a work item from the queue. The actor is the owner\nroot agent; the store keeps the rule that the assignee never verifies its\nown item and that only the parent tree may verify a child's result.",
+      "description": "The owner verifies a work item from the queue. The actor is the owner\nroot agent; the store keeps the rule that the assignee never verifies its\nown item and that only the parent tree may verify a child's result.",
       "properties": {
         "decision": {
           "type": "string"
@@ -3344,7 +3344,7 @@
       "type": "object"
     },
     "ArchivedTranscript": {
-      "description": "Bots M016: the read-only archived transcript of one branch.",
+      "description": "The read-only archived transcript of one branch.",
       "properties": {
         "branch_id": {
           "type": "string"
@@ -3708,7 +3708,7 @@
       "type": "object"
     },
     "AuthAccount": {
-      "description": "H001: the authenticated account as the client sees it. The password hash\nand the session token never appear in a response body.",
+      "description": "The authenticated account as the client sees it. The password hash\nand the session token never appear in a response body.",
       "properties": {
         "display_name": {
           "type": "string"
@@ -3744,7 +3744,7 @@
       "type": "object"
     },
     "AuthSession": {
-      "description": "H001: the session that a login, a \"me\" read or a password change returns.",
+      "description": "The session that a login, a \"me\" read or a password change returns.",
       "properties": {
         "account": {
           "$ref": "#/$defs/AuthAccount"
@@ -4393,7 +4393,7 @@
       "type": "object"
     },
     "BotContextSectionName": {
-      "description": "Every section name the bot context composition can emit.\n\nMemory M024: this list is the contract, and the server builds its sections\nfrom these variants, so a section the composition can render is always a\nsection a client can name. `team` (the root agent's own tree), `episodes`\n(Memory M016's hot/warm episode tail) and `harness_development` (the\nMemory M019 decision log) were emitted before the contract covered them.",
+      "description": "Every section name the bot context composition can emit.\n\nThis list is the contract, and the server builds its sections\nfrom these variants, so a section the composition can render is always a\nsection a client can name. `team` (the root agent's own tree), `episodes`\n(the hot/warm episode tail) and `harness_development` (the decision log)\nwere emitted before the contract covered them.",
       "enum": [
         "summary",
         "continuity",
@@ -5145,7 +5145,7 @@
         },
         {
           "const": "canary_unsettled",
-          "description": "Memory M022: the active overlay's canary deadline passed while its\ncandidate was still applied, so the resolver fell back to the previous\nprofile rather than to the default.",
+          "description": "The active overlay's canary deadline passed while its\ncandidate was still applied, so the resolver fell back to the previous\nprofile rather than to the default.",
           "type": "string"
         }
       ]
@@ -5560,7 +5560,7 @@
       "properties": {
         "attempt": {
           "default": 0.0,
-          "description": "Bots M004: zero for the original wake; retries are numbered from one.",
+          "description": "Zero for the original wake; retries are numbered from one.",
           "format": "double",
           "type": "number"
         },
@@ -5616,7 +5616,7 @@
         },
         "retry_of": {
           "default": null,
-          "description": "Bots M004: identifies the wake this bounded retry follows.",
+          "description": "Identifies the wake this bounded retry follows.",
           "type": [
             "string",
             "null"
@@ -5851,7 +5851,7 @@
       "type": "object"
     },
     "CapabilityPolicy": {
-      "description": "M029: the whole policy of one bot.",
+      "description": "The whole policy of one bot.",
       "properties": {
         "bot_id": {
           "type": "string"
@@ -5870,7 +5870,7 @@
       "type": "object"
     },
     "CapabilityPolicyEntry": {
-      "description": "M029: one capability row in a bot's policy. \"mode\" is the owner's\ndecision for that capability; \"allow_available\" says whether the owner\nmay choose \"allow\" for it at all.",
+      "description": "One capability row in a bot's policy. \"mode\" is the owner's\ndecision for that capability; \"allow_available\" says whether the owner\nmay choose \"allow\" for it at all.",
       "properties": {
         "allow_available": {
           "type": "boolean"
@@ -5911,7 +5911,7 @@
       "type": "object"
     },
     "CaptureAdmissionPreview": {
-      "description": "Bots M030: the deterministic admission outcome for the captured draft.\n`evaluated` is false when the capture could not run the admission check.",
+      "description": "The deterministic admission outcome for the captured draft.\n`evaluated` is false when the capture could not run the admission check.",
       "properties": {
         "admitted": {
           "type": "boolean"
@@ -5931,7 +5931,7 @@
       "type": "object"
     },
     "CaptureOmission": {
-      "description": "Bots M030: one named class of content the capture could not carry. The\ndraft says what it left out instead of pretending it captured everything.",
+      "description": "One named class of content the capture could not carry. The\ndraft says what it left out instead of pretending it captured everything.",
       "properties": {
         "code": {
           "type": "string"
@@ -5948,7 +5948,7 @@
       "type": "object"
     },
     "CapturePlaybookDraftRequest": {
-      "description": "Bots M030: the request body that turns one completed run into a playbook\ndraft. The viewer is the owner root agent that may see the subtree.",
+      "description": "The request body that turns one completed run into a playbook\ndraft. The viewer is the owner root agent that may see the subtree.",
       "properties": {
         "viewer_agent_id": {
           "type": "string"
@@ -5960,7 +5960,7 @@
       "type": "object"
     },
     "CapturePlaybookDraftResponse": {
-      "description": "Bots M030: the captured draft and its admission outcome. The capture never\npromotes the draft; admission stays the only path that can.",
+      "description": "The captured draft and its admission outcome. The capture never\npromotes the draft; admission stays the only path that can.",
       "properties": {
         "admission": {
           "$ref": "#/$defs/CaptureAdmissionPreview"
@@ -6003,7 +6003,7 @@
       "type": "object"
     },
     "CapturePreview": {
-      "description": "Bots M030: what the capture saw before the owner reads the draft.",
+      "description": "What the capture saw before the owner reads the draft.",
       "properties": {
         "detected_redactions": {
           "format": "int64",
@@ -7272,7 +7272,7 @@
         },
         "page_id": {
           "default": null,
-          "description": "Space M002: the page this chat belongs to. The server always\nserializes it; an ordinary chat carries null.",
+          "description": "The page this chat belongs to. The server always\nserializes it; an ordinary chat carries null.",
           "type": [
             "string",
             "null"
@@ -7307,7 +7307,7 @@
       "type": "object"
     },
     "ConversationContext": {
-      "description": "Bots M015: what the next run would actually send, never the stored bytes.",
+      "description": "What the next run would actually send, never the stored bytes.",
       "properties": {
         "archived_messages": {
           "format": "double",
@@ -7445,7 +7445,7 @@
       "type": "object"
     },
     "ConversationDreamState": {
-      "description": "Bots M015: the durable dream failure state the owner surfaces read.",
+      "description": "The durable dream failure state the owner surfaces read.",
       "properties": {
         "consecutive_failures": {
           "format": "double",
@@ -7685,7 +7685,7 @@
       "type": "object"
     },
     "CreateAccountRequest": {
-      "description": "H002: the account creation payload. The password is hashed by the control\nplane and never stored in the clear.",
+      "description": "The account creation payload. The password is hashed by the control\nplane and never stored in the clear.",
       "properties": {
         "display_name": {
           "type": [
@@ -8378,10 +8378,10 @@
           "type": "object"
         },
         {
-          "description": "Non-terminal: progress during model-invoked tool execution (Integration M002).",
+          "description": "Non-terminal: progress during model-invoked tool execution.",
           "properties": {
             "aspect_id": {
-              "description": "M011: groups parallel per-aspect worker progress. Additive; old rows\nparse with `None`.",
+              "description": "Groups parallel per-aspect worker progress. Additive; old rows\nparse with `None`.",
               "type": [
                 "string",
                 "null"
@@ -8425,7 +8425,7 @@
           "type": "object"
         },
         {
-          "description": "Non-terminal: one validated coding deliverable captured after a\ncompleted `build_software` call (Coding M004). Additive over event\nversion 1; a client that does not know the kind ignores it. The event\ncarries display metadata only: no workspace path, no artifact path and\nno file bytes. The persisted `coding_artifact` message part is the\nreload source of truth; this event is the live stream row.",
+          "description": "Non-terminal: one validated coding deliverable captured after a\ncompleted `build_software` call. Additive over event\nversion 1; a client that does not know the kind ignores it. The event\ncarries display metadata only: no workspace path, no artifact path and\nno file bytes. The persisted `coding_artifact` message part is the\nreload source of truth; this event is the live stream row.",
           "properties": {
             "artifact_id": {
               "type": "string"
@@ -8472,7 +8472,7 @@
           "type": "object"
         },
         {
-          "description": "Non-terminal: the run asked the owner one or more structured questions\nand is waiting for the answers (Questions M001). The questions travel\nwith the event so a client can render the card without a second\nrequest, and the question id is the handle the answer route takes.\nAdditive over event version 1; a client that does not know the kind\nignores it.",
+          "description": "Non-terminal: the run asked the owner one or more structured questions\nand is waiting for the answers. The questions travel\nwith the event so a client can render the card without a second\nrequest, and the question id is the handle the answer route takes.\nAdditive over event version 1; a client that does not know the kind\nignores it.",
           "properties": {
             "conversation_id": {
               "type": "string"
@@ -8661,7 +8661,7 @@
           ]
         },
         "archived_messages": {
-          "description": "Local Ops M002: archived-message markers carried by a format 11 bundle.",
+          "description": "Local Ops archived-message markers carried by a format 11 bundle.",
           "format": "double",
           "type": [
             "number",
@@ -8695,7 +8695,7 @@
           "type": "number"
         },
         "ignored_archived_messages": {
-          "description": "Local Ops M002: markers left live because no valid summary accompanied\nthem. The import still succeeds and the conversation stays whole.",
+          "description": "Local Ops markers left live because no valid summary accompanied\nthem. The import still succeeds and the conversation stays whole.",
           "format": "double",
           "type": [
             "number",
@@ -8725,7 +8725,7 @@
           ]
         },
         "summaries": {
-          "description": "Local Ops M002: conversation summaries carried by a format 11 bundle.",
+          "description": "Local Ops conversation summaries carried by a format 11 bundle.",
           "format": "double",
           "type": [
             "number",
@@ -9053,7 +9053,7 @@
       "type": "object"
     },
     "LoginRequest": {
-      "description": "H001: the login form payload.",
+      "description": "The login form payload.",
       "properties": {
         "password": {
           "type": "string"
@@ -9069,7 +9069,7 @@
       "type": "object"
     },
     "LogoutResponse": {
-      "description": "H001: the logout result. \"revoked\" is false when the caller had no live\nsession to revoke.",
+      "description": "The logout result. \"revoked\" is false when the caller had no live\nsession to revoke.",
       "properties": {
         "revoked": {
           "type": "boolean"
@@ -12144,7 +12144,7 @@
       "type": "object"
     },
     "OwnerWorkItem": {
-      "description": "A014: one work item in the owner's bounded, subtree-scoped queue. The row\njoins the existing task tables; it stores nothing of its own.",
+      "description": "One work item in the owner's bounded, subtree-scoped queue. The row\njoins the existing task tables; it stores nothing of its own.",
       "properties": {
         "artifact_attachment_id": {
           "type": [
@@ -12274,7 +12274,7 @@
       "type": "object"
     },
     "OwnerWorkItemsResponse": {
-      "description": "A014: one bounded page of the owner's work queue.",
+      "description": "One bounded page of the owner's work queue.",
       "properties": {
         "items": {
           "items": {
@@ -12887,7 +12887,7 @@
       "type": "object"
     },
     "PasswordChangeRequest": {
-      "description": "H001: the forced and voluntary password change payload.",
+      "description": "The forced and voluntary password change payload.",
       "properties": {
         "current_password": {
           "type": "string"
@@ -12992,7 +12992,7 @@
       "type": "object"
     },
     "PendingQuestion2": {
-      "description": "One structured question the run is waiting on (Questions M001).\n\nThe prompt is the question the agent asked. The options are the choices\nthe agent offered; the owner may pick one, type their own answer, or skip\nthe question. An empty options list means the question is free-form only.",
+      "description": "One structured question the run is waiting on.\n\nThe prompt is the question the agent asked. The options are the choices\nthe agent offered; the owner may pick one, type their own answer, or skip\nthe question. An empty options list means the question is free-form only.",
       "properties": {
         "allow_freeform": {
           "default": false,
@@ -13991,7 +13991,7 @@
               "type": "null"
             }
           ],
-          "description": "Deterministic citation-audit result (M008). Optional so old artifacts\nparse unchanged; `verified` now means the verifier returned and this\naudit passed."
+          "description": "Deterministic citation-audit result. Optional so old artifacts\nparse unchanged; `verified` now means the verifier returned and this\naudit passed."
         },
         "bytes": {
           "format": "uint64",
@@ -14004,7 +14004,7 @@
           "type": "integer"
         },
         "exports": {
-          "description": "Additional rendered formats beyond the primary PDF (M012). Optional so\nold artifacts and old export bundles parse unchanged.",
+          "description": "Additional rendered formats beyond the primary PDF. Optional so\nold artifacts and old export bundles parse unchanged.",
           "items": {
             "$ref": "#/$defs/ResearchPaperExport2"
           },
@@ -14955,7 +14955,7 @@
       "type": "object"
     },
     "SetCapabilityPolicyRequest": {
-      "description": "M029: the payload of a policy mode change.",
+      "description": "The payload of a policy mode change.",
       "properties": {
         "capability": {
           "type": "string"
@@ -15537,7 +15537,7 @@
         },
         "tier": {
           "$ref": "#/$defs/ToolTierName",
-          "description": "Tools M007: `core` is advertised in a new run's first round; everything\nelse is loaded on request through `tool_search`."
+          "description": "`core` is advertised in a new run's first round; everything\nelse is loaded on request through `tool_search`."
         },
         "unavailable_reason": {
           "default": null,
@@ -15547,7 +15547,7 @@
           ]
         },
         "wire": {
-          "description": "Tools M006: the provider-facing tool and the action inside it.",
+          "description": "The provider-facing tool and the action inside it.",
           "type": "string"
         }
       },
@@ -15571,7 +15571,7 @@
       "type": "object"
     },
     "ToolSurfaceBudget": {
-      "description": "Tools M005: the measured size of the tool surface a new chat would send,\nbeside the budget it is a goal for. Byte counts cross the contract as\nnumbers because that is how the rest of the payload reports counts.",
+      "description": "The measured size of the tool surface a new chat would send,\nbeside the budget it is a goal for. Byte counts cross the contract as\nnumbers because that is how the rest of the payload reports counts.",
       "properties": {
         "definition_bytes": {
           "format": "double",
@@ -15604,7 +15604,7 @@
       "type": "string"
     },
     "ToolTierName": {
-      "description": "Tools M007: the advertisement tier of one catalog entry.",
+      "description": "The advertisement tier of one catalog entry.",
       "enum": [
         "core",
         "discoverable"
@@ -15612,7 +15612,7 @@
       "type": "string"
     },
     "UpdateAccountRequest": {
-      "description": "H002: the account update payload. Every field is optional; a new password\nforces a change at the next login.",
+      "description": "The account update payload. Every field is optional; a new password\nforces a change at the next login.",
       "properties": {
         "password": {
           "type": [

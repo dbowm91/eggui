@@ -2,7 +2,7 @@ import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 
-// Space M016 browser gate: the app reads at one smaller scale, the Space
+// The app reads at one smaller scale, the Space
 // phone bar is one row, and every button keeps its label on one line.
 //
 // The owner asked on 2026-12-11 for a smaller type across the webapp, for

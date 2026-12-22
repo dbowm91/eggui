@@ -938,7 +938,7 @@ async fn run_program_check(
                 )
                 .await;
             }
-            // No terminal request: the script shape M027 already ran, so the
+            // No terminal request: the script shape already ran, so the
             // check's condition still decides matched versus quiet.
             None => record_result(state, bot, check, run_id, output).await,
         },
@@ -1605,7 +1605,7 @@ mod tests {
     use crate::app;
     use crate::coding::test_support::{live_host_server, live_runtime_root};
 
-    /// Bots M011: the fixture runner is selected by an environment variable, so
+    /// The fixture runner is selected by an environment variable, so
     /// every test that runs a check holds this lock and restores the variable.
     static CHECK_RUNNER_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -2961,9 +2961,9 @@ mod tests {
         assert!(wakes[0].reason.contains("3 calls"), "{}", wakes[0].reason);
     }
 
-    // ---- M028 live qualification (ignored by default) --------------------
+    // ---- Live qualification (ignored by default) --------------------
 
-    /// M028 acceptance on a real VM: a Python program asks for two palette
+    /// Acceptance on a real VM: a Python program asks for two palette
     /// calls across rounds, both settle on the ledger, and its terminal payload
     /// wakes the bot once.
     ///
@@ -3071,7 +3071,7 @@ result({"outcome": "wake", "reason": "two calls saw %d memories" % seen})
         );
     }
 
-    /// M028 §9 on a real VM: a program polls two URLs through the broker and
+    /// §9 on a real VM: a program polls two URLs through the broker and
     /// wakes only when the second page changes.
     ///
     /// The guest has no egress; every `fetch` is a host-side palette call, so the
@@ -3215,7 +3215,7 @@ result({
         assert_eq!(urls[3], "https://example.com/two");
     }
 
-    /// M027 acceptance on a real VM: a Python check with egress reads a page the
+    /// Acceptance on a real VM: a Python check with egress reads a page the
     /// host serves, wakes on the first run and on a changed page, and stays quiet
     /// when the page is unchanged.
     ///

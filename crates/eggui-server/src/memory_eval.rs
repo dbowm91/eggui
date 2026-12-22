@@ -1,5 +1,5 @@
-//! Deterministic Memory evaluation corpus (Memory M002 regression slice plus
-//! the Memory M007 ability, paraphrase and adversarial slices).
+//! Deterministic Memory evaluation corpus (regression slice plus
+//! the ability, paraphrase and adversarial slices).
 //!
 //! This is a fixture-based evaluation, not a live-provider benchmark. It runs
 //! offline, seeds every store from one fixed constant and reports counts, not
@@ -7,9 +7,9 @@
 //!
 //! What it measures:
 //!
-//! - **Scope isolation and labelling** on the 33 M002 scenarios, kept verbatim
+//! - **Scope isolation and labelling** on the 33 scenarios, kept verbatim
 //!   and executed in isolated stores exactly as they were first measured. Their
-//!   numbers are comparable with the M002 closure record.
+//!   numbers are comparable with the original measurement.
 //! - **Retrieval quality** on a shared population of 200+ stored memories per
 //!   focus scope. The information-extraction (IE), multi-session (MR),
 //!   knowledge-update (KU), temporal (TR) and ranking-stress slices ask
@@ -20,7 +20,7 @@
 //!   user-shaped questions that never reuse the target's title and share at most
 //!   two content tokens with the target, each of which also appears in at least
 //!   five distractors. It is lexically reachable by construction and is the only
-//!   slice that may drive the Memory M004 gate. The adversarial slice shares no
+//!   slice that may drive the gate. The adversarial slice shares no
 //!   content token of five or more characters with its target; it documents
 //!   what lexical retrieval cannot reach and is reported for context only.
 //! - **Ranking discrimination** through the equal-signal probes, whose three
@@ -38,7 +38,7 @@
 //!   non-English content.
 //! - Pruning or summary generation quality. Consolidation has a dedicated
 //!   deterministic fixture below: forty paraphrase pairs, twenty controls and
-//!   enough unrelated rows to reach the 500-row scan cap. The M007 metric block
+//!   enough unrelated rows to reach the 500-row scan cap. The metric block
 //!   is measured after a no-op consolidation pass over the corpus population.
 //!
 //! Determinism: every fixture is a pure function of `EVAL_SEED`; timestamps come
@@ -905,7 +905,7 @@ async fn memory_evaluation_corpus_meets_m001_m002_thresholds() {
     );
 }
 
-// --- Memory M005 focused ranking fixture -----------------------------------
+// --- Focused ranking fixture -----------------------------------
 
 struct RankSeed {
     scope: ScopeSeed,
@@ -1548,7 +1548,7 @@ async fn memory_ranking_fixture_meets_m005_thresholds() {
     assert!(block.len() <= 8 * 1024);
 }
 
-// --- Memory M007 evaluation corpus -----------------------------------------
+// --- Evaluation corpus -----------------------------------------
 //
 // The corpus is a pure function of [`EVAL_SEED`]: two builds produce byte
 // identical fixtures, and the reported counts are counts, not estimates.
@@ -1797,7 +1797,7 @@ impl Slice {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Execution {
-    /// One throwaway store per probe, exactly as the M002 corpus was measured.
+    /// One throwaway store per probe, exactly as the corpus was measured.
     Isolated,
     /// A shared store holding the whole distractor population.
     Population,
@@ -1862,7 +1862,7 @@ struct Corpus {
 }
 
 /// How large the deterministic corpus is. `Standard` is the CI gate and keeps
-/// the M007 numbers; `Large` is opt-in evidence for the long-range question;
+/// the measured numbers; `Large` is opt-in evidence for the long-range question;
 /// `Months` is an environment-gated long-history stress corpus.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum CorpusScale {
@@ -1887,7 +1887,7 @@ impl CorpusScale {
         match self {
             Self::Standard => 216,
             Self::Large => 2_000,
-            // Kept below M011's 10,000-row bounded facet reconciliation cap
+            // Kept below the 10,000-row bounded facet reconciliation cap
             // so each focus scope can build a complete awareness map.
             Self::Months => 7_000,
         }
@@ -1905,7 +1905,7 @@ impl CorpusScale {
     }
 
     /// Extra project-store folders that lift the Months fact count above
-    /// 60,000 without pushing any single awareness scope past the M011
+    /// 60,000 without pushing any single awareness scope past the
     /// 10,000-row bounded reconciliation cap.
     fn extra_project_scopes(self) -> usize {
         match self {
@@ -1978,7 +1978,7 @@ fn probe(name: &str, slice: Slice, scope: ScopeSeed, seeds: Vec<SeedSpec>, query
     }
 }
 
-/// The 33 M002 scenarios, kept verbatim, as the regression slice.
+/// The 33 scenarios, kept verbatim, as the regression slice.
 fn regression_probes() -> Vec<Probe> {
     corpus()
         .into_iter()
@@ -2854,7 +2854,7 @@ fn distractor_population(count: usize) -> Vec<SeedSpec> {
     items
 }
 
-/// Bots M012: the wake-reason retrieval slice.
+/// The wake-reason retrieval slice.
 ///
 /// A wake has no pending owner message, so its retrieval query is the
 /// `<trigger>: <reason>` hint the composition appends. Each probe seeds the item
@@ -3860,7 +3860,7 @@ fn bulk_insert_rows(
     Ok(())
 }
 
-/// Aggregate the M011 derived counts once for every scope after a bulk insert.
+/// Aggregate the derived counts once for every scope after a bulk insert.
 /// Focus scopes are then reconciled through the production bounded pass; extra
 /// scopes stay with their exact totals and a dirty facet marker.
 fn rebuild_awareness_rollups(connection: &rusqlite::Connection) -> Result<(), rusqlite::Error> {
@@ -3884,7 +3884,7 @@ fn rebuild_awareness_rollups(connection: &rusqlite::Connection) -> Result<(), ru
     )
 }
 
-/// Rebuild the M012 opt-in v5 FTS from canonical rows after a bulk fixture
+/// Rebuild the opt-in v5 FTS from canonical rows after a bulk fixture
 /// insert. Production triggers maintain it row by row; the fixture suspends
 /// every trigger and repopulates the derived tables once.
 fn rebuild_fixture_v5_fts(connection: &rusqlite::Connection) -> Result<(), rusqlite::Error> {
@@ -7762,7 +7762,7 @@ async fn measure_latency_evidence() -> Result<LatencyEvidence, String> {
 async fn run_corpus(scale: CorpusScale) -> Report {
     let corpus = build_corpus(scale);
     let (population, created) = build_population(&corpus, scale).await;
-    // Measure the M007 block after a real consolidation pass. The corpus is
+    // Measure the block after a real consolidation pass. The corpus is
     // constructed without retrospective duplicates, so the pass must archive
     // nothing; a non-zero count would mean the metric block was measuring a
     // store that maintenance had changed.
@@ -7913,7 +7913,7 @@ async fn large_corpus_report() -> &'static Report {
         .await
 }
 
-/// Bots M012: the wake-reason slice is part of the CI corpus, so the hint is
+/// The wake-reason slice is part of the CI corpus, so the hint is
 /// measured on every run. The absence probe proves a brief token is not a
 /// memory: it shares no content key with anything stored, and no result may
 /// contain it.
@@ -9379,7 +9379,7 @@ async fn the_realistic_parser_maps_a_two_session_fixture() {
     assert!(parse_bench_file(&directory.path().join("absent.json")).is_none());
 }
 
-/// Bots M012/M013 replay: the wake composition over a deterministic fixture.
+/// Replay: the wake composition over a deterministic fixture.
 ///
 /// It measures prompts and retrieval, not model quality: the outcomes section is
 /// bounded, the total stays inside the wake cap, the trigger hint changes what is
@@ -9509,7 +9509,7 @@ async fn the_wake_replay_bounds_outcomes_and_proves_the_hint_changes_recall() {
     assert!(with_hint.rendered.len() <= BOT_CONTEXT_MAX_BYTES);
 
     // Without the hint a wake has no owner text to retrieve against, so the
-    // specific memory is absent. That is the gap M012 closed.
+    // specific memory is absent. That is the gap the hint closes.
     let without_hint = build_bot_context(
         &store,
         &bot,

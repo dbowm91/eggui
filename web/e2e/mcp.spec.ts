@@ -22,8 +22,8 @@ async function waitForShell(page: Page) {
 }
 
 /**
- * Chat M016: the extension blocks are closed by default, so the MCP server
- * manager is one interaction away from its content.
+ * The extension blocks are closed by default, so the MCP server manager is
+ * one interaction away from its content.
  */
 async function openExtension(page: Page, id: string) {
   await page.locator('.tools-extension-button[data-extension="' + id + '"]').click();

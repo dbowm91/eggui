@@ -383,6 +383,7 @@ impl EggsearchClient {
         let client = Client::builder()
             .timeout(Duration::from_secs(90))
             .redirect(Policy::none())
+            .no_proxy()
             .build()
             .map_err(|_| "Could not initialize Eggsearch HTTP client.")?;
         Ok(Self {
@@ -564,7 +565,7 @@ impl EggsearchClient {
         self.batch_fetch_focused(&items).await
     }
 
-    /// `batch_fetch` with a per-item focus query (M008). Each item keeps the
+    /// `batch_fetch` with a per-item focus query. Each item keeps the
     /// same URL validation, character caps, and focus chunk sizing as the
     /// shared-focus form used by the search worker.
     pub async fn batch_fetch_focused(
@@ -2182,7 +2183,7 @@ mod tests {
 
     /// A recording MCP fixture: it answers initialize, tools/list and
     /// tools/call, and records every tool call it received so a test can
-    /// assert the exact wire payload (Integration M016, ADR-0037).
+    /// assert the exact wire payload (ADR-0037).
     async fn recording_mcp(
         tools: Vec<&'static str>,
         responses: Vec<(&'static str, Value)>,

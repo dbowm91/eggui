@@ -1,14 +1,14 @@
-//! Tools M001: catalog resolution and per-tool settings.
+//! Catalog resolution and per-tool settings.
 //!
 //! The catalog ([`catalog`]) is metadata only. This module turns a run's hard
 //! facts plus the owner's `tool.<id>.enabled` settings into a [`ToolSet`]:
 //! the exact allow list for that run. Resolution order is fixed:
 //!
-//! 1. the hard surface mask,
-//! 2. the hard dependency requirements (attachments, workspace, runtime, bot
+//! 1. The hard surface mask,
+//! 2. The hard dependency requirements (attachments, workspace, runtime, bot
 //!    identity, MCP approval),
-//! 3. the build state (a tool whose milestone has not landed cannot be enabled),
-//! 4. the owner setting, or the catalog default when no key exists.
+//! 3. The build state (a tool that has not landed cannot be enabled),
+//! 4. The owner setting, or the catalog default when no key exists.
 //!
 //! A settings change therefore applies to the next run: the set is resolved
 //! once at dispatch and stored in the run state. The coarse switches
@@ -62,7 +62,7 @@ impl ToolSettings {
 pub struct ResolvedTool {
     /// In the run's allow list: built, hard-available, and enabled.
     pub enabled: bool,
-    /// Can be enabled at all: the milestone that builds it has landed. This is
+    /// Can be enabled at all: the tool's build has landed. This is
     /// a property of the build, not of this run.
     pub available: bool,
     /// The hard surface/requirement refusal for this run, if any. Cleared by no
@@ -101,7 +101,7 @@ pub struct ToolBlock {
 pub struct ToolSet {
     enabled: BTreeSet<&'static str>,
     resolved: BTreeMap<&'static str, ResolvedTool>,
-    /// Tools M007: the surfaces this run is, which decides which entries are
+    /// The surfaces this run is, which decides which entries are
     /// core for it. `ALL` for the open set, so a test harness that is not about
     /// exposure sees every core entry rather than a chat's subset.
     surfaces: SurfaceMask,
@@ -191,7 +191,7 @@ impl ToolSet {
             // A hard surface or requirement refusal is not an owner choice.
             Some(code) => (false, code),
             // Built and structurally available, so the owner turned it off (or
-            // its milestone has not landed).
+            // its build has not landed).
             None => (true, "tool_disabled"),
         };
         Some(ToolBlock {
@@ -204,7 +204,7 @@ impl ToolSet {
         })
     }
 
-    /// Tools M006: the refusal for one catalog entry, with the action named
+    /// The refusal for one catalog entry, with the action named
     /// when the entry is part of a merged wire.
     ///
     /// The code is unchanged — `tool_disabled` for an owner choice, the hard
@@ -230,7 +230,7 @@ impl ToolSet {
         Some(block)
     }
 
-    /// Tools M007: the provider-facing names a run starts with — the wires of
+    /// The provider-facing names a run starts with — the wires of
     /// every core entry this run has enabled (ADR-0038 decisions 2 and 7).
     ///
     /// "Core" is decided against the surfaces this run *is*, so a scheduled
@@ -324,7 +324,7 @@ impl ToolSet {
     }
 }
 
-/// Tools M005: the soft tool-surface budget, in serialized bytes.
+/// The soft tool-surface budget, in serialized bytes.
 ///
 /// A goal, not a gate. A run whose provider-facing definitions exceed it still
 /// starts and records one `tool_activity` naming the size; the only hard stop is
@@ -332,7 +332,7 @@ impl ToolSet {
 ///
 /// Derived, never picked. On 2026-12-02 the maximum default surface — every
 /// hard fact true, no owner override, no plugin and no MCP definition — measured
-/// **50 definitions, 38,020 serialized bytes** before Tools M006 merged the
+/// **50 definitions, 38,020 serialized bytes** before merged the
 /// wire tools and **27 definitions, 30,147 bytes** after it. The Space line
 /// then added the `page` wire, and on 2026-12-05 the same fixture measured
 /// **29 definitions, 31,850 bytes**
@@ -412,7 +412,7 @@ impl Requirement {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ToolRow {
     pub id: &'static str,
-    /// Tools M006: the provider-facing tool this row is advertised under, and
+    /// The provider-facing tool this row is advertised under, and
     /// the action name inside it. Both are the same for an unmerged entry.
     pub wire: &'static str,
     pub action: Option<&'static str>,
@@ -421,7 +421,7 @@ pub struct ToolRow {
     pub category: ToolCategory,
     pub capability: CapabilityClass,
     pub surfaces: SurfaceMask,
-    /// Tools M007: whether a new run starts with this entry advertised.
+    /// Whether a new run starts with this entry advertised.
     pub tier: ToolTier,
     pub default_enabled: bool,
     pub enabled: bool,
@@ -525,7 +525,7 @@ mod tests {
         );
 
         // A scheduled run: no attachments, no schedule_task, no plugin tools.
-        // Space M003 widens the two page read actions to the scheduled
+        // Widens the two page read actions to the scheduled
         // surface; the proposal action needs a page refresh run, so it stays
         // out of a plain scheduled run.
         let scheduled = ToolSet::resolve(
@@ -632,7 +632,7 @@ mod tests {
     fn an_unavailable_dependency_cannot_be_enabled_by_a_setting() {
         let chat = full_chat();
         let set = ToolSet::resolve(&chat, &settings(&[("mcp", true)]));
-        // Integration M015 is built, but no MCP tool is approved in this chat.
+        // The MCP client is built, but no MCP tool is approved in this chat.
         assert!(!set.contains("mcp__anything"));
         let mcp = set.block("mcp__anything").unwrap();
         assert!(!mcp.disabled);

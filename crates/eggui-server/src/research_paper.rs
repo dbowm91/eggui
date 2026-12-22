@@ -263,7 +263,7 @@ pub fn prepare_report(
             || audit.as_ref().is_some_and(|audit| !audit.passed))
     {
         // `verified` requires the verifier to return and the deterministic
-        // citation audit to pass (M008). A failed audit is a visible draft.
+        // citation audit to pass. A failed audit is a visible draft.
         ResearchPaperVerification::Draft
     } else {
         verification

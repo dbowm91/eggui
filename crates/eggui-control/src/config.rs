@@ -1,7 +1,7 @@
 //! Where the control plane lives: a per-host SQLite file or a shared
 //! Postgres database.
 //!
-//! H011 makes the control plane an external hard dependency, but the control
+//! The control plane is an external hard dependency, but the control
 //! database cannot hold the setting that names itself: the connection string
 //! has to be read before the store is opened. So this configuration comes from
 //! the environment, and the connection string itself from a private file that

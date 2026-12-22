@@ -40,15 +40,19 @@ function parseJson(value: unknown): unknown {
  * True when a tool name/description looks consequential. A declared annotation
  * wins over the heuristic: `destructiveHint: true` is always destructive, and
  * `readOnlyHint: true` is never destructive. `destructiveHint: false` does not
- * prove safety, so the name/description heuristic still applies.
+ * prove safety, so the name/description heuristic still applies. When the
+ * discovery lookup itself failed (`hintsKnown` false), unknown is treated as
+ * consequential so a destructive call is never silently remembered.
  */
 export function isDestructiveTool(
   name: string,
   description = '',
-  annotations?: PluginToolAnnotations | null
+  annotations?: PluginToolAnnotations | null,
+  hintsKnown = true
 ): boolean {
   if (annotations?.destructiveHint === true) return true;
   if (annotations?.readOnlyHint === true) return false;
+  if (!hintsKnown) return true;
   return destructivePattern.test(`${name} ${description}`);
 }
 

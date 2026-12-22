@@ -1,4 +1,4 @@
-//! Hosting H002: one account's content services, opened together.
+//! Hosting one account's content services, opened together.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -67,7 +67,7 @@ impl AccountRuntime {
         let attachments_dir = paths
             .resolve_within("attachments")
             .map_err(|error| AccountError(error.0))?;
-        // H014: the account's backend decides where its attachment bytes
+        // The account's backend decides where its attachment bytes
         // live. An account on the bucket backend never touches the node's
         // attachment directory.
         let attachments =

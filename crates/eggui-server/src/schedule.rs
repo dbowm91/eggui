@@ -377,7 +377,7 @@ pub struct ScheduleRequest {
     pub timezone: Option<String>,
     /// `HH:MM`; for `hourly` the minute part (or a bare `MM`) is used.
     pub time: Option<String>,
-    /// 0 = Monday .. 6 = Sunday.
+    /// 0 = Monday, 6 = Sunday.
     pub weekdays: Option<Vec<u32>>,
     pub day_of_month: Option<i64>,
     /// One-time convenience: 1 to 10080 minutes from now.

@@ -40,7 +40,7 @@ pub async fn coding_runtime_status(state: AppState) -> Response {
             status.issues = report.errors;
         }
     }
-    // Coding M003 adds the coding image identity additively, so the runtime
+    // The coding image identity is included, so the runtime
     // card can show the digest without a second request. It is never a path.
     let image = state.coding_delegate.image();
     let mut payload = serde_json::to_value(status).unwrap_or_else(|_| serde_json::json!({}));

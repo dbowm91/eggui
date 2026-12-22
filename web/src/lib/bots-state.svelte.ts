@@ -1,4 +1,4 @@
-// Bots M001: an owner bot is a named assistant that owns one conversation, a
+// An owner bot is a named assistant that owns one conversation, a
 // hidden memory project and (lazily) a coding workspace. The list drives the
 // sidebar rows and the Settings Bots subsection.
 
@@ -43,9 +43,9 @@ import { toasts } from './toasts.svelte';
 /** ADR-0019: the store caps non-retired bots so a runaway configuration cannot multiply the budget. */
 export const botLimit = 3;
 
-/** Bots M002: a new bot starts with 500,000,000 tokens per local day. */
+/** A new bot starts with 500,000,000 tokens per local day. */
 export const botDailyBudgetDefault = 1_000_000_000;
-/** Bots M002: the PATCH route accepts 0..10,000,000,000. */
+/** The PATCH route accepts 0..10,000,000,000. */
 export const botBudgetMax = 10_000_000_000;
 export const BOT_OUT_OF_BUDGET_EXPLANATION =
   'Out of budget for today. Raise the daily budget or add a temporary increase to start this bot.';
@@ -58,12 +58,12 @@ export const botWakeCapMax = 288;
 /** The sentence the panel shows for a draft outside the accepted range.
  * It matches the server's `invalid_wake_cap` sentence so both paths read alike. */
 export const BOT_WAKE_CAP_INVALID_MESSAGE = 'The daily wake ceiling must be between 1 and 288.';
-/** Bots M003: the Settings panel asks for a short history, not the full log. */
+/** The Settings panel asks for a short history, not the full log. */
 export const botWakeHistoryLimit = 10;
 export const BOT_PAUSED_WAKE_EXPLANATION = 'This bot is paused. Start it before waking it.';
 export const BOT_RETIRED_WAKE_EXPLANATION = 'This bot is retired. Re-enlist it before waking it.';
 
-/** Bots M004: the server schedules the daily dream at 03:00 local by default. */
+/** The server schedules the daily dream at 03:00 local by default. */
 export const botDreamHourDefault = 3;
 export const botDreamHourMin = 0;
 export const botDreamHourMax = 23;
@@ -76,7 +76,7 @@ export function formatTokenCount(tokens: number | null | undefined): string {
 
 /**
  * A row is out of budget when the system paused it or its remaining allowance
- * is zero. Missing fields mean a pre-M002 server and are treated as available.
+ * is zero. Missing fields mean an older server and are treated as available.
  */
 export function outOfBudget(bot: BotRecord): boolean {
   if (bot.budget_paused === true) return true;
@@ -90,7 +90,7 @@ export function canStartBot(bot: BotRecord): boolean {
 }
 
 /**
- * Bots M003: the server refuses a manual wake for a paused or retired bot and
+ * The server refuses a manual wake for a paused or retired bot and
  * for one without budget. The explanation is what the menu and Settings show
  * next to the disabled action, so the reason is never implied by styling.
  */
@@ -108,7 +108,7 @@ export function canWake(bot: BotRecord): boolean {
 }
 
 /**
- * Bots M004: a dream is a wake, so it is refused for exactly the same states.
+ * A dream is a wake, so it is refused for exactly the same states.
  * The explanation is the shared one; the Memory panel does not restate it.
  */
 export function dreamBlockedExplanation(bot: BotRecord): string {
@@ -119,7 +119,7 @@ export function canDream(bot: BotRecord): boolean {
   return canWake(bot);
 }
 
-/** A pre-M004 server omits `dream_hour`; the panel then shows the server default. */
+/** A earlier server omits `dream_hour`; the panel then shows the server default. */
 export function botDreamHour(bot: BotRecord): number {
   const hour = bot.dream_hour;
   if (
@@ -138,7 +138,7 @@ export function messageIdPrefix(id: string | null | undefined, length = 8): stri
   return (id ?? '').trim().slice(0, Math.max(1, length));
 }
 
-/** A pre-M003 server omits the cap; the row then shows the server default. */
+/** A earlier server omits the cap; the row then shows the server default. */
 export function botWakeCap(bot: BotRecord): number {
   const cap = bot.wake_cap_per_day;
   return typeof cap === 'number' && Number.isFinite(cap) && cap > 0 ? Math.trunc(cap) : botWakeCapDefault;
@@ -169,7 +169,7 @@ export function botIsWorking(bot: BotRecord): boolean {
 }
 
 /**
- * Bots M010: the explicit provider binding, or null when the owner has not
+ * The explicit provider binding, or null when the owner has not
  * bound one. A half pair never counts: the server keeps the two columns in
  * lockstep, so a lone id is treated as unbound rather than guessed.
  */
@@ -187,7 +187,7 @@ export function botConnectionLabel(connectionId: string, connections: Connection
 }
 
 /**
- * Bots M008: the bot that owns a conversation, or undefined for an ordinary
+ * The bot that owns a conversation, or undefined for an ordinary
  * chat. A bot has exactly one conversation, so this is a direct lookup.
  */
 export function botForConversation(
@@ -238,7 +238,7 @@ class BotsState {
   /** The bot id (or `create`) whose lifecycle request is in flight. */
   actionBusy = $state('');
   /**
-   * Bots M003: the recent wake history of every panel that has opened, keyed by
+   * The recent wake history of every panel that has opened, keyed by
    * bot id. It is only fetched on demand, never on a timer.
    */
   wakeHistory = $state<Record<string, BotWakeRecord[]>>({});
@@ -247,7 +247,7 @@ class BotsState {
   /** Per-bot request token: an older response never overwrites a newer one. */
   private wakeRequests = new Map<string, number>();
   /**
-   * Bots M011: the checks of every Settings panel that has opened, keyed by
+   * The checks of every Settings panel that has opened, keyed by
    * bot id. Fetched on demand; the workspace signal refreshes only the panels
    * that already loaded, so a completed run updates without a timer.
    */
@@ -260,7 +260,7 @@ class BotsState {
   checkActionError = $state<Record<string, string>>({});
   private checkRequests = new Map<string, number>();
   /**
-   * Bots M004: the continuity payload of every memory panel that has opened,
+   * The continuity payload of every memory panel that has opened,
    * keyed by bot id. Fetched on demand; the workspace signal refreshes only the
    * panels that already loaded.
    */
@@ -271,7 +271,7 @@ class BotsState {
   dreamHourError = $state<Record<string, string>>({});
   private continuityRequests = new Map<string, number>();
   /**
-   * Bots M008: the composed-context preview of every Context panel that has
+   * The composed-context preview of every Context panel that has
    * opened, keyed by bot id. It is fetched on demand and never persisted.
    */
   contextPreviewByBot = $state<Record<string, BotContextPreview>>({});
@@ -281,7 +281,7 @@ class BotsState {
   /** The branch each loaded preview used, so a workspace change refreshes it faithfully. */
   private contextPreviewBranches = new Map<string, string>();
   /**
-   * Bots M013: the owner's memory-proposal review queue, keyed by bot id and
+   * The owner's memory-proposal review queue, keyed by bot id and
    * filtered by status. The panel loads it on open; apply/reject refetch it.
    */
   proposalsByBot = $state<Record<string, MemoryProposalListWithExpiry>>({});
@@ -291,10 +291,11 @@ class BotsState {
   /** The status filter each loaded queue used, so a refresh is faithful. */
   proposalStatusByBot = $state<Record<string, MemoryProposal['status']>>({});
   private proposalRequests = new Map<string, number>();
-  /** Bots M010: the server's plain sentence for a refused model binding. */
+  /** The server's plain sentence for a refused model binding. */
   modelError = $state<Record<string, string>>({});
   /** Wake pacing: the refusal sentence for a wake-ceiling save. */
   wakeCapError = $state<Record<string, string>>({});
+  private loadToken = 0;
 
   /** Non-retired bots: active and paused both keep a sidebar row. */
   get activeBots(): BotRecord[] {
@@ -330,12 +331,12 @@ class BotsState {
     return canDream(bot);
   }
 
-  /** Bots M008: the bot owning a conversation, or undefined for an ordinary chat. */
+  /** The bot owning a conversation, or undefined for an ordinary chat. */
   botForConversation(conversationId: string | null | undefined): BotRecord | undefined {
     return botForConversation(this.bots, conversationId);
   }
 
-  /** Bots M008: the last preview for a bot, or null before it loads. */
+  /** The last preview for a bot, or null before it loads. */
   contextPreview(id: string): BotContextPreview | null {
     return this.contextPreviewByBot[id] ?? null;
   }
@@ -348,7 +349,7 @@ class BotsState {
     return this.contextPreviewError[id] ?? '';
   }
 
-  /** Bots M010: the refusal sentence for a model-binding save, empty otherwise. */
+  /** The refusal sentence for a model-binding save, empty otherwise. */
   modelErrorFor(id: string): string {
     return this.modelError[id] ?? '';
   }
@@ -371,7 +372,7 @@ class BotsState {
     return this.wakeHistoryError[id] ?? '';
   }
 
-  /** Bots M011: rows the Settings checks panel renders, in the server's order. */
+  /** Rows the Settings checks panel renders, in the server's order. */
   checksFor(id: string): BotCheck[] {
     return this.checksByBot[id] ?? [];
   }
@@ -394,7 +395,7 @@ class BotsState {
   }
 
   /**
-   * Bots M003: load a bot's recent wakes. Settings calls this when a wake
+   * Load a bot's recent wakes. Settings calls this when a wake
    * panel opens; the workspace signal refreshes the panels already loaded.
    */
   async loadWakes(botId: string, limit = botWakeHistoryLimit): Promise<void> {
@@ -420,7 +421,7 @@ class BotsState {
   }
 
   /**
-   * Bots M011: load a bot's checks. Settings calls this when a checks panel
+   * Load a bot's checks. Settings calls this when a checks panel
    * opens; the workspace signal refreshes the panels already loaded.
    */
   async loadChecks(botId: string): Promise<void> {
@@ -450,7 +451,7 @@ class BotsState {
     return this.continuityByBot[id] !== undefined || this.continuityLoading[id] === true;
   }
 
-  /** Bots M004: the last continuity payload for a bot, or null before it loads. */
+  /** The last continuity payload for a bot, or null before it loads. */
   continuity(id: string): BotContinuity | null {
     return this.continuityByBot[id] ?? null;
   }
@@ -468,7 +469,7 @@ class BotsState {
     return this.dreamHourError[id] ?? '';
   }
 
-  /** Bots M013: the loaded proposal queue for one bot, or null before a load. */
+  /** The loaded proposal queue for one bot, or null before a load. */
   memoryProposals(id: string): MemoryProposalListWithExpiry | null {
     return this.proposalsByBot[id] ?? null;
   }
@@ -489,7 +490,7 @@ class BotsState {
     return this.proposalStatusByBot[id] ?? 'pending';
   }
 
-  /** Bots M013: load the owner's review queue for one status. */
+  /** Load the owner's review queue for one status. */
   async loadMemoryProposals(
     botId: string,
     status: MemoryProposal['status'] = 'pending'
@@ -516,7 +517,7 @@ class BotsState {
     }
   }
 
-  /** Bots M013: apply one proposal as the owner. A protected target is confirmed by the caller. */
+  /** Apply one proposal as the owner. A protected target is confirmed by the caller. */
   async applyMemoryProposal(
     botId: string,
     proposalId: string,
@@ -537,7 +538,7 @@ class BotsState {
     }
   }
 
-  /** Bots M013: reject one proposal. No memory is touched. */
+  /** Reject one proposal. No memory is touched. */
   async rejectMemoryProposal(botId: string, proposalId: string): Promise<boolean> {
     this.actionBusy = botId;
     try {
@@ -608,7 +609,7 @@ class BotsState {
   }
 
   /**
-   * Bots M004: load a bot's continuity note and summary diagnostics. The Memory
+   * Load a bot's continuity note and summary diagnostics. The Memory
    * panel calls this when it opens; a failed refresh keeps the last payload.
    */
   async loadContinuity(botId: string): Promise<void> {
@@ -634,7 +635,7 @@ class BotsState {
   }
 
   /**
-   * Bots M008: load the composed context the bot's next turn receives. The
+   * Load the composed context the bot's next turn receives. The
    * optional branch selects the installed summary, exactly as a send would.
    * The Context panel calls this when it opens or the branch changes; a failed
    * refresh keeps the last payload and never blocks a send.
@@ -672,15 +673,55 @@ class BotsState {
   }
 
   async load(): Promise<void> {
+    const token = ++this.loadToken;
     this.loading = true;
     this.error = '';
     try {
-      this.bots = await fetchBots();
+      const bots = await fetchBots();
+      if (token !== this.loadToken) return;
+      this.bots = bots;
     } catch (cause) {
-      this.error = messageOf(cause, 'Bots could not be loaded.');
+      if (token === this.loadToken) this.error = messageOf(cause, 'Bots could not be loaded.');
     } finally {
-      this.loading = false;
+      if (token === this.loadToken) this.loading = false;
     }
+  }
+
+  /** Drop workspace state on sign-out; in-flight responses are ignored. */
+  reset(): void {
+    this.loadToken += 1;
+    this.bots = [];
+    this.loading = false;
+    this.error = '';
+    this.actionBusy = '';
+    this.wakeHistory = {};
+    this.wakeHistoryLoading = {};
+    this.wakeHistoryError = {};
+    this.wakeRequests.clear();
+    this.checksByBot = {};
+    this.checksLoading = {};
+    this.checksError = {};
+    this.checkBusy = {};
+    this.checkActionError = {};
+    this.checkRequests.clear();
+    this.continuityByBot = {};
+    this.continuityLoading = {};
+    this.continuityError = {};
+    this.dreamHourError = {};
+    this.continuityRequests.clear();
+    this.contextPreviewByBot = {};
+    this.contextPreviewLoading = {};
+    this.contextPreviewError = {};
+    this.contextPreviewRequests.clear();
+    this.contextPreviewBranches.clear();
+    this.proposalsByBot = {};
+    this.proposalsLoading = {};
+    this.proposalsError = {};
+    this.proposalItemErrors = {};
+    this.proposalStatusByBot = {};
+    this.proposalRequests.clear();
+    this.modelError = {};
+    this.wakeCapError = {};
   }
 
   /**
@@ -712,14 +753,14 @@ class BotsState {
     await Promise.all(botIds.map(id => this.loadWakes(id)));
   }
 
-  /** Bots M011: a completed run lands in the list; only opened panels refetch. */
+  /** A completed run lands in the list; only opened panels refetch. */
   private async refreshLoadedChecks(): Promise<void> {
     const botIds = Object.keys(this.checksByBot);
     if (!botIds.length) return;
     await Promise.all(botIds.map(id => this.loadChecks(id)));
   }
 
-  /** Bots M013: only a panel that has already loaded a queue refetches it. */
+  /** Only a panel that has already loaded a queue refetches it. */
   private async refreshLoadedProposals(): Promise<void> {
     const botIds = Object.keys(this.proposalsByBot);
     if (!botIds.length) return;
@@ -788,7 +829,7 @@ class BotsState {
   }
 
   /**
-   * Bots M002: persist a per-local-day allowance. The server owns the
+   * Persist a per-local-day allowance. The server owns the
    * 0..10,000,000,000 validation so its `invalid_budget` sentence reaches the
    * owner. A save never writes optimistically; the refreshed row is the only
    * source of truth, so a refusal leaves the previous value in place.
@@ -846,7 +887,7 @@ class BotsState {
   }
 
   /**
-   * Bots M003: ask the server to wake the bot now. The route may coalesce the
+   * Ask the server to wake the bot now. The route may coalesce the
    * request into the one open wake, so the refreshed row and history — not the
    * response — are the source of truth. A refusal (paused, out of budget, daily
    * cap) is a plain sentence from the server and leaves the list untouched.
@@ -868,7 +909,7 @@ class BotsState {
   }
 
   /**
-   * Bots M011: pause/resume or otherwise update a check. The bot owns the
+   * Pause/resume or otherwise update a check. The bot owns the
    * script; the owner's patch is limited to the fields the route accepts. A
    * failed save leaves the previous list in place and shows the server's
    * sentence next to the check.
@@ -884,7 +925,7 @@ class BotsState {
     );
   }
 
-  /** Bots M011: delete a check and its runs, then refetch the list. */
+  /** Delete a check and its runs, then refetch the list. */
   async deleteCheck(botId: string, checkId: string): Promise<boolean> {
     return this.runCheckAction(
       botId,
@@ -897,7 +938,7 @@ class BotsState {
   }
 
   /**
-   * Bots M011: run a check now. The route answers 202 and the refreshed list —
+   * Run a check now. The route answers 202 and the refreshed list —
    * not the response — carries the new run, so nothing is written optimistically.
    */
   async runCheck(botId: string, checkId: string): Promise<boolean> {
@@ -939,7 +980,7 @@ class BotsState {
   }
 
   /**
-   * Bots M004: request a dream now. The route may coalesce the request into the
+   * Request a dream now. The route may coalesce the request into the
    * open wake, so the refreshed row and continuity payload are the source of
    * truth. A refusal (paused, retired, out of budget) is the server's sentence.
    */
@@ -960,7 +1001,7 @@ class BotsState {
   }
 
   /**
-   * Bots M004: persist the local dream hour. The server owns the 0..23 rule, so
+   * Persist the local dream hour. The server owns the 0..23 rule, so
    * its `invalid_dream_hour` sentence is shown and the previous value stays.
    */
   async setDreamHour(id: string, hour: number): Promise<boolean> {
@@ -982,7 +1023,7 @@ class BotsState {
     }
   }
 
-  /** Bots M015: update the read-only owner context channel without changing memory rows. */
+  /** Update the read-only owner context channel without changing memory rows. */
   async setOwnerContextEnabled(id: string, enabled: boolean): Promise<boolean> {
     this.actionBusy = id;
     try {
@@ -999,7 +1040,7 @@ class BotsState {
   }
 
   /**
-   * Bots M010: persist the explicit provider pair. The server owns the both-or-
+   * Persist the explicit provider pair. The server owns the both-or-
    * neither and connection-exists rules, so its `invalid_model_binding` or
    * `connection_not_found` sentence reaches the owner. A refused save leaves
    * the previous binding in place.

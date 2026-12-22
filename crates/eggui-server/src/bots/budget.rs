@@ -238,7 +238,7 @@ pub(crate) async fn charge_usage_event(
         )
         .await
     {
-        // Bots M007: a new charge moves `usage_today` or `unmetered_today`, so
+        // A new charge moves `usage_today` or `unmetered_today`, so
         // the sidebar row and the Settings budget block refresh as it lands.
         Ok(true) => state.workspace_notify.notify_waiters(),
         Ok(false) => {}
@@ -248,7 +248,7 @@ pub(crate) async fn charge_usage_event(
     }
 }
 
-/// Bots M007: the handle a subcall surface (deep research, the search worker)
+/// The handle a subcall surface (deep research, the search worker)
 /// uses to put one provider call on the owning bot's ledger.
 ///
 /// The sink appends a `Usage` event to the bot run's durable log through the
@@ -457,7 +457,7 @@ pub(crate) async fn resume_if_budget_available(state: &AppState, bot: &BotRecord
         return false;
     }
     notify_budget_resumed(state, bot, &day).await;
-    // Bots M003: a bot that was paused for budget continues where it left off.
+    // A bot that was paused for budget continues where it left off.
     // The enqueue coalesces into any open wake and never starts a run here.
     super::wakes::enqueue_after_resume(state, bot).await;
     state.workspace_notify.notify_waiters();
@@ -465,7 +465,7 @@ pub(crate) async fn resume_if_budget_available(state: &AppState, bot: &BotRecord
 }
 
 /// Maintenance entry point: every active, system-paused bot whose local day
-/// still has room starts again. No wake is added here (M003 owns wakes).
+/// still has room starts again. No wake is added here; the wake loop owns those.
 pub(crate) async fn auto_resume_budget_paused(state: &AppState) {
     let Ok(bots) = state.store.budget_paused_bots().await else {
         return;

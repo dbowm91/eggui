@@ -3,12 +3,12 @@
 //! The loop is a single in-process tick every 15 seconds. It owns five jobs:
 //! recovery/reconciliation of running task runs, the ten-minute watchdog,
 //! daily maintenance, starting due tasks while fewer than two task runs are
-//! active, and (Bots M003) the bot wake reconcile/watchdog/claim. Claims are
+//! active, and the bot wake reconcile/watchdog/claim. Claims are
 //! transactional in the store, so a restart can lose an occurrence but never
 //! duplicate one (ADR-0015). Task work keeps priority: a bot wake is claimed
 //! only after every due task had its chance in the same tick.
 //!
-//! Bots M009 adds a second cadence inside the same loop: a five-minute bot
+//! A second cadence runs inside the same loop: a five-minute bot
 //! maintenance pass owns the wake lease watchdog, bot compaction and dreaming,
 //! so those are no longer six-hourly. There is still one loop and one process.
 //!
@@ -44,8 +44,8 @@ use crate::{AppState, api_error, now_ms, rate_limit_response, spawn_dispatch_run
 /// and long enough that the loop is invisible in a local process.
 pub(crate) const TICK: Duration = Duration::from_secs(15);
 const MAX_DUE_PER_TICK: usize = 8;
-const MAINTENANCE_INTERVAL_MS: i64 = 6 * 60 * 60 * 1000;
-/// Bots M009: the bot maintenance cadence. Five minutes makes a compaction or a
+pub(crate) const MAINTENANCE_INTERVAL_MS: i64 = 6 * 60 * 60 * 1000;
+/// The bot maintenance cadence. Five minutes makes a compaction or a
 /// threshold dream responsive without a sub-minute timer or a second loop.
 pub(crate) const BOT_MAINTENANCE_INTERVAL_MS: i64 = 5 * 60 * 1000;
 const MAX_FINDINGS_CHARS: usize = 8 * 1024;
@@ -56,7 +56,7 @@ pub(crate) fn spawn(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        // H002: the tick visits every account that may serve content. The
+        // The tick visits every account that may serve content. The
         // maintenance cadences are per account, so a busy account never
         // starves the others.
         let mut recovered: Vec<String> = Vec::new();
@@ -108,7 +108,7 @@ pub(crate) async fn tick(
 ) -> Result<(), String> {
     reconcile_running(state).await;
     watchdog(state).await;
-    // Bots M003: the bot half of the same tick. Reconciliation comes first so a
+    // The bot half of the same tick. Reconciliation comes first so a
     // settled wake is visible before anything new is claimed, and the task work
     // below keeps priority in the start phase.
     crate::bots::wakes::reconcile(state).await;
@@ -117,26 +117,11 @@ pub(crate) async fn tick(
         maintenance(state).await;
         *last_maintenance = now_ms();
     }
-    // Bots M009: the five-minute bot maintenance pass — lease watchdog,
+    // The five-minute bot maintenance pass — lease watchdog,
     // compaction and dreaming. It runs before the claim so a dream enqueued by
     // this pass can start in the same tick.
     if now_ms().saturating_sub(*last_bot_maintenance) >= BOT_MAINTENANCE_INTERVAL_MS {
-        crate::bots::maintain(state).await;
-        crate::agents::maintain(state).await;
-        let now = now_ms();
-        let notices = state
-            .store
-            .claim_proposal_expiry_notices(now, 200)
-            .await
-            .unwrap_or_default();
-        let expired = state
-            .store
-            .expire_due_memory_proposals(now)
-            .await
-            .unwrap_or_default();
-        if !notices.is_empty() || !expired.is_empty() {
-            state.workspace_notify.notify_waiters();
-        }
+        run_bot_maintenance(state).await;
         *last_bot_maintenance = now_ms();
     }
     start_due(state).await;
@@ -146,12 +131,32 @@ pub(crate) async fn tick(
     Ok(())
 }
 
+/// The bot maintenance pass shared by the in-process scheduler and worker fleet.
+pub(crate) async fn run_bot_maintenance(state: &AppState) {
+    crate::bots::maintain(state).await;
+    crate::agents::maintain(state).await;
+    let now = now_ms();
+    let notices = state
+        .store
+        .claim_proposal_expiry_notices(now, 200)
+        .await
+        .unwrap_or_default();
+    let expired = state
+        .store
+        .expire_due_memory_proposals(now)
+        .await
+        .unwrap_or_default();
+    if !notices.is_empty() || !expired.is_empty() {
+        state.workspace_notify.notify_waiters();
+    }
+}
+
 /// Startup: first reconcile whatever the crash left behind, then restore a
 /// missing next occurrence for an active task that has no run in flight.
 pub(crate) async fn recover(state: &AppState) -> Result<(), String> {
     reconcile_running(state).await;
     crate::bots::wakes::reconcile(state).await;
-    // Bots M028: a program that died between recording a call and settling it
+    // A program that died between recording a call and settling it
     // is marked unknown once and its run fails; nothing is retried.
     crate::bots::program_run::recover(state).await;
     crate::agents::reconcile(state).await;
@@ -374,7 +379,7 @@ pub(crate) async fn watchdog(state: &AppState) {
     };
     let now = now_ms();
     for task_run in running {
-        // Coding M003: a coding call extends the window to the deadline it set.
+        // A coding call extends the window to the deadline it set.
         // A run that never calls coding keeps the ten-minute watchdog exactly.
         let deadline =
             crate::coding::coding_watchdog_at(task_run.started_at_ms, task_run.coding_deadline_ms);
@@ -414,7 +419,7 @@ pub(crate) async fn watchdog(state: &AppState) {
 /// Daily maintenance: bounded history, read-notification retention and the
 /// ninety-day inactivity pause.
 ///
-/// Bots M009 moved bot compaction and dreaming to the five-minute pass
+/// Bot compaction and dreaming moved to the five-minute pass
 /// (`bots::maintain`); this keeps every other duty and no longer touches them.
 pub(crate) async fn maintenance(state: &AppState) {
     let Ok(tasks) = state.store.list_scheduled_tasks().await else {
@@ -446,7 +451,7 @@ pub(crate) async fn maintenance(state: &AppState) {
         .store
         .prune_read_notifications(now_ms() - eggui_store::NOTIFICATION_READ_RETENTION_MS)
         .await;
-    // Bots M002: repair any charge a crash lost between the durable Usage event
+    // Repair any charge a crash lost between the durable Usage event
     // and its ledger row, then return a system-paused bot to active work when
     // allowance is available again. No wake is started here.
     crate::bots::budget::reconcile_all_bot_charges(state).await;
@@ -719,7 +724,7 @@ async fn finalize(state: &AppState, task_run: &ScheduledTaskRun, finish: Schedul
     else {
         return;
     };
-    // Coding M003: a settled run stops extending the watchdog. The workspace
+    // A settled run stops extending the watchdog. The workspace
     // pointer stays as the durable record of what the run built.
     let _ = state
         .store
@@ -802,7 +807,7 @@ async fn finalize(state: &AppState, task_run: &ScheduledTaskRun, finish: Schedul
     if let Some(run_id) = finished.run_id.as_deref() {
         state.coding_notes.clear(run_id);
     }
-    // Bots M003: a finished task run whose conversation belongs to a bot is a
+    // A finished task run whose conversation belongs to a bot is a
     // wake trigger. A task in an ordinary chat is ignored by the helper.
     crate::bots::wakes::enqueue_for_conversation(
         state,
@@ -851,7 +856,7 @@ async fn notify(state: &AppState, input: NewNotification) -> bool {
         .unwrap_or(false);
     if created {
         state.workspace_notify.notify_waiters();
-        // Bots M003: a notification for a bot conversation is a wake trigger.
+        // A notification for a bot conversation is a wake trigger.
         // The bot's own `notify_owner` does not pass through here, so a wake
         // that tells the owner something cannot wake itself in a loop.
         crate::bots::wakes::enqueue_for_conversation(
@@ -1238,7 +1243,7 @@ pub(crate) async fn schedule_page_refresh(
             .await;
     }
     state.workspace_notify.notify_waiters();
-    // H009: a page-refresh schedule is a task schedule, so the loop must see the
+    // A page-refresh schedule is a task schedule, so the loop must see the
     // occurrence. The create-then-run path is already covered by run_now.
     state.reschedule_tasks().await;
     (
@@ -1377,7 +1382,7 @@ pub(crate) async fn create_task(state: AppState, Json(input): Json<CreateTaskInp
             title: input.title,
             instructions: input.instructions,
             conversation_id: input.conversation_id,
-            // Space M003: a page-bound refresh task sets this; an ordinary
+            // A page-bound refresh task sets this; an ordinary
             // owner task never does.
             page_id: None,
             schedule: schedule_state,
@@ -1399,7 +1404,7 @@ pub(crate) async fn create_task(state: AppState, Json(input): Json<CreateTaskInp
                     .await;
             }
             state.workspace_notify.notify_waiters();
-            // H009: a new task is a new due instant, so the loop must see this
+            // A new task is a new due instant, so the loop must see this
             // account at the occurrence rather than at the safety cadence.
             state.reschedule_tasks().await;
             (StatusCode::CREATED, Json(task_view(task))).into_response()
@@ -1644,11 +1649,11 @@ pub(crate) async fn delete_task(state: AppState, AxumPath(id): AxumPath<String>)
     }
 }
 
-/// H013: the control-plane setting that says the worker fleet owns the
+/// The control-plane setting that says the worker fleet owns the
 /// background work of this installation.
 pub(crate) const FLEET_ENABLED_SETTING: &str = "worker_fleet/enabled";
 
-/// H013: whether the background work of this installation is claimed by the
+/// Whether the background work of this installation is claimed by the
 /// worker fleet rather than by the in-process loops.
 ///
 /// A single-host install has no worker, so the setting is absent and the
@@ -1692,7 +1697,7 @@ pub(crate) async fn fleet_enabled(state: &AppState) -> bool {
 }
 
 pub(crate) async fn run_task_now(state: AppState, AxumPath(id): AxumPath<String>) -> Response {
-    // H013: when the fleet owns this installation's background work, a manual
+    // When the fleet owns this installation's background work, a manual
     // run is enqueued for the node that owns the account instead of running
     // here. Only the owning node may open the account's store, and the
     // worker that claims the item runs the task there.
@@ -1787,7 +1792,7 @@ pub(crate) async fn run_now(
             "The run could not start. Open the run history for the reason.".to_owned(),
         ));
     }
-    // H009: a manual run puts a run in flight, and the loop's revisit cadence
+    // A manual run puts a run in flight, and the loop's revisit cadence
     // depends on that, so the row moves to the tick instant.
     state.reschedule_tasks().await;
     Ok(claimed)

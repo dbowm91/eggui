@@ -23,20 +23,20 @@
 
   let query = $state('');
 
-  // Chat M014: the filter-first presentation. The catalog opens closed and
+  // The filter-first presentation. The catalog opens closed and
   // the category list is the way in — a chosen group shows its rows, and a
   // typed query shows every group the query matched.
   let selectedGroup = $state<ToolCategoryName | null>(null);
 
   const groups = $derived(groupTools(filterTools(store.tools, query)));
-  // Tools M005: the page reports the measured cost of a new chat's tool
+  // The page reports the measured cost of a new chat's tool
   // definitions against the goal, so an owner can see a surface growing before
   // a run has to report it.
   const overBudget = $derived(
     !!store.surface && store.surface.definition_bytes > store.surface.soft_bytes
   );
   const searching = $derived(query.trim().length > 0);
-  // Tools M007: how many rows a new chat is given before it has to ask.
+  // How many rows a new chat is given before it has to ask.
   const core = $derived(coreCount(store.tools));
   // A chosen group that the current filter has emptied falls back to the
   // filter's own result, so the panel never shows a stale selection.

@@ -1,4 +1,4 @@
-//! Shared-process component leak matrix for Hosting H002.
+//! Shared-process component leak matrix.
 //!
 //! These tests create two real account runtimes and then exercise the exact
 //! process-wide handles cloned by AppState::for_runtime. An assertion failure

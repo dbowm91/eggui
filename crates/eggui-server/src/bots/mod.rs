@@ -40,7 +40,7 @@ pub(crate) mod wakes;
 
 pub(crate) use budget::LocalDay;
 
-/// Bots M009: the five-minute bot maintenance pass. It runs from the one
+/// The five-minute bot maintenance pass. It runs from the one
 /// scheduler loop on its own cadence and owns the three jobs that used to share
 /// the six-hour maintenance: lease reclamation (the watchdog), the compaction
 /// check, and the dream due check.
@@ -60,10 +60,10 @@ pub(crate) async fn maintain(state: &AppState) {
     let _ = state.store.retry_compaction_extraction_spans(20).await;
     compaction::run(state).await;
     dream::schedule_due(state).await;
-    // Bots M011: deterministic checks run after the dream pass, at most two per
+    // Deterministic checks run after the dream pass, at most two per
     // pass, and pocket their wake in the same queue as every other trigger.
     checks::run_due(state).await;
-    // Memory M016: one bounded rollup/quota pass per active bot. It demotes,
+    // One bounded rollup/quota pass per active bot. It demotes,
     // never deletes, and a failure is recorded by the store without failing
     // the rest of the maintenance pass.
     if let Ok(bots) = state.store.list_bots().await {
@@ -75,7 +75,7 @@ pub(crate) async fn maintain(state: &AppState) {
             memory_harness_development::maintain(state, &bot).await;
         }
     }
-    // Bots M023: repair active delegated work that has no live or queued wake.
+    // Repair active delegated work that has no live or queued wake.
     // The store performs the work/open-wake/episode checks in one transaction.
     let now = now_ms();
     let zone = budget::LocalDay::for_state(state).await;
@@ -145,7 +145,7 @@ fn bot_error(error: eggui_store::StoreError) -> Response {
         eggui_store::BOT_MODEL_BINDING_INVALID | eggui_store::BOT_MODEL_ID_INVALID => {
             (StatusCode::BAD_REQUEST, "invalid_model_binding")
         }
-        // Bots M011: a check is a script, its schedule and its run history.
+        // A check is a script, its schedule and its run history.
         eggui_store::BOT_CHECK_NOT_FOUND | eggui_store::BOT_CHECK_RUN_NOT_FOUND => {
             (StatusCode::NOT_FOUND, "bot_check_not_found")
         }
@@ -385,16 +385,16 @@ pub(crate) struct PatchBotRequest {
     pub daily_token_budget: Option<i64>,
     #[serde(default)]
     pub temp_budget_extra: Option<i64>,
-    /// Bots M004: the local hour of the daily dream, 0..=23.
+    /// The local hour of the daily dream, 0..=23.
     #[serde(default)]
     pub dream_hour: Option<i64>,
     /// Wake pacing: the owner may lower the daily wake ceiling to 1..=288.
     #[serde(default)]
     pub wake_cap_per_day: Option<i64>,
-    /// Bots M015: strict integer switch for owner-global reference context.
+    /// Strict integer switch for owner-global reference context.
     #[serde(default)]
     pub owner_context_enabled: Option<i64>,
-    /// Bots M010: the explicit model binding a wake uses. Three-state like
+    /// The explicit model binding a wake uses. Three-state like
     /// `instructions`: absent leaves the pair alone, JSON `null` clears both
     /// columns, and a string writes the pair. A half pair is refused before
     /// any store call.
@@ -469,7 +469,7 @@ pub(crate) async fn patch_bot(
             eggui_store::BOT_WAKE_CAP_INVALID,
         );
     }
-    // Bots M010: the model pair is explicit and moves as one. Either both
+    // The model pair is explicit and moves as one. Either both
     // fields are strings, both are null (clear), or neither is present (leave
     // the binding untouched); anything else is a half binding. An unknown
     // connection is refused, but the model id need not appear in a live
@@ -515,7 +515,7 @@ pub(crate) async fn patch_bot(
             );
         }
     };
-    // Bots M007: a patched temporary increase always carries an expiry, so no
+    // A patched temporary increase always carries an expiry, so no
     // route can widen a budget permanently. A positive value expires at the
     // next local midnight; zero clears both the extra and the expiry.
     // `POST /temp-increase` keeps its own path.
@@ -643,7 +643,7 @@ pub(crate) async fn stop_bot(state: AppState, AxumPath(id): AxumPath<String>) ->
             {
                 let _ = cancel.send(true);
             }
-            // Questions M001: the stopped run releases the question it was
+            // The stopped run releases the question it was
             // waiting on.
             state.questions.cancel_run(&run.id);
             wakes::finish_for_run(&state, &run.id, &eggui_core::GenerationEventKind::Cancelled)
@@ -838,7 +838,7 @@ pub(crate) async fn wake_bot(
         .await
     {
         Ok(wake) => {
-            // H009: the wake is due work, so the tasks loop has to visit this
+            // The wake is due work, so the tasks loop has to visit this
             // account for it instead of waiting out the 60 s safety cadence.
             state.reschedule_tasks().await;
             changed(&state);
@@ -848,10 +848,10 @@ pub(crate) async fn wake_bot(
     }
 }
 
-/// Bots M008: `?branch_id=` selects the branch whose summary and tail the
+/// `?branch_id=` selects the branch whose summary and tail the
 /// preview composes. An absent or stale branch falls back to the selected one.
 ///
-/// Bots M012 adds `profile=chat|wake` (the wake composition carries the
+/// `profile=chat|wake` selects the wake composition (which carries the
 /// outcomes section and retrieves against the reason), `reason` for that wake
 /// composition, and `pending_message_id` so the chat preview can exclude the
 /// message it will send while still retrieving with it.
@@ -940,7 +940,7 @@ pub(crate) async fn context_preview(
         },
     )
     .await;
-    // Memory M024: the preview is served through the client-contract DTO, so
+    // The preview is served through the client-contract DTO, so
     // a section the composition can render is always a section the contract
     // names. The route cannot emit a name the client cannot type.
     let preview = client_dto::BotContextPreview {
@@ -1665,7 +1665,7 @@ pub(crate) async fn dream_bot(state: AppState, AxumPath(id): AxumPath<String>) -
         .await
     {
         Ok(wake) => {
-            // H009: an owner-requested dream is a due wake like any other.
+            // An owner-requested dream is a due wake like any other.
             state.reschedule_tasks().await;
             changed(&state);
             (StatusCode::ACCEPTED, Json(wake)).into_response()
@@ -1787,7 +1787,7 @@ pub(crate) async fn delete_bot(state: AppState, AxumPath(id): AxumPath<String>) 
         Ok(None) => {}
         Err(_) => return store_error(),
     }
-    // Bots M011: checks, their runs and the check-workspace mapping cascade
+    // Checks, their runs and the check-workspace mapping cascade
     // with the bot row, but the workspace and its files are owned by the
     // supervisor. Remove them before the row (and mapping) are gone; a busy
     // workspace leaves the bot retired and deletable again.
@@ -2925,7 +2925,7 @@ mod tests {
         let patched = json_body(response).await;
         assert_eq!(patched["daily_token_budget"], 1000);
         assert_eq!(patched["temp_budget_extra"], 50);
-        // Bots M007: a patched extra always carries the next-local-midnight
+        // A patched extra always carries the next-local-midnight
         // expiry, so the PATCH can never widen the budget permanently.
         let patched_until = patched["temp_budget_until_ms"]
             .as_i64()

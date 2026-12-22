@@ -16,12 +16,12 @@ use super::{brief, budget};
 use crate::locks::RecoverPoison as _;
 use crate::{AppState, now_ms};
 
-/// Bots M009: how often a live dispatch extends its wake lease.
+/// How often a live dispatch extends its wake lease.
 pub(crate) const WAKE_HEARTBEAT_MS: i64 = 60 * 1000;
-/// Bots M009: the lease TTL. A running wake whose newest heartbeat is older
+/// The lease TTL. A running wake whose newest heartbeat is older
 /// than this is reclaimed by the watchdog.
 pub(crate) const WAKE_LEASE_TTL_MS: i64 = 5 * 60 * 1000;
-/// Bots M009: the hard maximum runtime. A wake is cancelled at this age even
+/// The hard maximum runtime. A wake is cancelled at this age even
 /// while it heartbeats, so one turn can never run unbounded. The watchdog never
 /// fabricates a completion for a wake it had to stop.
 pub(crate) const WAKE_MAX_RUNTIME_MS: i64 = 2 * 60 * 60 * 1000;
@@ -195,7 +195,7 @@ pub(crate) async fn dispatch_page_events(state: &AppState) {
     }
 }
 
-/// M002 auto-resume: a bot that returns to active because allowance is
+/// Auto-resume: a bot that returns to active because allowance is
 /// available gets a standing wake so it continues where it left off. The
 /// enqueue coalesces with any open wake and never starts a run by itself.
 pub(crate) async fn enqueue_after_resume(state: &AppState, bot: &BotRecord) {
@@ -248,7 +248,7 @@ pub(crate) async fn enqueue_for_conversation(
         .await;
     state.workspace_notify.notify_waiters();
     if queued.is_ok() {
-        // H009: a wake is due work. Without this the account would wait for
+        // A wake is due work. Without this the account would wait for
         // the safety cadence before the tasks loop visited it again.
         state.reschedule_tasks().await;
         true
@@ -257,7 +257,7 @@ pub(crate) async fn enqueue_for_conversation(
     }
 }
 
-/// Bots M011: the one wake a matched check enqueues. It uses the existing
+/// The one wake a matched check enqueues. It uses the existing
 /// `notification` trigger, the owner's local-day bounds and the store's
 /// one-open-wake coalescing and cap; a full queue or an inactive bot returns
 /// `None` and the run simply records no wake id. The check itself makes no
@@ -331,7 +331,7 @@ pub(crate) async fn finish_for_run(state: &AppState, run_id: &str, kind: &Genera
         ),
     };
     let (_, day_start, day_end) = local_day(state).await;
-    // Bots M009: a settle is fenced by the lease token this claim holds. A
+    // A settle is fenced by the lease token this claim holds. A
     // stale token is audited and never applied; the wake belongs to a newer
     // claim (or was already reclaimed by the watchdog).
     let settled = state
@@ -367,7 +367,7 @@ pub(crate) async fn finish_for_run(state: &AppState, run_id: &str, kind: &Genera
                     );
                 }
                 if let Some(settled) = settlement.wake {
-                    // Bots M004: the completion transaction already moved
+                    // The completion transaction already moved
                     // `last_dream_at_ms`; this adds the deterministic memory pass
                     // and is a no-op for every other trigger or terminal outcome.
                     super::dream::on_wake_settled(state, &settled).await;
@@ -376,7 +376,7 @@ pub(crate) async fn finish_for_run(state: &AppState, run_id: &str, kind: &Genera
         }
         Err(_) => {}
     }
-    // Bots M009: the sidebar's working indicator and the wake panel read the
+    // The sidebar's working indicator and the wake panel read the
     // settled wake, so the owner surfaces refresh as soon as the terminal
     // event has been applied. A stale or failed settle is still a state
     // change the owner should see (the wake belongs to another claim).
@@ -492,7 +492,7 @@ pub(crate) async fn reconcile(state: &AppState) {
     }
 }
 
-/// Bots M009: audit a stale settle once and tell the caller whether the result
+/// Audit a stale settle once and tell the caller whether the result
 /// is worth acting on. A stale token means the wake belongs to another claim;
 /// nothing changed and nothing should.
 fn warn_if_stale(
@@ -555,7 +555,7 @@ async fn terminal_outcome(
     }
 }
 
-/// Bots M009: cancel a wake whose lease expired through the ordinary run
+/// Cancel a wake whose lease expired through the ordinary run
 /// cancellation path, then record the failure. A wake is expired when its
 /// heartbeat is older than the lease TTL (the run stopped proving it is alive)
 /// or when its start is older than the hard maximum runtime (it is alive but
@@ -623,7 +623,7 @@ pub(crate) async fn watchdog(state: &AppState) {
     state.workspace_notify.notify_waiters();
 }
 
-/// Bots M009: the heartbeat task that keeps a running wake's lease current. The
+/// The heartbeat task that keeps a running wake's lease current. The
 /// dispatch holds the guard for its whole lifetime; dropping it aborts the
 /// heartbeat, which is exactly what a crashed or finished run leaves behind —
 /// a lease that expires and is reclaimed by the watchdog.
@@ -820,7 +820,7 @@ async fn start_wake(state: &AppState, wake: BotWakeRecord) {
         return;
     }
     // The current wake is part of the recent history; the brief lists it as an
-    // open loop until this run settles. Bots M012 also renders terminal wakes as
+    // open loop until this run settles. Also renders terminal wakes as
     // outcomes, so the window is wide enough for eight settled wakes plus the
     // open ones.
     let recent = state
@@ -830,7 +830,7 @@ async fn start_wake(state: &AppState, wake: BotWakeRecord) {
         .unwrap_or_default();
     let (brief, memory_snapshot) =
         brief::build_bot_brief(state, &bot, &wake, remaining.0, &recent).await;
-    // Bots M015: the brief and the answer live on the bot's background branch,
+    // The brief and the answer live on the bot's background branch,
     // never in the owner's window. The branch is deterministic, so two passes
     // cannot create two.
     let background = match state
@@ -874,7 +874,7 @@ async fn start_wake(state: &AppState, wake: BotWakeRecord) {
         .await;
     match started {
         Ok(started) => {
-            // Memory M009: the composition's snapshot is this run's
+            // The composition's snapshot is this run's
             // authoritative memory record, persisted before dispatch so the
             // "Used N memories" disclosure and the use counters describe the
             // prompt that was actually sent.
@@ -929,7 +929,7 @@ async fn start_wake(state: &AppState, wake: BotWakeRecord) {
     }
 }
 
-/// Memory M009: stage the composition snapshot for the wake run. The
+/// Stage the composition snapshot for the wake run. The
 /// awareness cursor is advanced later, atomically with the snapshot, only if
 /// dispatch records a completed run.
 pub(crate) async fn stage_wake_memory_snapshot(
@@ -1219,7 +1219,7 @@ mod tests {
         let run = state.store.get_run(run_id.clone()).await.unwrap().unwrap();
         assert_eq!(run.model_connection_id, connection_id);
         assert_eq!(run.model_id, "fixture-model");
-        // Bots M015: the brief is written to the background branch, never to
+        // The brief is written to the background branch, never to
         // the owner's selected branch.
         let background = state
             .store

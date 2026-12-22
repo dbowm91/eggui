@@ -105,7 +105,7 @@
   <ul class="space-tree-list" role={level === 0 ? 'tree' : 'group'} aria-label={level === 0 ? 'Pages' : undefined} onkeydown={level === 0 ? handleKeydown : undefined}>
     {#each nodes as node, index (node.page.id)}
       <li role="none">
-        <!-- M010: the row menu sits inside the treeitem, so the tree owns
+        <!-- The row menu sits inside the treeitem, so the tree owns
              treeitems only. A menu button beside the treeitem would be a
              child the tree does not allow. The tree container owns the
              keyboard handling: the arrow keys move between treeitems and
@@ -196,11 +196,11 @@
   :global(.space-tree-actions-trigger:hover) { color: inherit; background: var(--surface-hover, rgba(127,127,127,.14)); }
   :global(.space-tree-actions-trigger:focus-visible) { outline: 2px solid var(--accent, #6c9fff); outline-offset: 1px; }
   :global(.space-tree-menu-content) { min-width: 160px; }
-  /* M010: the phone's page list offers the same reorder menu, and the
+  /* The phone's page list offers the same reorder menu, and the
      trigger keeps the 44-pixel phone target. */
   @media (max-width: 640px) { :global(.space-tree-actions-trigger) { width: 44px; height: 44px; } }
   .space-tree-chevron { flex: 0 0 1rem; text-align: center; color: var(--text-muted, #888); }
-  /* Space M014: a page title reads on two lines instead of losing its words
+  /* A page title reads on two lines instead of losing its words
      to an ellipsis, so the list stays readable at the rail's width. */
   .space-tree-title { display: -webkit-box; flex: 1 1 auto; min-width: 0; overflow: hidden; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; font-size: var(--fs-base); line-height: 1.3; }
   /* The row menu stays out of the list until the owner is on the row. */

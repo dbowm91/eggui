@@ -1,4 +1,4 @@
-// M004/M005/M006 fixture MCP Apps server for the Playwright harness.
+// Fixture MCP Apps server for the Playwright harness.
 //
 // Loopback plugins served from one process:
 //   POST /mcp          — benign weather widget (id `fixture`, tool `weather`)

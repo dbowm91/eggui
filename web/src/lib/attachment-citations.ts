@@ -1,5 +1,5 @@
 /**
- * Attachments M003: assistant answers cite local excerpts as `[A1 p.3]`.
+ * Assistant answers cite local excerpts as `[A1 p.3]`.
  * Aliases are assigned by the server in branch order (oldest first), so the
  * same deduplicated attachment list that the transcript already uses is the
  * alias authority here. Unknown aliases stay as literal text; an alias is

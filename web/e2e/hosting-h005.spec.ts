@@ -3,7 +3,7 @@ import { SESSION_COOKIE, adminLoginResponse, origin, sessionCookie } from './aut
 import { mockProviderUrl } from './test-config';
 
 /**
- * H005: the public-URL browser gate.
+ * The public-URL browser gate.
  *
  * The gate runs against the deployment origin the harness is pointed at.
  * With `EGGUI_E2E_BASE_URL` set it is a deployment behind a

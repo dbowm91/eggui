@@ -1,6 +1,6 @@
-//! Coding M004: validated artifacts, capture and preview grants.
+//! Validated artifacts, capture and preview grants.
 //!
-//! The Coding M003 `build_software` tool leaves deliverables in a workspace and
+//! The `build_software` tool leaves deliverables in a workspace and
 //! writes `.eggui/artifacts.json`. This module treats that manifest as
 //! untrusted input: it validates the version, the path guard, the size caps,
 //! the capture tuple and the kind/media agreement before anything reaches the

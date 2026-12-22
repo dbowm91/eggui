@@ -1,5 +1,5 @@
 //! Adaptive regular-web-search budgets, deterministic relevance filtering, query
-//! portfolio construction, and structured target resolvers (ADR-0009, M009).
+//! portfolio construction, and structured target resolvers (ADR-0009).
 //!
 //! This module is deliberately free of run/store state so the budget, filter,
 //! extraction, and parsing logic can be unit tested without a provider or a
@@ -221,7 +221,7 @@ impl ResearchBudget {
         }
     }
 
-    /// Exhaustive explicit deep-research profile (ADR-0013 / Integration M008).
+    /// Exhaustive explicit deep-research profile (ADR-0013).
     /// The deadline is the run's wall clock; the model-facing caps are ceilings,
     /// not targets. Arithmetic invariant holds: 60 >= 50 + 2.
     pub fn deep_exhaustive(deadline: Duration) -> Self {
@@ -756,8 +756,8 @@ pub fn resolver_host_allowed(url: &str, extra_hosts: &[String]) -> bool {
         || extra_hosts.iter().any(|allowed| matches(allowed))
 }
 
-/// M010: exposes a validated repository locator for a code-host resolver
-/// target. Additive helper; it does not change M009 resolution semantics.
+/// Exposes a validated repository locator for a code-host resolver
+/// target. Additive helper; it does not change resolution semantics.
 pub fn code_host_locator(
     target: &ResolverTarget,
 ) -> Option<eggui_integrations::eggsearch::RepoLocator> {

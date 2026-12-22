@@ -219,7 +219,7 @@
         </div>
         <label><input type="checkbox" bind:checked={draft.query_expansion_enabled} /> Query expansion</label>
         <p class="hint">Changed from default: {changedKeys.length ? changedKeys.join(', ') : 'none'}.</p>
-        <p class="hint">Maintenance and second-pass settings stay fixed in M018. Profiles are model-keyed and do not change memory rows.</p>
+        <p class="hint">Maintenance and second-pass settings stay fixed. Profiles are model-keyed and do not change memory rows.</p>
         <button type="submit" disabled={busy || !modelKey}>{busy ? 'Saving…' : 'Create draft'}</button>
       </form>
     </details>

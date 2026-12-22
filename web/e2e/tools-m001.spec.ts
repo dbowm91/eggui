@@ -36,8 +36,8 @@ async function createConnection(request: APIRequestContext, name: string) {
   return await created.json() as { id: string; name: string };
 }
 
-/** Chat M014: the catalog opens closed, so a category control is one
- * interaction away from the rows it holds. */
+/** The catalog opens closed, so a category control is one interaction away
+ * from the rows it holds. */
 async function openCategory(page: Page, category: string) {
   await page.locator('.tools-group-button[data-group="' + category + '"]').click();
   await expect(page.locator('#tools-group-' + category)).toBeVisible();
@@ -106,7 +106,7 @@ test('the tools page disables a tool and the next run cannot call it', async ({ 
   await resetTools(request);
   await gotoSettings(page, 'tools');
   await expect(page.getByRole('heading', { name: 'Tool catalog', exact: true })).toBeVisible();
-  // Chat M014: one interaction puts the Documents rows on screen.
+  // One interaction puts the Documents rows on screen.
   await openCategory(page, 'documents');
   const summary = page.locator('.tools-summary strong');
   const before = await summary.innerText();

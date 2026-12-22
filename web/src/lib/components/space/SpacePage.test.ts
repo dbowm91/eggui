@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 
 vi.mock('../../space-api', async importOriginal => {
   const actual = await importOriginal<typeof import('../../space-api')>();
@@ -8,6 +8,7 @@ vi.mock('../../space-api', async importOriginal => {
 
 import * as api from '../../space-api';
 import { router } from '../../router.svelte';
+import { libraryState } from '../../library-state.svelte';
 import { spaceState } from '../../space-state.svelte';
 import SpacePage from './SpacePage.svelte';
 import type { PageChatSummary, PageDetail } from '../../space-api';
@@ -17,7 +18,7 @@ const page: PageDetail = {
   created_at_ms: 1, updated_at_ms: 1, archived_at_ms: null, auto_apply: false, last_refresh_at_ms: null, path: [], assets: []
 };
 
-/** Space M014: the page details are a drawer the owner opens on demand. */
+/** The page details are a drawer the owner opens on demand. */
 async function openDetails(): Promise<void> {
   if (!document.querySelector('.space-details')) {
     await fireEvent.click(screen.getByRole('button', { name: /^Details$/ }));
@@ -104,5 +105,37 @@ describe('Space page chats', () => {
     await fireEvent.click(await screen.findByRole('button', { name: 'Existing page chat' }));
 
     expect(router.navigate).toHaveBeenCalledWith('/chat/listed-chat');
+  });
+});
+
+describe('Space page head polling', () => {
+  it('does not overlap polls while a head read is in flight', async () => {
+    // A dirty draft keeps the mount open from re-reading the head, so the
+    // poll is the only caller of getPage in this test.
+    spaceState.draftBody = 'Unsaved editor draft';
+    // The Library list is unrelated to head polling, so keep its loader out.
+    vi.spyOn(libraryState, 'load').mockResolvedValue(undefined);
+    let resolveHead!: (value: PageDetail) => void;
+    const pending = new Promise<PageDetail>(resolve => { resolveHead = resolve; });
+    vi.mocked(api.getPage).mockReturnValueOnce(pending).mockResolvedValueOnce({ ...page });
+    const descriptor = Object.getOwnPropertyDescriptor(document, 'hidden');
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    try {
+      render(SpacePage, { props: { view: 'pages', pageId: page.id, assetId: null } });
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(api.getPage).toHaveBeenCalledTimes(1);
+
+      // A second visible signal while the first read is still pending is ignored.
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(api.getPage).toHaveBeenCalledTimes(1);
+
+      resolveHead({ ...page });
+      await new Promise(resolve => setTimeout(resolve, 0));
+      document.dispatchEvent(new Event('visibilitychange'));
+      await waitFor(() => expect(api.getPage).toHaveBeenCalledTimes(2));
+    } finally {
+      if (descriptor) Object.defineProperty(document, 'hidden', descriptor);
+      else delete (document as unknown as { hidden?: boolean }).hidden;
+    }
   });
 });

@@ -4,7 +4,7 @@ import { expect, test, type APIRequestContext } from '@playwright/test';
 import { mockProviderUrl } from './test-config';
 import { gotoSettings } from './settings-nav';
 
-// Bots M030 browser gate: the owner turns a completed run into a playbook
+// The owner turns a completed run into a playbook
 // draft from the bot memory panel. The capture never promotes the draft,
 // never activates it and never calls a model.
 

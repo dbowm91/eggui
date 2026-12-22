@@ -33,7 +33,7 @@
     onDuplicate: (key: string) => void;
     onCopyLink: (key: string) => void;
     onDelete: (key: string) => void;
-    /** Space M007: ask the agent for a change to this section. */
+    /** Ask the agent for a change to this section. */
     onAskForChange?: (key: string, heading: string, trigger?: HTMLElement | null) => void;
     onHandleClick?: () => boolean;
     onHandlePointerDown?: (event: PointerEvent) => void;

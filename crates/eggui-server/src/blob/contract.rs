@@ -1,4 +1,4 @@
-//! H014: the contract suite every blob backend must pass.
+//! The contract suite every blob backend must pass.
 //!
 //! A backend-neutral suite cannot mutate stored bytes through the trait, so
 //! it checks that mismatched writes are refused and that correctly stored

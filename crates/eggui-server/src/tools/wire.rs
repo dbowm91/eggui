@@ -1,4 +1,4 @@
-//! Tools M006: one provider-facing definition per wire tool.
+//! One provider-facing definition per wire tool.
 //!
 //! A catalog entry stays the unit of authorization, settings and dispatch; a
 //! *wire* is the unit of advertisement. When several entries share a wire, the

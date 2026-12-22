@@ -58,9 +58,9 @@ async function reset(request: APIRequestContext): Promise<void> {
 
 test.beforeEach(async ({ request }) => reset(request));
 
-// Coding M006 merged the agent entries onto shared provider-facing wires, so a
-// round offers `agent_lifecycle` and not the entry id the fixture calls. The
-// calls below keep the entry id: dispatch resolves one through its family.
+// The agent entries share provider-facing wires, so a round offers
+// `agent_lifecycle` rather than the entry id the fixture calls. The calls
+// below keep the entry id: dispatch resolves one through its family.
 const WIRE_OF: Record<string, string> = {
   delegate_agent: 'agent_lifecycle',
   task_verify: 'agent_lifecycle',

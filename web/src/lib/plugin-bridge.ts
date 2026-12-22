@@ -80,7 +80,7 @@ export type WidgetBridgeDeps = {
   openLink: (url: string) => Window | null | void;
   /** Show the one informational attribution toast for this plugin. */
   linkOpened: (origin: string) => void;
-  /** Discovery metadata for a tool; a failure falls back to the name heuristic. */
+  /** Discovery metadata for a tool; a failed lookup is unknown, not a safe hint. */
   toolHints?: (tool: string) => Promise<WidgetToolHints | undefined> | WidgetToolHints | undefined;
   /** Show the editable send-to-chat card; resolves true only after a confirmed send. */
   sendToChat: (text: string) => Promise<boolean>;
@@ -210,18 +210,19 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string)
 }
 
 /**
- * Discovery hints are advisory: a failed lookup must never block consent, so
- * the name/description heuristic still applies.
+ * Discovery hints are advisory, but a failed lookup is not the same as a tool
+ * with no annotations: keep the failure distinct so consent can stay
+ * conservative instead of silently trusting the name heuristic alone.
  */
 async function toolHintsFor(
   deps: WidgetBridgeDeps,
   name: string
-): Promise<WidgetToolHints | undefined> {
-  if (!deps.toolHints) return undefined;
+): Promise<{ hints?: WidgetToolHints; failed: boolean }> {
+  if (!deps.toolHints) return { failed: false };
   try {
-    return await deps.toolHints(name) ?? undefined;
+    return { hints: await deps.toolHints(name) ?? undefined, failed: false };
   } catch {
-    return undefined;
+    return { failed: true };
   }
 }
 
@@ -255,10 +256,11 @@ export function installWidgetBridgeHandlers(bridge: WidgetBridge, deps: WidgetBr
     const args = params?.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
       ? params.arguments
       : {};
-    const hints = await toolHintsFor(deps, name);
+    const lookup = await toolHintsFor(deps, name);
+    const hints = lookup.hints;
     const annotations = hints?.annotations;
-    const destructive = isDestructiveTool(name, hints?.description ?? '', annotations);
-    const readOnly = annotations?.readOnlyHint === true;
+    const destructive = isDestructiveTool(name, hints?.description ?? '', annotations, !lookup.failed);
+    const readOnly = !lookup.failed && annotations?.readOnlyHint === true;
     const key = `${deps.conversationId}:${deps.pluginId}:${name}`;
     if (destructive || !approvedWidgetTools.has(key)) {
       const decision = await deps.confirmCall({

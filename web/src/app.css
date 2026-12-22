@@ -2,7 +2,7 @@
   --font-sans: 'Inter Variable', ui-sans-serif, system-ui, sans-serif;
   --font-mono: 'JetBrains Mono Variable', ui-monospace, SFMono-Regular, Menlo, monospace;
 
-  /* Space M016: the app's type ramp. Every font size in the web app is
+  /* The app's type ramp. Every font size in the web app is
      expressed against these, so the reading scale moves as one scale and
      not as 500 separate decisions. The steps are in pixels on purpose: a
      rem is a size and a measure at once, and the root font size is left
@@ -65,14 +65,14 @@
   --chart-tooltip-border: var(--border-strong);
 }
 
-/* Space M016: a phone reads a step below the desktop. The screen is a
+/* A phone reads a step below the desktop. The screen is a
    quarter of the width, so the same pixels are twice the share of it. */
 @media (max-width: 640px) {
   :root {
     --fs-2xs: 9px;
     --fs-xs: 10px;
     --fs-sm: 10px;
-    /* M010/M016 reconciliation: the phone keeps its smaller steps, but
+    /* Reconciliation: the phone keeps its smaller steps, but
        visible text never drops below the merged 12px floor. */
     --fs-md: 12px;
     --fs-base: 12px;
@@ -509,7 +509,7 @@ select {
   color: inherit;
 }
 
-/* Space M016: a button's label is one line. A label that breaks over two
+/* A button's label is one line. A label that breaks over two
    lines makes the bar that holds it twice as tall and reads as two
    controls where the owner pressed one. */
 button {
@@ -992,7 +992,7 @@ body.sidebar-resizing::after {
   accent-color: var(--accent);
 }
 
-/* Chat M019: a check-row's hint is a nested inline span, so it runs into the
+/* A check-row's hint is a nested inline span, so it runs into the
    label's text with no space and no break ("Allow coding in chatThe model
    builds..."). Putting it on its own line separates the two at every width.
    This matches .dialog-option-help, which already does the same for the
@@ -1596,7 +1596,7 @@ body.sidebar-resizing::after {
   border-bottom: 1px solid var(--glass-border);
 }
 
-/* Scheduled tasks M001: a task that needs attention is visible from anywhere. */
+/* A task that needs attention is visible from anywhere. */
 .nav-dot {
   margin-left: auto;
   width: 7px;
@@ -1606,7 +1606,7 @@ body.sidebar-resizing::after {
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger, #b42318) 18%, transparent);
 }
 
-/* Bots M001: first-class rows under the "Show archive" nav row, no section header. */
+/* First-class rows under the "Show archive" nav row, no section header. */
 .sidebar-bots-divider {
   height: 1px;
   margin: 6px 0 5px;
@@ -1621,7 +1621,7 @@ body.sidebar-resizing::after {
   white-space: nowrap;
 }
 
-/* Bots M002: the open action and the `...` trigger are siblings, never nested buttons. */
+/* The open action and the `...` trigger are siblings, never nested buttons. */
 .bot-row {
   /* Anchor the static dropdown: without this the menu resolves against the
      sidebar and renders below the viewport. */
@@ -1683,7 +1683,7 @@ body.sidebar-resizing::after {
   opacity: 1;
 }
 
-/* Bots M003: a wake in flight. The sr-only "Working" text carries the meaning;
+/* A wake in flight. The sr-only "Working" text carries the meaning;
    the pulse is decoration and becomes a static dot under reduced motion. */
 .bot-working {
   display: inline-flex;
@@ -1745,7 +1745,7 @@ body.sidebar-resizing::after {
   }
 }
 
-/* Bots M003: read-only wake status inside the row menu. */
+/* Read-only wake status inside the row menu. */
 .bot-wake-status {
   display: flex;
   flex-wrap: wrap;
@@ -3315,7 +3315,7 @@ body.sidebar-resizing::after {
   margin-left: -8px;
 }
 
-/* Space M015: the checklist mark is small, the target is big.
+/* The checklist mark is small, the target is big.
    A native checkbox drawn at the house phone target paints a 44 pixel tick,
    which is far too much ink on a phone. The mark is painted instead: a small
    box centred inside a target that still meets the 44 pixel rule. The input
@@ -5118,7 +5118,7 @@ textarea.widget-input {
   line-height: 1.5;
 }
 
-/* Chat M019: a long token such as the coding image's sha256 digest is one
+/* A long token such as the coding image's sha256 digest is one
    unbreakable word. Left alone it sizes its grid track to its own width, the
    card grows past a narrow viewport, and the overflow is clipped rather than
    scrollable. 'anywhere' lets the token break, and unlike 'break-word' it
@@ -6321,7 +6321,7 @@ textarea.widget-input {
   cursor: not-allowed;
 }
 
-/* M004 — MCP Apps plugin widgets. The plugin document is only ever framed on
+/* MCP Apps plugin widgets. The plugin document is only ever framed on
    the loopback sandbox origin; nothing here targets app-origin HTML. */
 .message-plugins {
   display: grid;
@@ -6440,7 +6440,7 @@ textarea.widget-input {
   padding: 12px;
 }
 
-/* Lazy mount (M006): a fixed-height placeholder reserves the widget or chart
+/* Lazy mount: a fixed-height placeholder reserves the widget or chart
    height until it is within 400px of the viewport, so scrolling does not jump
    when the real component mounts. */
 .lazy-mount {
@@ -6593,7 +6593,7 @@ textarea.widget-input {
   gap: 8px;
 }
 
-/* M006 — a plugin-requested teardown is a closed state, not a failure. The
+/* A plugin-requested teardown is a closed state, not a failure. The
    answer text and structured table stay readable; Reopen mounts a new session
    without re-running the tool. */
 .plugin-widget-closed {
@@ -6633,7 +6633,7 @@ textarea.widget-input {
   gap: 8px;
 }
 
-/* M006 — retained ui/logging lines; last three only, collapsed by default. */
+/* Retained ui/logging lines; last three only, collapsed by default. */
 .plugin-widget-log {
   color: var(--muted);
   font-size: var(--fs-md);
@@ -6668,7 +6668,7 @@ textarea.widget-input {
   color: var(--text);
 }
 
-/* M006 — one mount per widget per run. While the run streams, a widget_ready
+/* One mount per widget per run. While the run streams, a widget_ready
    part is a cheap, non-interactive card; the sandbox iframe mounts once in the
    final (stored or terminal partial) container. */
 .widget-ready-card {
@@ -6722,7 +6722,7 @@ textarea.widget-input {
   }
 }
 
-/* M004 — plugin management and per-conversation plugin summary. */
+/* Plugin management and per-conversation plugin summary. */
 .context-plugin-list {
   display: grid;
   gap: 4px;
@@ -7317,7 +7317,7 @@ textarea.widget-input {
   flex: 0 0 auto;
 }
 
-/* Library M001 ---------------------------------------------------------- */
+/* Library ---------------------------------------------------------- */
 .library-page {
   position: relative;
   min-width: 0;
@@ -7899,7 +7899,7 @@ textarea.widget-input {
   }
 }
 /* ---------------------------------------------------------------------------
-   Pets M001: the companion that follows a bot.
+   Pets: the companion that follows a bot.
 
    The pet floats above the workspace, never above a dialog: it is part of
    the room, not a modal. Under it sits a small dock of icons that is there
@@ -8557,7 +8557,7 @@ textarea.widget-input {
   color: var(--danger);
 }
 
-/* H001: the boot guard waits for the session before the shell renders. */
+/* The boot guard waits for the session before the shell renders. */
 .auth-wait {
   display: grid;
   place-items: center;

@@ -1,4 +1,4 @@
-//! Tools M007: the discovery tool, its request and its bound.
+//! The discovery tool, its request and its bound.
 //!
 //! A run authorizes once and advertises progressively (ADR-0038). `tool_search`
 //! is the only way an authorized-but-unadvertised definition reaches the
@@ -17,7 +17,7 @@ pub const MAX_IDS: usize = 8;
 
 /// The most definitions one discovery adds.
 ///
-/// Derived in Tools M007 WP4 from two measured ceilings, and the smaller one
+/// Derived from two measured ceilings, and the smaller one
 /// wins — a discovery is bounded both by the round it grows and by the single
 /// tool result it returns:
 ///

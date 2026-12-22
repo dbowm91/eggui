@@ -1,4 +1,4 @@
-//! Deterministic citation audit for deep-research reports (ADR-0013, M008).
+//! Deterministic citation audit for deep-research reports (ADR-0013).
 //!
 //! The audit is a heuristic, not a truth guarantee. It checks four things that
 //! a rewrite-only verification pass cannot prove: citation IDs are known, every

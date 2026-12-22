@@ -6,7 +6,7 @@ import { SESSION_COOKIE, STATE_PATH, cookieDomain, loginAsAdmin, origin, secureO
 /**
  * The request budgets the gate runs with.
  *
- * H005: every spec in the suite runs against one administrator account from
+ * Every spec in the suite runs against one administrator account from
  * one source address, so the shipped 600-per-minute budget throttles the
  * gate itself: the app shell is answered with `rate_limited` and the suite
  * fails in bulk instead of on a single slow page. The budgets are

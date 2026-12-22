@@ -4,9 +4,9 @@ import { expect, test, type APIRequestContext, type Page } from '@playwright/tes
 import { mockProviderUrl } from './test-config';
 import { gotoSettings } from './settings-nav';
 
-// Bots M001–M004 browser gates: create and onboard a bot, rename it from chat,
-// pause/resume, retire/re-enlist/delete, spend the token budget and recover it
-// with a temporary increase, wake the bot, and dream a continuity note.
+// The browser tests create and onboard a bot, rename it from chat, pause and
+// resume it, retire/re-enlist/delete it, exercise the token budget, wake the
+// bot, and dream a continuity note.
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
@@ -395,15 +395,15 @@ test('the bot chat shows the context it is given and offers no reset', async ({ 
   await expect(panel.getByText('Summary version')).toBeVisible();
   await expect(panel.getByText('Continuity version')).toBeVisible();
   await expect(panel.getByText('Tail messages')).toBeVisible();
-  // Memory M015: the bot's own memory is its own section and the owner
-  // channel is a separate one, so the panel names the bot's section.
+  // The bot's own memory is its own section and the owner channel is a
+  // separate one, so the panel names the bot's section.
   for (const section of ['summary', 'continuity', 'bot_memory', 'tail']) {
     const item = panel.locator(`[data-context-section="${section}"]`);
     await expect(item).toBeVisible();
     await expect(item.locator('.hint')).not.toBeEmpty();
   }
-  // Memory M024: every rendered section carries its own heading. A section the
-  // contract does not cover would render an empty heading here.
+  // Every rendered section carries its own heading. A section the contract
+  // does not cover would render an empty heading here.
   const emptyHeadings = await panel
     .locator('[data-context-section] h3')
     .evaluateAll(nodes =>
@@ -560,8 +560,8 @@ test('a check runs deterministically and wakes the bot only on a match', async (
   expect(quietRuns[0].wake_id).toBeNull();
 });
 
-// Memory M009: the disclosure lists exactly the memory the bot's prompt carried,
-// and the extraction call made on the bot's behalf is charged to its ledger.
+// The disclosure lists exactly the memory the bot's prompt carried, and the
+// extraction call made on the bot's behalf is charged to its ledger.
 test('a bot discloses the memory its prompt carried and charges its memory work', async ({ page, request }) => {
   test.setTimeout(240_000);
   await mkdir(evidence, { recursive: true });
@@ -596,8 +596,8 @@ test('a bot discloses the memory its prompt carried and charges its memory work'
   await expect(assistant).toContainText('Noted.', { timeout: 30_000 });
   const disclosure = assistant.locator('.memory-disclosure');
   await expect(disclosure).toBeVisible();
-  // Memory M015: the disclosure separates the bot's own channel from the
-  // owner channel, so the label names the channel rather than a bare count.
+  // The disclosure separates the bot's own channel from the owner channel,
+  // so the label names the channel rather than a bare count.
   await expect(disclosure).toContainText('Used 1 bot');
   await disclosure.locator('summary').click();
   await expect(disclosure.locator('.memory-disclosure-title')).toHaveText(['DISCLOSURE-MEMORY']);
@@ -634,8 +634,8 @@ test('a bot discloses the memory its prompt carried and charges its memory work'
   await page.screenshot({ path: resolve(evidence, '16-bot-memory-work-budget.png'), fullPage: false });
 });
 
-// Bots M012: a continuity rewrite keeps the note it replaced, a collapse is
-// refused by default, and the wake composition carries the outcomes section.
+// A continuity rewrite keeps the note it replaced, a collapse is refused by
+// default, and the wake composition carries the outcomes section.
 test('a continuity rewrite keeps the previous note and refuses a collapse', async ({ page, request }) => {
   test.setTimeout(240_000);
   await mkdir(evidence, { recursive: true });
@@ -713,9 +713,9 @@ test('a continuity rewrite keeps the previous note and refuses a collapse', asyn
   const order = await panel
     .locator('[data-context-section]')
     .evaluateAll(nodes => nodes.map(node => node.getAttribute('data-context-section')));
-  // The team section is part of the wake context since A004: the root sees who
-  // needs it. Memory M015/M016/M019 put the bot's own memory, its episode tail
-  // and the harness log between the team section and the recent tail.
+  // The team section is part of the wake context: the root sees who needs it.
+  // The bot's own memory, its episode tail and the harness log sit between
+  // the team section and the recent tail.
   expect(order).toEqual([
     'summary',
     'continuity',
@@ -729,7 +729,7 @@ test('a continuity rewrite keeps the previous note and refuses a collapse', asyn
   await page.screenshot({ path: resolve(evidence, '18-bot-wake-outcomes.png'), fullPage: false });
 });
 
-// Bots M013: a dream proposes, the owner applies, and memory only changes then.
+// A dream proposes, the owner applies, and memory only changes then.
 test('a dream proposes a memory change that the owner applies or rejects', async ({ page, request }) => {
   test.setTimeout(240_000);
   await mkdir(evidence, { recursive: true });
@@ -737,7 +737,7 @@ test('a dream proposes a memory change that the owner applies or rejects', async
   expect((await request.post(`${mockOrigin}/__test/reset-dreams`)).status()).toBe(204);
   const connection = await createConnection(request);
   const bot = await createBot(request, 'Proposal bot');
-  // Memory M021: a run has exactly one memory-write path. A bot that decides
+  // A run has exactly one memory-write path. A bot that decides
   // for itself writes its own memory active through memory_remember, so the
   // owner-review path this gate covers is the non-autonomous one, where the
   // main agent proposes through memory_propose.

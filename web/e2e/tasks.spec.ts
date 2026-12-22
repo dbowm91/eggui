@@ -17,9 +17,8 @@ async function reset(request: APIRequestContext): Promise<void> {
   }
 }
 
-// A014: the owner task queue. One group with one item is enough to prove the
-// read model, the detail drawer and the accessibility gate at every
-// viewport the project list runs.
+// The owner task queue uses one group with one item to prove the read model,
+// the detail drawer and accessibility at every viewport in the project list.
 test('the owner task queue lists a work item and opens its detail', async ({ page, request }) => {
   await reset(request);
   const botResponse = await request.post('/api/v1/bots', { headers, data: { name: 'A014 root' } });

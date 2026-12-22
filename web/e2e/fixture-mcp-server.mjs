@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Integration M015 fixture MCP server (stdio).
+// Fixture MCP server (stdio).
 //
 // Newline-delimited JSON-RPC on stdin/stdout, the stable `2026-07-28` subset a
 // tool client needs: initialize, notifications/initialized, tools/list and

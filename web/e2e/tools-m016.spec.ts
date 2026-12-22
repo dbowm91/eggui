@@ -12,8 +12,8 @@ test.beforeAll(() => {
 });
 
 /**
- * Chat M016: the extension blocks are closed by default. One interaction
- * opens one of them, and the same control closes it again.
+ * The extension blocks are closed by default. One interaction opens one of
+ * them, and the same control closes it again.
  */
 async function openExtension(page: Page, id: string) {
   await page.locator('.tools-extension-button[data-extension="' + id + '"]').click();
@@ -27,8 +27,8 @@ async function closeExtension(page: Page, id: string) {
 
 /**
  * The settings panel scrolls inside the page, so a capture has to be scrolled
- * to the block it shows. Chat M014 learned this the hard way: a scroll left
- * in place changes the layout the next capture is taken in.
+ * to the block it shows. A scroll left in place changes the layout the next
+ * capture is taken in.
  */
 async function scrollTo(page: Page, selector: string) {
   await page.locator(selector).scrollIntoViewIfNeeded();
@@ -215,7 +215,7 @@ test('the Tools & extensions panel fits the ceiling after everything settles', a
 
 test('the extensions list adds no settings row and the authored inventory holds', async ({ page }) => {
   // The authored inventory is 2 / 6 / 6 / 11 / 2 / 5 / 7 = 39 (the Memory
-  // health row was added by Memory M014). The rendered count follows the
+  // health row was added earlier). The rendered count follows the
   // live-data formula, not this sum, so the sum is asserted as the arithmetic
   // it is.
   const authored = { general: 2, search: 6, tools: 6, memory: 11, bots: 2, coding: 5, data: 7 };

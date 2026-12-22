@@ -22,6 +22,7 @@ vi.mock('./api', async importOriginal => {
 import * as api from './api';
 import { app } from './app-state.svelte';
 import { router } from './router.svelte';
+import { confirmDialog } from './confirm.svelte';
 import type { Conversation, ConversationDetail, Run } from './api';
 
 const detail = (id: string): ConversationDetail => ({
@@ -165,5 +166,58 @@ describe('Chat M021 — the first message follows the route', () => {
     // route straight after navigating must see the route it asked for.
     router.navigate('/chat/c-routed');
     expect(router.route).toEqual({ name: 'chat', conversationId: 'c-routed' });
+  });
+});
+
+describe('widget text sends', () => {
+  beforeEach(() => {
+    app.selectedConversationId = 'c1';
+    app.editingMessageId = '';
+  });
+
+  it('sends confirmed text and returns true only after the send succeeds', async () => {
+    vi.spyOn(confirmDialog, 'ask').mockResolvedValue(true);
+
+    await expect(app.sendWidgetText('Hello from the widget')).resolves.toBe(true);
+
+    expect(api.startRun).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(api.startRun).mock.calls[0][0]).toBe('c1');
+    expect(app.messageDraft).toBe('');
+  });
+
+  it('returns false when the owner declines confirmation', async () => {
+    vi.spyOn(confirmDialog, 'ask').mockResolvedValue(false);
+
+    await expect(app.sendWidgetText('Do not send')).resolves.toBe(false);
+
+    expect(api.startRun).not.toHaveBeenCalled();
+  });
+
+  it('returns false when confirmation rejects', async () => {
+    vi.spyOn(confirmDialog, 'ask').mockRejectedValue(new Error('dialog failed'));
+
+    await expect(app.sendWidgetText('Do not send')).resolves.toBe(false);
+
+    expect(api.startRun).not.toHaveBeenCalled();
+  });
+
+  it('returns false and does not ask when the text exceeds the size limit', async () => {
+    app.effectiveContext = { max_message_bytes: 5 } as never;
+    const ask = vi.spyOn(confirmDialog, 'ask').mockResolvedValue(true);
+
+    await expect(app.sendWidgetText('too long')).resolves.toBe(false);
+
+    expect(ask).not.toHaveBeenCalled();
+    expect(api.startRun).not.toHaveBeenCalled();
+    expect(app.runError).toContain('longer than the limit');
+  });
+
+  it('returns false when the send fails', async () => {
+    vi.spyOn(confirmDialog, 'ask').mockResolvedValue(true);
+    vi.mocked(api.startRun).mockRejectedValueOnce(new Error('server offline'));
+
+    await expect(app.sendWidgetText('Hello from the widget')).resolves.toBe(false);
+
+    expect(app.runError).toContain('server offline');
   });
 });

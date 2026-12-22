@@ -1,5 +1,5 @@
 /**
- * Space M006: split a page section body into Markdown, chart, ui and prompt segments.
+ * Split a page section body into Markdown, chart, ui and prompt segments.
  *
  * Every segment carries the line it starts on. A checklist item that sits after a
  * chart or a prompt fence still addresses its own line in the whole page body, so

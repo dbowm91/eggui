@@ -1803,6 +1803,15 @@ fn check_a_verified_move_is_recorded_with_its_instant(store: &ControlStore) -> C
         let entry = store.move_for("id-alpha").await.unwrap().unwrap();
         assert_eq!(entry.state, "verified");
         assert_eq!(entry.verified_at_ms, Some(now + 5));
+        assert_eq!(
+            store
+                .placement_for("id-alpha")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "ready"
+        );
 
         // A move that is already verified cannot be completed twice.
         assert!(!store.complete_move("id-alpha", now + 6).await.unwrap());

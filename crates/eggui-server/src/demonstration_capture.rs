@@ -797,7 +797,7 @@ async fn evaluate_capture_admission(
 
 /// POST /api/v1/runs/{run_id}/playbook-draft
 ///
-/// The route must be registered by the server router. viewer_agent_id is the
+/// The route must be registered by the server router. Viewer_agent_id is the
 /// authenticated owner's main/root agent id, following the existing
 /// can_view_agent_memory authorization convention.
 pub(crate) async fn capture_run_playbook_draft(

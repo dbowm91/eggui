@@ -65,7 +65,7 @@ function setDepth(nodes: AgentTreeNode[], depth: number, parentId: string | null
   return nodes.map(node => ({ ...node, depth, parent_agent_id: parentId, children: setDepth(node.children, depth + 1, node.id) }));
 }
 
-/** A002 tree/detail state; A004 fetches also ignore responses for an older route. */
+/** Tree/detail state; fetch results also ignore responses for an older route. */
 class AgentsState {
   tree = $state<AgentTreeNode[]>([]);
   detail = $state<AgentDetail | null>(null);

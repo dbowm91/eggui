@@ -1,4 +1,4 @@
-//! Bots M029 capability policy routes and executor decision primitives.
+//! Capability policy routes and executor decision primitives.
 //!
 //! Until MCP's dispatch layer exposes a trusted read-only classification, an
 //! MCP tool is conservatively treated as third-leg and cannot use allow to
@@ -275,7 +275,7 @@ pub(crate) fn mcp_tool_capability(server_id: &str, tool_name: &str) -> String {
     format!("mcp_tool:{server_id}:{tool_name}")
 }
 
-/// Bots M029: the policy check that runs before an approval row is created.
+/// The policy check that runs before an approval row is created.
 /// A blocked capability refuses here, so no approval row is written, and the
 /// denial is audited with the argument hash and nothing else.
 pub(crate) async fn enforce_capability_policy(
@@ -389,7 +389,7 @@ mod tests {
         }
     }
 
-    /// Bots M029 acceptance 2: a blocked capability refuses the call, creates
+    /// A blocked capability refuses the call, creates
     /// no approval row and writes an audit denial.
     #[tokio::test]
     async fn a_blocked_capability_refuses_before_an_approval_row_and_audits_the_denial() {
@@ -442,7 +442,7 @@ mod tests {
         );
     }
 
-    /// Bots M029 acceptance 3: allow skips the card only for the executor's
+    /// Allow skips the card only for the executor's
     /// low-risk read allowlist. An MCP tool is not on it, so a third-leg call
     /// under allow still needs the single-use approval.
     #[tokio::test]

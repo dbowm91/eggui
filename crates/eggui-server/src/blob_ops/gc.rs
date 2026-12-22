@@ -18,7 +18,7 @@ pub struct DeleteObjectReport {
 /// Count the content attachment rows naming one SHA and whether any of them
 /// is still referenced by a message, Library row or page.
 ///
-/// H020: the content database is authoritative. Duplicate bytes are content
+/// The content database is authoritative. Duplicate bytes are content
 /// addressed to one object, so a SHA still named by any attachment row must
 /// keep its object even when that row is not yet linked to a message.
 async fn attachment_reference_status(
@@ -98,7 +98,7 @@ pub async fn delete_object(
     let key = object_key(account_id, sha256);
     let object_deleted = match store.delete(&key).await {
         Ok(deleted) => {
-            // H033: the cached bytes are stale after a successful delete
+            // The cached bytes are stale after a successful delete
             // attempt, whether or not the object still existed. The short
             // cache lock is taken after the backend call returns, never while
             // backend I/O is in flight.

@@ -1416,7 +1416,7 @@ fn the_result_shape_is_exact_and_bounded() {
     assert_eq!(lines[5], "Warnings: output truncated");
     assert_eq!(lines[6], "Usage: 812 input, 96 output tokens");
 
-    // A turn without reported usage keeps the M003 six-line shape.
+    // A turn without reported usage keeps the six-line shape.
     let text = format_result("W", &completed_outcome(None));
     assert!(!text.contains("Usage:"));
     assert!(!text.lines().any(|line| line.starts_with("Usage:")));

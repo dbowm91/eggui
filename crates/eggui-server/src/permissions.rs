@@ -1,4 +1,4 @@
-//! H003 permission catalogue and complete HTTP route policy table.
+//! Permission catalogue and complete HTTP route policy table.
 use std::str::FromStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -171,7 +171,7 @@ const ROUTE_POLICY_TABLE: &[RouteRule] = &[
         prefix: "/api/v1/admin/quotas/",
         policy: need(Permission::ProvidersGlobalWrite),
     },
-    // H012: the placement surface. Reading the topology is a server
+    // The placement surface. Reading the topology is a server
     // read; changing it is a server management.
     RouteRule {
         method: Some("GET"),
@@ -193,7 +193,7 @@ const ROUTE_POLICY_TABLE: &[RouteRule] = &[
         prefix: "/api/v1/admin/backups",
         policy: need(Permission::ServerRead),
     },
-    // H013: the durable work queue. Reading the queue and its depth is a
+    // The durable work queue. Reading the queue and its depth is a
     // server read; retrying or cancelling an item is a server management.
     RouteRule {
         method: Some("GET"),
@@ -215,7 +215,7 @@ const ROUTE_POLICY_TABLE: &[RouteRule] = &[
         prefix: "/api/v1/admin/accounts/",
         policy: need(Permission::ServerManage),
     },
-    // H016: the per-account backup interval. Reading it is a server read
+    // The per-account backup interval. Reading it is a server read
     // and setting it is a server management, like the freshness report it
     // sits beside. These rules come before the account rules below,
     // because the prefix "/api/v1/admin/accounts" would otherwise answer
@@ -553,7 +553,7 @@ mod tests {
     }
     #[test]
     fn the_backup_interval_route_is_admin_only() {
-        // H016: reading an account's backup interval is a server read and
+        // Reading an account's backup interval is a server read and
         // setting it is a server management, like the freshness report it
         // sits beside.
         assert_eq!(

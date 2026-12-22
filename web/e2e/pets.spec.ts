@@ -2,10 +2,9 @@ import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { mockProviderUrl } from './test-config';
 
-// Pets M001: the companion that follows a bot. It is pixel art in the
-// sidebar, it opens onto the screen, it is dragged wherever the owner wants
-// it, it says what the bot said, it keeps what the owner has not read and
-// it can be hidden again from its own menu.
+// The companion that follows a bot is pixel art in the sidebar, opens onto
+// the screen, can be dragged wherever the owner wants it, says what the bot
+// said, keeps what the owner has not read and can be hidden from its own menu.
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;

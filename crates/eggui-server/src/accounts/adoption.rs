@@ -1,4 +1,4 @@
-//! Hosting H002: the one-time adoption of an existing single-owner
+//! Hosting the one-time adoption of an existing single-owner
 //! install into the bootstrap account's data root.
 //!
 //! The copy never moves and never deletes the legacy files: the original

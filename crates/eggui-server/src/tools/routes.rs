@@ -40,14 +40,14 @@ async fn preview_facts(state: &AppState) -> ToolAvailability {
             .await
             .unwrap_or(true);
     let coding_enabled = state.store.coding_enabled().await.unwrap_or(true);
-    // Integration M015: the MCP family is only effective when a server's tool
+    // The MCP family is only effective when a server's tool
     // is approved and the kill switch is on. The preview never contacts a
     // server; it reads the approval rows only.
     let mcp_allowed =
         state.mcp.available() && state.mcp.kill_switch() && state.mcp.has_approved_tools().await;
     ToolAvailability {
         eggsearch_ready: state.eggsearch.is_some() && web_search_enabled,
-        // Integration M017: the cached probe decides. The preview never
+        // The cached probe decides. The preview never
         // contacts the server, so an unprobed server reports the brief as
         // unavailable rather than guessing.
         knowledge_brief_ready: state.eggsearch.is_some()
@@ -65,7 +65,7 @@ async fn preview_facts(state: &AppState) -> ToolAvailability {
             && state.coding_delegate.available()
             && state.coding.status().await.setup_state == "ready",
         mcp_allowed,
-        // Integration M014: the page preview shows whether the master switch
+        // The page preview shows whether the master switch
         // and an installed browser would reach a new ordinary chat. It never
         // starts a browser.
         browser_ready: state.store.browser_enabled().await.unwrap_or(false)
@@ -100,11 +100,11 @@ fn payload(
     })
 }
 
-/// Tools M005: the preview surface, measured with the same builder and
+/// The preview surface, measured with the same builder and
 /// serializer a round uses, so the page reports the number a new chat would
 /// actually send rather than a separate estimate that could drift from it.
 fn preview_surface(set: &ToolSet) -> serde_json::Value {
-    // Tools M007: a new chat sends its core set, so that is what the page
+    // A new chat sends its core set, so that is what the page
     // measures — the same filter a round applies, not a separate estimate.
     let definitions = crate::round_advertised_definitions(
         &crate::run_tool_definitions_with(set).unwrap_or_default(),
@@ -155,7 +155,7 @@ pub async fn patch_tool(
             "No tool has that id.",
         );
     };
-    // A tool whose milestone has not landed cannot be turned on. Turning it off
+    // A tool whose build has not landed cannot be turned on. Turning it off
     // is harmless and is accepted so an owner can pin the default.
     if input.enabled && !spec.build_state().available() {
         return api_error(

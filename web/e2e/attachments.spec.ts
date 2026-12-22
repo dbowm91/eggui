@@ -227,7 +227,7 @@ test('blocked provider metadata and owner overrides change the image option with
   await composer.screenshot({ path: resolve(evidence, 'attachments-owner-override-mobile.png') });
 });
 
-// Library M001 intentionally supersedes the M002 assertion that deleting a
+// This intentionally supersedes the earlier assertion that deleting a
 // conversation frees its sent file. The sent file is now a Library asset, so
 // the delete keeps both the row and the bytes; the replacement references are
 // `library.spec.ts` (asset survives a source-chat delete) and the store test

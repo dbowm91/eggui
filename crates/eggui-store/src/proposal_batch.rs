@@ -225,7 +225,6 @@ fn apply_one_tx(
     tx: &Transaction<'_>,
     proposal: &MemoryProposal,
     bot_id: &str,
-    confirm_protected: bool,
     now: i64,
 ) -> Result<String, StoreError> {
     let role = resolve_quote_role_tx(tx, bot_id, &proposal.evidence_quote)?
@@ -240,7 +239,6 @@ fn apply_one_tx(
         tx.execute("UPDATE memories SET status='superseded',valid_to_ms=?2,superseded_by=?3,superseded_reason=?4,updated_at_ms=?2 WHERE id=?1",params![target,now,new_id,if proposal.action=="merge"{"duplicate"}else{"contradicted"}])?;
     }
     tx.execute("UPDATE memory_proposals SET status='applied',resolved_at_ms=?2,resolution_note=?3,stale_reason=NULL WHERE id=?1 AND status='pending'",params![proposal.id,now,format!("applied as memory {new_id}")])?;
-    let _ = confirm_protected;
     Ok(new_id)
 }
 
@@ -302,13 +300,7 @@ impl Store {
             }
             let mut memory_ids = Vec::with_capacity(proposals.len());
             for proposal in &proposals {
-                memory_ids.push(apply_one_tx(
-                    &tx,
-                    proposal,
-                    &bot_id,
-                    confirm_protected,
-                    now_ms,
-                )?);
+                memory_ids.push(apply_one_tx(&tx, proposal, &bot_id, now_ms)?);
             }
             tx.commit()?;
             Ok(MemoryProposalBatchOutcome::Applied { memory_ids })

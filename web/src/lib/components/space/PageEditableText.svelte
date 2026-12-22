@@ -2,7 +2,7 @@
   import { inlineMarkdownFromHtml } from '../../markdown';
 
   /**
-   * Space M014: one editable line of a block.
+   * One editable line of a block.
    *
    * The element shows formatted text and takes the owner's typing directly.
    * The browser owns the text while the owner types, so the element is only

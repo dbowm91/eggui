@@ -193,7 +193,7 @@ test('responsive routes, Settings disclosures, visible type, nav semantics, and 
       }
 
       if (route.path === '/settings') {
-        // Space M016: settings are tabs, so choose the panel that owns the
+        // Settings are tabs, so choose the panel that owns the
         // advanced Coding disclosure before expanding the disclosures.
         await page.getByRole('tab', { name: 'Coding' }).click();
         await expect(page.locator('details.coding-advanced')).toBeVisible();
@@ -319,7 +319,7 @@ test('fresh isolated configuration guides connection, model selection, and ready
   try {
     await waitForFreshServer(origin + '/api/v1/healthz');
     if (launchError) throw new Error(launchError);
-    // H001: sign this browser context in to the fresh control plane before
+    // Sign this browser context in to the fresh control plane before
     // it opens the workspace. The cookie jar is per test, so replacing the
     // host-scoped session cookie does not leak to another spec.
     const login = await freshRequest.post('/api/v1/auth/login', {

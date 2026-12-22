@@ -13,7 +13,7 @@
   type Props = {
     asset: LibraryAsset;
     busy?: boolean;
-    /** Coding M004: the `?asset=` deep-link target is highlighted, not just selected. */
+    /** The `?asset=` deep-link target is highlighted, not just selected. */
     focused?: boolean;
     onOpen: (asset: LibraryAsset) => void;
     onFavorite: (asset: LibraryAsset, favorite: boolean) => void;
@@ -86,7 +86,7 @@
 </article>
 
 <style>
-  /* Coding M004: the deep-linked asset is visibly focused, not only selected. */
+  /* The deep-linked asset is visibly focused, not only selected. */
   .library-card.is-focused {
     border-color: var(--accent);
     background: color-mix(in srgb, var(--accent) 8%, var(--surface));

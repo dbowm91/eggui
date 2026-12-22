@@ -3,8 +3,8 @@ import { authCookieHeader } from './auth';
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
-// H001: the Playwright request fixture has no browser context, so it does
-// not read the stored session. The cookie rides along explicitly.
+// The Playwright request fixture has no browser context, so it does not read
+// the stored session. The cookie rides along explicitly.
 const sessionHeaders = { Origin: origin, ...authCookieHeader() };
 const headers = { ...sessionHeaders, 'Content-Type': 'application/json' };
 

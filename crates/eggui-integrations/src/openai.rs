@@ -14,7 +14,7 @@ use crate::{
 };
 
 const MAX_CHAT_REQUEST_BYTES: usize = 1024 * 1024;
-/// Tools M005: the hard ceiling on the serialized `tools` array alone.
+/// The hard ceiling on the serialized `tools` array alone.
 ///
 /// Derived from the request ceiling rather than invented: a request must still
 /// fit `MAX_CHAT_REQUEST_BYTES` for its model, messages and options, so the
@@ -115,13 +115,13 @@ pub struct ChatRequest {
     pub temperature: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<ToolDefinition>>,
-    /// M009: `"none"` forces a final answer; omitted means `auto` when tools exist.
+    /// `"none"` forces a final answer; omitted means `auto` when tools exist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<String>,
-    /// When set, the provider starts its event sequence at this number (Integration M002 multi-round runs).
+    /// When set, the provider starts its event sequence at this number (multi-round runs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_sequence: Option<u64>,
-    /// Provider M004: an advertised thinking level sent as `reasoning_effort`.
+    /// An advertised thinking level sent as `reasoning_effort`.
     /// Omitted entirely when the caller did not choose one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
@@ -156,28 +156,28 @@ pub enum ProviderError {
     /// `validate()`, or an unresolved URL. This is the only variant that may be
     /// reported as a connection problem.
     InvalidProfile,
-    /// Tools M005: the request names no usable model.
+    /// The request names no usable model.
     InvalidModel,
-    /// Tools M005: the messages array is not a valid provider request.
+    /// The messages array is not a valid provider request.
     InvalidMessages,
-    /// Tools M005: one tool definition is malformed. `name` is the offending
+    /// One tool definition is malformed. `name` is the offending
     /// definition, empty when the name itself is the problem.
     InvalidToolDefinition {
         name: String,
     },
-    /// Tools M005: the serialized `tools` array is over the hard ceiling.
+    /// The serialized `tools` array is over the hard ceiling.
     ToolSurfaceTooLarge {
         bytes: usize,
         ceiling: usize,
         /// The three largest definitions, largest first, for the message.
         largest: Vec<(String, usize)>,
     },
-    /// Tools M005: the whole request body is over `MAX_CHAT_REQUEST_BYTES`.
+    /// The whole request body is over `MAX_CHAT_REQUEST_BYTES`.
     RequestTooLarge {
         bytes: usize,
         ceiling: usize,
     },
-    /// Tools M005: a request option is out of range or absent. The detail is a
+    /// A request option is out of range or absent. The detail is a
     /// fixed, human-readable reason, so no provider value reaches the message.
     InvalidRequestOptions {
         detail: &'static str,
@@ -358,7 +358,7 @@ fn capabilities_list(value: Option<serde_json::Value>) -> Option<Vec<String>> {
     (!values.is_empty()).then_some(values)
 }
 
-/// Provider M004: read the object-shaped `capabilities.reasoning` metadata.
+/// Read the object-shaped `capabilities.reasoning` metadata.
 ///
 /// Only the effort scale is represented. `supported: false`, a non-object
 /// `reasoning` value, or an effort list with no canonical name yields `None`,
@@ -1141,7 +1141,7 @@ fn validate_chat_request(request: &ChatRequest) -> Result<(), ProviderError> {
     Ok(())
 }
 
-/// Tools M005: the request-shaped checks on the tool surface.
+/// The request-shaped checks on the tool surface.
 ///
 /// The number of definitions is deliberately not checked: a catalog may grow
 /// and an owner may install plugin or MCP tools, and none of that makes a
@@ -1362,7 +1362,7 @@ mod tests {
 
     #[test]
     fn a_tool_surface_is_bounded_by_size_not_by_count() {
-        // Tools M005: 35 definitions is the surface that broke Eggbot. The
+        // 35 definitions is the surface that broke Eggbot. The
         // count is not a property of a valid request, so every one of these
         // passes and only the serialized size can refuse one.
         for count in [1usize, 33, 35, 64] {
@@ -1605,7 +1605,7 @@ mod tests {
             .unwrap()
     }
 
-    /// Questions M001: a bot wake retries a rate-limited provider, because
+    /// A bot wake retries a rate-limited provider, because
     /// nobody is watching it. An ordinary chat does not: its owner sees the
     /// failure and retries the response by hand.
     #[tokio::test]

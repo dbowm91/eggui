@@ -1,4 +1,4 @@
-// Tools M001: Settings → Tools state. Loading, an optimistic toggle with
+// Settings → Tools state. Loading, an optimistic toggle with
 // rollback, and a reset. The server is authoritative: every response replaces
 // the row, so `effective` and the summary are never guessed for long.
 
@@ -24,7 +24,7 @@ export class ToolsState {
   effective = $state(0);
   overrides = $state(0);
   mcpAvailable = $state(false);
-  /** Tools M005: the measured size of a new chat's definitions, and the goal. */
+  /** The measured size of a new chat's definitions, and the goal. */
   surface = $state<ToolSurfaceBudget | null>(null);
   loading = $state(false);
   loaded = $state(false);

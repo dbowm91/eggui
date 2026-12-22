@@ -1,6 +1,6 @@
-//! H012: when each account was last backed up.
+//! When each account was last backed up.
 //!
-//! H012 makes a per-account bundle the restore story: a node whose disk is
+//! A per-account bundle is the restore story: a node whose disk is
 //! gone is restored from the last backup of that account. A restore is only
 //! as good as the last backup, so an administrator needs to see which
 //! accounts have a recent one and which have none.
@@ -10,7 +10,7 @@
 //! two backups of two accounts cannot overwrite each other, and an account
 //! that was never backed up is simply a key that is not there.
 //!
-//! H016 gives each account its own backup interval, so staleness is judged
+//! Gives each account its own backup interval, so staleness is judged
 //! per account: an account on a one-hour interval goes stale after an hour,
 //! and an account on the default interval goes stale after a day. The
 //! report says which interval it judged against, so a stale account is
@@ -42,7 +42,7 @@ pub const BACKUP_FRESHNESS_PREFIX: &str = "account_backup_freshness/";
 
 /// The interval an account with no interval of its own is judged against.
 ///
-/// H016 made the interval per account. This is the value an account falls
+/// Made the interval per account. This is the value an account falls
 /// back to, and the value ADR-0049 accepted for a hosted account.
 pub const DEFAULT_STALE_AFTER_MS: i64 = backup_interval::DEFAULT_BACKUP_INTERVAL_MS;
 

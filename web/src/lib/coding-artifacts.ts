@@ -1,4 +1,4 @@
-// Coding M004: pure helpers for the persisted `coding_artifact` message part.
+// Pure helpers for the persisted `coding_artifact` message part.
 // Every field is untrusted: parsing bounds text, drops unknown kinds and never
 // builds markup. The card renders plain interpolations only.
 

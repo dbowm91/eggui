@@ -1,7 +1,7 @@
 /**
  * One shared in-memory cache for plugin widget HTML in this tab.
  *
- * Before M006 each `PluginWidget` instance owned a private `Map`, so two
+ * Before the shared cache each `PluginWidget` instance owned a private `Map`, so two
  * widgets from the same plugin fetched the same `ui://` resource twice. The
  * cache is keyed by `pluginId:resourceId`, bounded to 16 entries, and trusts an
  * entry for ten minutes. It is never persisted and never exported.

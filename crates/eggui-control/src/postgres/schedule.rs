@@ -47,7 +47,7 @@ impl PostgresControl {
         Ok(())
     }
 
-    /// H009: accounts with no schedule row for one kind.
+    /// Accounts with no schedule row for one kind.
     ///
     /// It drives the first-start seeding pass, so an installation whose accounts
     /// predate the index is visited instead of stranded: a due query can only

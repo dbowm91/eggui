@@ -14,7 +14,7 @@
   import { formatAbsoluteTimestamp, formatDayDivider } from '../../format';
   import Button from '../ui/Button.svelte';
 
-  // Bots M003: the Settings wake panel. It shows the schedule, the daily cap and
+  // The Settings wake panel. It shows the schedule, the daily cap and
   // the recent history; the history refreshes on the workspace signal through
   // the bots state module, never on a timer.
   let { bot }: { bot: BotRecord } = $props();
@@ -117,9 +117,9 @@
   }
 
   /**
-   * Bots M009: a running wake holds a lease that its dispatch extends with a
+   * A running wake holds a lease that its dispatch extends with a
    * heartbeat. The heartbeat is the newest evidence of life, so it measures the
-   * run better than the start; a payload from before M009 has no heartbeat.
+   * run better than the start; an older payload has no heartbeat.
    */
   function runningDuration(wake: BotWakeRecord): string {
     if (wake.state !== 'running') return '';
@@ -370,7 +370,7 @@
     color: var(--text);
   }
 
-  /* Bots M009: elapsed time is measured from the latest heartbeat. */
+  /* Elapsed time is measured from the latest heartbeat. */
   .bot-wake-running {
     color: var(--muted);
     font-size: var(--fs-md);

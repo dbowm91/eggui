@@ -6,7 +6,7 @@
   import { formatAbsoluteTimestamp } from '../../format';
   import Button from '../ui/Button.svelte';
 
-  // Bots M011: the Settings checks panel. A check is a script the bot owns and
+  // The Settings checks panel. A check is a script the bot owns and
   // EggUI runs in its offline check VM; the panel lists and manages the checks,
   // the script preview is read-only and the bot edits it through its tool.
   let { bot }: { bot: BotRecord } = $props();

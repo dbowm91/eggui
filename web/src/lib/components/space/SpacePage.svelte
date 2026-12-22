@@ -35,11 +35,11 @@
   let creatingPageChat = $state(false);
   let creatingPage = $state(false);
   let pageListOpen = $state(false);
-  // Space M007: the agent pane beside the page.
+  // The agent pane beside the page.
   let paneOpen = $state(false);
   // The page actions live in one menu, so the toolbar stays a toolbar.
   let moreOpen = $state(false);
-  // Space M014: the page details are closed until the owner asks for them.
+  // The page details are closed until the owner asks for them.
   let detailsOpen = $state(false);
   /** The page the drawer holds, so it closes when the owner opens another. */
   let detailsPageId = '';
@@ -56,12 +56,18 @@
 
   $effect(() => {
     // The insert menu offers the Library assets, so the list is loaded once a
-    // page is open.
-    if (!spaceState.current || libraryState.assets.length || libraryState.loading) return;
+    // page is open. A failed load waits for the picker to retry it instead of
+    // spinning this effect.
+    if (
+      !spaceState.current ||
+      libraryState.assets.length ||
+      libraryState.loading ||
+      libraryState.error
+    ) return;
     void libraryState.load();
   });
 
-  // Space M015: the drawer holds the details of the page that is open, so it
+  // The drawer holds the details of the page that is open, so it
   // closes when the owner opens another page. A drawer left open over the
   // next page would cover it and show the wrong page.
   $effect(() => {
@@ -90,7 +96,7 @@
     }
   });
 
-  // Space M007: the page watches its own head while it is visible.
+  // The page watches its own head while it is visible.
   //
   // A write that lands beside the page is picked up within one interval, and
   // a dirty draft takes an append-only write as a merge. A poll that fails
@@ -101,9 +107,15 @@
     const id = watchedPageId;
     if (view !== 'pages' || !id) return;
     let cancelled = false;
+    let inFlight = false;
     const read = async () => {
-      if (cancelled || document.hidden) return;
-      await spaceState.pollHead();
+      if (cancelled || inFlight || document.hidden) return;
+      inFlight = true;
+      try {
+        await spaceState.pollHead();
+      } finally {
+        inFlight = false;
+      }
     };
     const timer = setInterval(() => void read(), 4000);
     const onVisibility = () => {
@@ -117,7 +129,7 @@
     };
   });
 
-  /** Space M007: open the pane and remember the control that opened it. */
+  /** Open the pane and remember the control that opened it. */
   function openPane(trigger: HTMLButtonElement | null): void {
     if (!spaceState.current) return;
     agentTrigger = trigger;
@@ -125,7 +137,7 @@
     paneOpen = true;
   }
 
-  /** Space M007: close the pane and give the focus back to its trigger. */
+  /** Close the pane and give the focus back to its trigger. */
   function closePane(): void {
     paneOpen = false;
     void tick().then(() => {
@@ -133,7 +145,7 @@
     });
   }
 
-  /** Space M007: open the pane when it is closed, close it when it is open. */
+  /** Open the pane when it is closed, close it when it is open. */
   function togglePane(trigger: HTMLButtonElement | null): void {
     if (paneOpen) {
       closePane();
@@ -143,7 +155,7 @@
   }
 
   /**
-   * Space M007: ask for a change to one section.
+   * Ask for a change to one section.
    *
    * The instruction names the section and asks for a proposal, so the run
    * lands in the proposal inbox instead of writing the page head.
@@ -196,7 +208,7 @@
         requestAnimationFrame(attempt);
         return;
       }
-      // M027: on a phone the tree is not on the page, so the focus belongs
+      // On a phone the tree is not on the page, so the focus belongs
       // to the page itself: its title, or the control that opens the page
       // list when no page is open.
       const title = document.querySelector<HTMLInputElement>('#space-page-title');
@@ -336,7 +348,7 @@
   }
 
   /**
-   * Space M006: a prompt card opens the page chat with the prompt text.
+   * A prompt card opens the page chat with the prompt text.
    *
    * The draft is owned by the chat before the conversation loads, or the load
    * would replace it with an empty draft.
@@ -360,7 +372,7 @@
     }
   }
 
-  /** Space M006: the reference lands before any Markdown line points at it. */
+  /** The reference lands before any Markdown line points at it. */
   async function createAssetReference(reference: PageAssetReference): Promise<boolean> {
     const created = await spaceState.createAssetReference({
       attachment_id: reference.attachment_id,
@@ -370,7 +382,7 @@
     return created !== null;
   }
 
-  /** Space M008: check or uncheck one checklist item of the saved page. */
+  /** Check or uncheck one checklist item of the saved page. */
   async function toggleChecklist(line: number, checked: boolean, expectText: string): Promise<boolean> {
     return spaceState.toggleChecklist(line, checked, expectText);
   }
@@ -442,7 +454,7 @@
       <button type="button" role="tab" aria-selected={view === 'pages'} onclick={() => changeView('pages')}>Pages</button>
       <button type="button" role="tab" aria-selected={view === 'files'} onclick={() => changeView('files')}>Files</button>
     </div>
-    <!-- Space M016: the page list, the views and the page actions are one bar
+    <!-- The page list, the views and the page actions are one bar
          on a phone. They are three rows of chrome above the document, and the
          document is what the owner came for. -->
     {#if view === 'pages'}
@@ -461,7 +473,7 @@
           <span class="space-pages-current">{spaceState.current?.title ?? 'No page open'}</span>
         </div>
         <div class="space-toolbar" role="toolbar" aria-label="Page actions">
-          <!-- Space M016: the word on a phone costs the bar a line, so the
+          <!-- The word on a phone costs the bar a line, so the
                new page button is a glyph there and the word on the desktop.
                The label keeps one accessible name at every width. -->
           <Button variant="primary" size="sm" label="New page" class="space-new-page" disabled={creatingPage} onclick={() => void createPage()}>
@@ -487,7 +499,7 @@
               </DropdownMenu.Portal>
             </DropdownMenu.Root>
             {#if conversationId}
-              <!-- Space M016: a phone has no room for the words, so the
+              <!-- A phone has no room for the words, so the
                    page chat is a glyph there and the word on the desktop. -->
               <a class="btn btn--secondary btn--sm space-page-chat-link" aria-label="Open page chat" href={'#/chat/' + encodeURIComponent(conversationId)}><span class="space-chat-word">Open page chat</span><MessageSquare class="icon-sm space-chat-icon" aria-hidden="true" /></a>
             {/if}
@@ -552,7 +564,7 @@
     />
 
     <div class="space-content" class:space-content--pane={paneOpen} class:space-content--list={!spaceState.current}>
-      <!-- M028: on a phone the page list is the page. With no page open the
+      <!-- On a phone the page list is the page. With no page open the
            space used to be an empty editor canvas that asked the owner to
            find the new button, so the list stands there instead. -->
       {#if !spaceState.current}
@@ -676,7 +688,7 @@
 
 <style>
   .space-page { display: flex; flex: 1; flex-direction: column; gap: .6rem; min-width: 0; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: .85rem; }
-  /* Space M016: the heading, the views and the bar share one header. On
+  /* The heading, the views and the bar share one header. On
      the desktop the bar's own box is nothing, so the page actions take the
      row under the heading the way they always did. */
   .space-page-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem 1rem; }
@@ -684,7 +696,7 @@
   .space-bar { display: contents; }
   .space-page-header h1 { margin: 0; font-size: var(--fs-2xl); }
   .space-refresh-summary { margin: .15rem 0 0; color: var(--text-muted, #888); font-size: var(--fs-md); }
-  /* Space M014: the page details are a drawer that stays closed until the
+  /* The page details are a drawer that stays closed until the
      owner opens it, so the document is the page. */
   .space-details { position: fixed; top: 0; right: 0; bottom: 0; z-index: 50; width: min(25rem, 94vw); overflow: auto; padding: .9rem; background: var(--surface, #fff); border-left: 1px solid var(--border, rgba(127,127,127,.22)); box-shadow: -10px 0 30px rgba(0,0,0,.16); }
   .space-details-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; margin-bottom: .7rem; }
@@ -710,7 +722,7 @@
   .space-library-picker li > span:not(.space-asset-icon) { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .space-library-picker img { width: 2.25rem; height: 2.25rem; object-fit: cover; border-radius: .35rem; }
   .space-action-message { margin: 0; padding: .35rem .6rem; color: var(--danger, #b33); font-size: var(--fs-base); }
-  /* Space M014: the page is the surface. The frame that used to box the list
+  /* The page is the surface. The frame that used to box the list
      and the document is gone, so the document sits on the page itself. */
   .space-content { display: grid; grid-template-columns: minmax(13rem, 15rem) minmax(0, 1fr); min-height: 30rem; height: calc(100dvh - 12rem); overflow: hidden; }
   .space-tree-panel { min-width: 0; min-height: 0; overflow: hidden; padding: .35rem .6rem .55rem 0; }
@@ -725,7 +737,7 @@
   .space-pages-count { padding: .05rem .4rem; border-radius: 999px; background: var(--surface-hover, rgba(127,127,127,.15)); font-size: var(--fs-md); }
   .space-pages-current { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted, #888); font-size: var(--fs-base); }
   .space-head-notice { margin: 0; padding: .35rem .6rem; color: var(--text, inherit); background: color-mix(in srgb, var(--accent) 10%, transparent); border: 1px solid var(--border, rgba(127,127,127,.22)); border-radius: .5rem; font-size: var(--fs-base); }
-  /* Space M007: the pane is a fourth column beside the page. Below 1200px the
+  /* The pane is a fourth column beside the page. Below 1200px the
      details column steps aside, and below 1000px the pane shares the row with
      the editor. On a phone it is a full-height sheet over the page. */
   .space-content--pane { grid-template-columns: minmax(12rem, 15rem) minmax(0, 1fr) minmax(12rem, 16rem) minmax(17rem, 21rem); }
@@ -733,12 +745,12 @@
   @media (max-width: 1000px) { .space-content--pane { grid-template-columns: minmax(10rem, 12rem) minmax(0, 1fr); } .space-content--pane > :global(.page-agent-pane) { grid-column: 1 / -1; } }
   @media (max-width: 640px) { .space-content--pane > :global(.page-agent-pane) { position: fixed; inset: 0; z-index: 60; border-left: 0; background: var(--surface, #fff); } }
   @media (max-width: 640px) {
-    /* Space M015: the phone shows the page, not the workspace. The eyebrow
+    /* The phone shows the page, not the workspace. The eyebrow
        and the refresh summary belong to the workspace, and the open page
        has its title in the document, so they step aside on a phone. */
     .space-eyebrow, .space-refresh-summary, .space-pages-current { display: none; }
     .space-page { gap: .4rem; padding: .5rem; }
-    /* Space M016: one row of chrome. The Space heading steps aside for the
+    /* One row of chrome. The Space heading steps aside for the
        page, and the views, the page list and the page actions share the
        bar, so the document starts where the chrome does. */
     .space-page-header { flex-wrap: nowrap; gap: .3rem; }
@@ -763,7 +775,7 @@
     :global(.space-chat-icon) { display: block; }
     .space-content { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); height: calc(100dvh - 9rem); min-height: 24rem; } .space-tree-panel { display: none; } .space-toolbar :global(.btn) { padding-inline: .3rem; } .space-archived-toggle { margin-left: 0; gap: .18rem; font-size: var(--fs-md); } .space-move-form { align-items: flex-start; flex-direction: column; } }
 
-  /* M028: on a phone the page list is the page. With no page open the
+  /* On a phone the page list is the page. With no page open the
      editor's empty canvas is replaced by the list, and the toolbar and the
      page control step aside: every action in the toolbar but the new-page
      one needs a page to act on. */
@@ -778,7 +790,7 @@
     .space-page.no-page-open .space-pages-bar { display: none; }
     .space-page.no-page-open .space-bar { display: none; }
     .space-page.no-page-open :global(.space-editor) { display: none; }
-    /* M029: the toolbar and the Pages control give back 112 pixels while no
+    /* The toolbar and the Pages control give back 112 pixels while no
        page is open, so the list takes the height they freed. The content
        fills the page instead of keeping the fixed height it had when both
        were on the phone, and the with-a-page state keeps its own. */

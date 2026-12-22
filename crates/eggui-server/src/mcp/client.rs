@@ -1,4 +1,4 @@
-//! Integration M015: the two MCP transports.
+//! The two MCP transports.
 //!
 //! * **stdio** — one child process per server, spawned directly (never through
 //!   a shell) into its own process group with a scrubbed environment. `Drop`

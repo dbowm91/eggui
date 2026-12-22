@@ -4,7 +4,7 @@
   import { botConnectionLabel, botModelBinding } from '../../bots-state.svelte';
   import Button from '../ui/Button.svelte';
 
-  // Bots M010: the model binding is explicit. The row shows the pair a wake
+  // The model binding is explicit. The row shows the pair a wake
   // will use, and the picker reuses the composer's connection/model discovery
   // without touching the composer's own selection.
   let { bot }: { bot: BotRecord } = $props();

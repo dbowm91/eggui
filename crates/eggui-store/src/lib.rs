@@ -190,7 +190,7 @@ const CHECKPOINT_BYTES: usize = 4096;
 const MAX_EVENT_REPLAY: usize = 500;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
 /// A `widget_ready` event carries the tool input, `structuredContent`, and
-/// `_meta`, so it gets the M004 256 KiB cap instead of the general 128 KiB.
+/// `_meta`, so it gets the 256 KiB cap instead of the general 128 KiB.
 const MAX_WIDGET_EVENT_BYTES: usize = 256 * 1024;
 const MAX_WIDGET_PART_BYTES: usize = 256 * 1024;
 const MAX_WIDGETS_PER_MESSAGE: usize = 4;
@@ -198,7 +198,7 @@ const MAX_GENERATED_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WORK_REASONING_CHARS: usize = 32_000;
 const MAX_WORK_EVENTS: usize = 64;
 const MAX_ACTIVE_RUNS: i64 = 8;
-/// Attachments M002 quota, mirrored in the upload route and Settings storage UI.
+/// Quota, mirrored in the upload route and Settings storage UI.
 pub const ATTACHMENT_MAX_OBJECTS: u64 = 512;
 pub const ATTACHMENT_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_MEMORY_TITLE_BYTES: usize = 200;
@@ -310,7 +310,7 @@ pub struct BeginRun {
     pub scheduled_task_run_id: Option<String>,
 }
 
-/// Bots M016: which messages a branch read returns. The live mode is the
+/// Which messages a branch read returns. The live mode is the
 /// default for chat, provider assembly and accounting; the all mode is for
 /// export, history search and the read-only archived transcript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -346,7 +346,7 @@ pub struct AttachmentStorageSummary {
     pub limit_bytes: u64,
 }
 
-/// Attachments M003: the extractor contract version. A derived document and
+/// The extractor contract version. A derived document and
 /// its chunks are rebuilt when this changes; the original bytes never change.
 pub const ATTACHMENT_EXTRACTOR_VERSION: i64 = 1;
 
@@ -434,7 +434,7 @@ pub struct AttachmentPageRead {
     pub truncated: bool,
 }
 
-/// Library M001: a saved file. Bytes stay in the attachment object store; this
+/// A saved file. Bytes stay in the attachment object store; this
 /// row adds the display metadata and the reference that keeps the bytes alive.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LibraryAsset {
@@ -497,7 +497,7 @@ pub struct LibraryStorageSummary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PurgedLibraryAsset {
     pub attachment_id: Option<String>,
-    /// H020: the deleted attachment metadata, captured inside the purge
+    /// The deleted attachment metadata, captured inside the purge
     /// transaction so a bucket-backed caller never looks the row up after it
     /// is gone.
     pub attachment_meta: Option<AttachmentMeta>,
@@ -516,7 +516,7 @@ pub struct PurgedLibraryBatch {
     pub freed_bytes: u64,
     /// Attachment rows that were removed; the caller deletes these blobs.
     pub attachment_ids: Vec<String>,
-    /// H020: metadata for each removed attachment row, in the same order as
+    /// Metadata for each removed attachment row, in the same order as
     /// `attachment_ids`, so the caller can remove bucket objects by SHA.
     pub attachment_metas: Vec<AttachmentMeta>,
 }
@@ -544,7 +544,7 @@ pub struct GeneratedLibrarySource {
     pub run_id: String,
 }
 
-/// Scheduled tasks M001: shared bounds. The server validates user input before
+/// Shared bounds. The server validates user input before
 /// it reaches the store; these constants keep the persistence layer honest when
 /// a future route forgets one.
 pub const SCHEDULED_TASK_MAX_ACTIVE: i64 = 10;
@@ -645,10 +645,10 @@ pub struct ScheduledTaskRun {
     pub error_message: Option<String>,
     pub missed_count: i64,
     pub created_at_ms: i64,
-    /// Coding M003: the extended watchdog deadline a coding call requested.
+    /// The extended watchdog deadline a coding call requested.
     /// `None` keeps the ten-minute watchdog.
     pub coding_deadline_ms: Option<i64>,
-    /// Coding M003: the workspace this run built in, if it made a coding call.
+    /// The workspace this run built in, if it made a coding call.
     pub coding_workspace_id: Option<String>,
 }
 
@@ -673,10 +673,10 @@ pub struct NotificationRecord {
     pub task_title: Option<String>,
 }
 
-/// A Coding M002 local workspace. `root_path` and `home_path` are server
+/// A local workspace. `root_path` and `home_path` are server
 /// allocated and never serialized into an API response.
 ///
-/// Coding M003 adds the CodeGG binding: the daemon-side session id, the model
+/// The CodeGG binding: the daemon-side session id, the model
 /// and agent the session was last prompted with, and the network mode the
 /// running VM was started with. All four are nullable for a workspace that has
 /// never run CodeGG.
@@ -700,7 +700,7 @@ pub struct CodingWorkspace {
     pub codegg_model: Option<String>,
     pub codegg_agent: Option<String>,
     pub network_mode: Option<String>,
-    /// Bots M011: `coding` for an owner workspace, `check` for the dedicated
+    /// `coding` for an owner workspace, `check` for the dedicated
     /// offline workspace a bot check runs in. Existing rows read `coding`; the
     /// coding manager filters `check` out of the owner's list.
     pub kind: String,
@@ -819,7 +819,7 @@ pub struct CodingWorkspaceStorage {
     pub bytes: i64,
 }
 
-/// One validated Coding M004 deliverable.
+/// One validated deliverable.
 ///
 /// `relative_path` is workspace-relative and is never serialized into an API
 /// response, an event or an export. The bytes live in the attachment store;
@@ -888,7 +888,7 @@ fn row_coding_artifact(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodingArtifa
 
 pub const CODING_WORKSPACE_TITLE_MAX_CHARS: usize = 120;
 
-/// Tools M001: the only per-tool setting key shape is `tool.<id>.enabled` with
+/// The only per-tool setting key shape is `tool.<id>.enabled` with
 /// `id` limited to lowercase ASCII, digits and underscores. The server validates
 /// the id against its catalog before writing; the store owns the shape.
 const TOOL_SETTING_PREFIX: &str = "tool.";
@@ -924,7 +924,7 @@ fn validate_tool_setting_id(id: &str) -> Result<(), StoreError> {
     ))
 }
 
-/// Integration M015: a server id has the same shape as `mcp.toml` requires, so
+/// A server id has the same shape as `mcp.toml` requires, so
 /// a metadata row can never name a server that cannot be configured.
 fn validate_mcp_server_id(id: &str) -> Result<(), StoreError> {
     if !id.is_empty()
@@ -1304,18 +1304,18 @@ pub struct BotRecord {
     pub usage_today: i64,
     pub allowance_today: i64,
     pub remaining_today: i64,
-    /// Bots M007: charged calls today whose provider reported no usage. Filled
+    /// Charged calls today whose provider reported no usage. Filled
     /// at the HTTP boundary like `usage_today`; a fresh row reads zero.
     #[serde(default)]
     pub unmetered_today: i64,
-    /// Memory M009: extraction tokens charged to this bot today, and how many
+    /// Extraction tokens charged to this bot today, and how many
     /// extraction calls they came from. Filled at the HTTP boundary beside
     /// `usage_today`; a bot with no memory work reads zero.
     #[serde(default)]
     pub memory_work_tokens_today: i64,
     #[serde(default)]
     pub memory_work_calls_today: i64,
-    /// Bots M003: the next wake the owner or the bot scheduled, for display.
+    /// The next wake the owner or the bot scheduled, for display.
     /// The wake queue, not this column, is the claim source.
     #[serde(default)]
     pub next_wake_at_ms: Option<i64>,
@@ -1335,7 +1335,7 @@ pub struct BotRecord {
     /// so every bot read agrees without a second query.
     #[serde(default)]
     pub wake_running: bool,
-    /// Bots M004: the version of the installed continuity note; 0 when none.
+    /// The version of the installed continuity note; 0 when none.
     #[serde(default)]
     pub continuity_version: i64,
     /// The local hour (0..23) of the daily dream.
@@ -1354,7 +1354,7 @@ pub struct BotRecord {
     /// The newest message the installed summary covers, or null.
     #[serde(default)]
     pub summary_through_message_id: Option<String>,
-    /// Bots M010: the explicit provider binding a wake uses. The pair is either
+    /// The explicit provider binding a wake uses. The pair is either
     /// both set or both null; a connection id and a model id are not secrets,
     /// so both are part of the payload and the Settings row.
     #[serde(default)]
@@ -1377,10 +1377,10 @@ pub struct BotRecord {
     /// store cannot know it, so the server fills it at the HTTP boundary.
     #[serde(default)]
     pub pending_question: bool,
-    /// Bots M015: read-only owner-global memory context is enabled by default.
+    /// Read-only owner-global memory context is enabled by default.
     #[serde(default = "default_owner_context_enabled")]
     pub owner_context_enabled: bool,
-    /// Bots M015: consecutive dreams that ran and failed since the last
+    /// Consecutive dreams that ran and failed since the last
     /// completed dream. A dream that cannot start is not counted.
     #[serde(default)]
     pub dream_consecutive_failures: i64,
@@ -1391,7 +1391,7 @@ pub struct BotRecord {
     /// When the one owner notice for the current pause episode was written.
     #[serde(default)]
     pub dream_notice_at_ms: Option<i64>,
-    /// Bots M023: consecutive retryable wake failures since the last success.
+    /// Consecutive retryable wake failures since the last success.
     #[serde(default)]
     pub wake_consecutive_failures: i64,
     /// Backoff instant for the next retry, or null while wake retries are paused.
@@ -1402,7 +1402,7 @@ pub struct BotRecord {
     pub wake_notice_at_ms: Option<i64>,
 }
 
-/// Memory M016: per-bot quotas and retention. A missing row means these
+/// Per-bot quotas and retention. A missing row means these
 /// bounded defaults, so a bot created before schema 48 needs no backfill.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BotMemoryPolicyRecord {
@@ -1456,7 +1456,7 @@ fn default_owner_context_enabled() -> bool {
 pub struct BotMemoryState {
     pub continuity: Option<String>,
     pub continuity_version: i64,
-    /// Bots M012: the note the current one replaced, with the instant it was
+    /// The note the current one replaced, with the instant it was
     /// written. `None` until the second accepted write.
     pub previous_continuity: Option<String>,
     pub previous_continuity_at_ms: Option<i64>,
@@ -1559,7 +1559,7 @@ pub struct BotBudget {
     pub budget_paused: bool,
 }
 
-/// Where a charge's token counters came from. Bots M007: `Provider` means the
+/// Where a charge's token counters came from. `Provider` means the
 /// provider reported at least one counter; `None` means it reported no usage at
 /// all, so the call is recorded with zero tokens and counted as unmetered
 /// rather than vanishing. A `none` charge is never upgraded to tokens.
@@ -1590,8 +1590,8 @@ impl BotUsageSource {
     }
 }
 
-/// Which kind of work a bot ledger charge paid for. Memory M009 adds the
-/// extraction charge, so a provider call made on the bot's behalf is charged
+/// Which kind of work a bot ledger charge paid for. The
+/// extraction charge means a provider call made on the bot's behalf is charged
 /// once to its budget, or recorded as an explicit unmetered call, instead of
 /// sitting silently outside it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1670,7 +1670,7 @@ pub struct BotBudgetPatch {
     pub temp_budget_until_ms: Option<Option<i64>>,
 }
 
-/// Bots M003: one wake as the owner API exposes it. The JSON field names are
+/// One wake as the owner API exposes it. The JSON field names are
 /// part of the wake contract; `attempts` and `lease_token` are scheduler state
 /// and deliberately stay out of the payload.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1683,7 +1683,7 @@ pub struct BotWakeRecord {
     pub scheduled_for_ms: i64,
     pub claimed_at_ms: Option<i64>,
     pub started_at_ms: Option<i64>,
-    /// Bots M009: the newest proof of life from the run that holds the lease.
+    /// The newest proof of life from the run that holds the lease.
     /// The panel measures a running wake from it and the watchdog reclaims a
     /// run whose heartbeat is older than the lease TTL.
     pub heartbeat_at_ms: Option<i64>,
@@ -1692,11 +1692,11 @@ pub struct BotWakeRecord {
     pub error_code: Option<String>,
     pub error_message: Option<String>,
     pub created_at_ms: i64,
-    /// Bots M009: the fencing token the current claim holds. A settle with any
+    /// The fencing token the current claim holds. A settle with any
     /// other token is ignored, and the token is never part of the payload.
     #[serde(skip)]
     pub lease_token: i64,
-    /// Bots M012: one tool call other than `bot_schedule_wake` marked this wake
+    /// One tool call other than `bot_schedule_wake` marked this wake
     /// productive. The wake brief's outcomes section reads it, and the pacing
     /// backoff already used it to decide whether a wake did any work.
     #[serde(default)]
@@ -1707,7 +1707,7 @@ pub struct BotWakeRecord {
     pub attempt: i64,
 }
 
-/// Bots M009: the outcome of a fenced settle. `stale` is true only when the
+/// The outcome of a fenced settle. `stale` is true only when the
 /// row belongs to a different claim, so an idempotent replay is not mistaken
 /// for a stale owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1728,7 +1728,7 @@ pub struct BotModelBinding {
     pub model_id: String,
 }
 
-/// Bots M011: one deterministic check owned by a bot.
+/// One deterministic check owned by a bot.
 ///
 /// The check makes no model call. `script_path` is workspace-relative and is
 /// always `checks/<id>.sh`; the store refuses any other value. `next_run_at_ms`
@@ -1872,7 +1872,7 @@ pub struct BotCheckWorkspace {
 
 /// One day of charged usage. This is exactly the payload the usage route
 /// returns, newest first. `unmetered_calls` counts the charged calls whose
-/// provider reported no usage (Bots M007); they charge zero tokens.
+/// provider reported no usage; they charge zero tokens.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BotUsageDay {
     pub day: String,
@@ -1884,7 +1884,7 @@ pub struct BotUsageDay {
     pub unmetered_calls: i64,
 }
 
-/// One bot's memory-work charges for a local day. Memory M009: extraction is
+/// One bot's memory-work charges for a local day. Extraction is
 /// charged to the bot's own ledger under `work_source='extraction'`, so the
 /// budget can show what memory work cost without a second aggregate table.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1953,7 +1953,7 @@ pub const DEFAULT_PROJECT_COLOR: &str = "slate";
 /// explicit choice so a fresh project never silently loses global context.
 pub const DEFAULT_PROJECT_MEMORY_MODE: &str = "inherit_global";
 
-// Bots M001. A bot is an identity around one conversation and one hidden
+// A bot is an identity around one conversation and one hidden
 // project folder; the store owns the lifecycle invariants below, and the HTTP
 // layer maps these exact messages to typed error codes.
 pub const BOT_NAME_INVALID: &str = "Bot name must contain 1 to 60 characters.";
@@ -1973,7 +1973,7 @@ pub const BOT_PAUSE_REASON_INVALID: &str = "Pause reason must be at most 200 cha
 pub const MAX_BOT_NAME_CHARS: usize = 60;
 pub const MAX_BOT_INSTRUCTIONS_BYTES: usize = 8000;
 pub const MAX_BOT_PAUSE_REASON_CHARS: usize = 200;
-/// Bots M002 budget bounds. The route and the store share one message so an
+/// Budget bounds. The route and the store share one message so an
 /// out-of-range value is refused before any SQL runs.
 pub const BOT_BUDGET_INVALID: &str =
     "Bot token budget must be a whole number between 0 and 10,000,000,000.";
@@ -1989,7 +1989,7 @@ pub const MAX_BOT_TOKEN_BUDGET: i64 = 10_000_000_000;
 /// multiply the token budget.
 pub const MAX_NON_RETIRED_BOTS: i64 = 3;
 
-// Bots M003 wakes. The trigger list is the schema CHECK; the state list is the
+// Wakes. The trigger list is the schema CHECK; the state list is the
 // complete lifecycle. A wake is open while it is queued, claimed or running.
 pub const BOT_WAKE_TRIGGERS: [&str; 8] = [
     "timer",
@@ -2020,7 +2020,7 @@ pub const BOT_WAKE_STATE_INVALID: &str = "A wake can only finish with a terminal
 /// exactly once, then fails rather than retrying forever.
 pub const BOT_WAKE_CLAIM_GRACE_MS: i64 = 60 * 1000;
 
-// Bots M011 checks. A check is a deterministic script in the bot's offline
+// Checks. A check is a deterministic script in the bot's offline
 // check workspace. The interval floor is the maintenance cadence, the ceiling
 // one day; the condition and state lists are the schema CHECKs.
 pub const BOT_CHECK_CONDITIONS: [&str; 3] = ["nonzero", "changed", "always"];
@@ -2058,19 +2058,19 @@ pub const BOT_PROGRAM_CALL_RUN_MISMATCH: &str =
     "That program call does not belong to the specified check run.";
 pub const BOT_CHECK_WORKSPACE_INVALID: &str = "That workspace is not a check workspace.";
 
-// Bots M004 memory, context and dreaming. The bot's hidden folder stays its
+// Memory, context and dreaming. The bot's hidden folder stays its
 // memory scope; these bounds only constrain the continuity note and one dream.
 pub const MAX_BOT_CONTINUITY_BYTES: usize = 8192;
 pub const BOT_CONTINUITY_INVALID: &str =
     "The continuity note must be at most 8192 bytes. Shorten it and try again.";
-/// Bots M012: a note this long or longer is guarded against a collapse. A short
+/// A note this long or longer is guarded against a collapse. A short
 /// note may shrink freely, because there is nothing substantial to lose.
 pub const BOT_CONTINUITY_SHRINK_FLOOR_BYTES: usize = 512;
 /// The stable code a refused rewrite returns. The message appends the previous
 /// and proposed byte counts so the owner and the model can see the collapse.
 pub const BOT_CONTINUITY_SHRINK_REFUSED: &str = "continuity_shrink_refused";
 
-// Bots M013 memory proposals. The model may propose; only the owner applies.
+// Memory proposals. The model may propose; only the owner applies.
 pub const MEMORY_PROPOSAL_ACTIONS: [&str; 3] = ["supersede", "merge", "promote"];
 pub const MEMORY_PROPOSAL_STATUSES: [&str; 4] = ["pending", "applied", "rejected", "expired"];
 /// At most this many pending proposals per bot. A dream that proposes more is
@@ -2093,7 +2093,7 @@ pub const BOT_DREAM_BUDGET_EXHAUSTED: &str =
 pub const DEFAULT_BOT_ICON: &str = "egg";
 pub const DEFAULT_BOT_COLOR: &str = "slate";
 
-// Bots M010 identity. The owner sets or clears the wake binding through the bot
+// Identity. The owner sets or clears the wake binding through the bot
 // patch; the pair is never half-set and a model id never becomes an unbounded
 // column value.
 pub const BOT_MODEL_BINDING_INVALID: &str =
@@ -2125,7 +2125,7 @@ pub const MEMORY_STATUSES: [&str; 5] = ["active", "superseded", "quarantined", "
 /// Reasons a row can be archived. Historical rows predate the column and stay
 /// null; pruning would need a third value and a separate plan.
 pub const MEMORY_SUPERSEDED_REASONS: [&str; 2] = ["contradicted", "duplicate"];
-/// Consolidation is intentionally stricter than the M006 write-time band: it
+/// Consolidation is intentionally stricter than the write-time band: it
 /// runs retrospectively and unsupervised, so only obvious paraphrases merge.
 pub const MEMORY_CONSOLIDATION_SIMILARITY: f64 = 0.85;
 pub const MEMORY_MAINTENANCE_MAX_SCAN: usize = 500;
@@ -2175,7 +2175,7 @@ pub struct MemoryItem {
     pub source_label: Option<String>,
     pub source_excerpt: Option<String>,
     /// Evidence attribution for the stored excerpt. Export format 7 carries
-    /// this; formats 1-6 default to `unknown` because a pre-M006 export cannot
+    /// this; formats 1-6 default to `unknown` because an earlier export cannot
     /// prove owner attribution.
     #[serde(default = "unknown_evidence_role")]
     pub evidence_role: String,
@@ -2302,19 +2302,19 @@ pub struct MemoryTimeWindow {
     pub label: Option<String>,
 }
 
-/// Fixed weights for the Memory M005 retrieval score. Every component is
+/// Fixed weights for the retrieval score. Every component is
 /// normalized to `[0, 1]` before weighting, so the weights alone decide how
-/// much each signal can move the total. `evidence_role` was reserved in M005
-/// and is enabled by Memory M006: an owner-attributed item gains a fixed bonus
-/// and every other role gains nothing.
+/// much each signal can move the total. `evidence_role` is reserved for
+/// owner-attributed items, which gain a fixed bonus; every other role gains
+/// nothing.
 ///
 /// `superseded` is deliberately `0.0`. The candidate queries already exclude
 /// superseded rows unless the query is temporal, so a status penalty only ever
-/// applied to the one case where history was explicitly requested. M005 kept
-/// the historical `-80` on a score that had been renormalized to roughly
-/// `0..16`, which sorted every ended item below every active one and made
-/// history unreachable; Memory M007's temporal slice measured `0.000` before
-/// this corrective pass. The component is still recorded for diagnostics.
+/// applied to the one case where history was explicitly requested. The
+/// historical `-80` on a score that had been renormalized to roughly
+/// `0..16` sorted every ended item below every active one and made
+/// history unreachable; the temporal slice measured `0.000` before the fix.
+/// The component is still recorded for diagnostics.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct MemoryWeights {
@@ -2379,7 +2379,7 @@ pub struct MemorySource {
     pub scope: String,
 }
 
-/// Bots M015: the read-only owner-context channel of a bot's memory block.
+/// The read-only owner-context channel of a bot's memory block.
 /// It is recorded separately from the bot's own items so the disclosure and
 /// the inspector can describe each channel without a second retrieval.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -2413,7 +2413,7 @@ pub struct MemorySnapshot {
     #[serde(default)]
     pub scores: Vec<f64>,
     /// The weight table used for this ranking. Recorded in every snapshot so a
-    /// later milestone can enable `evidence_role` without rewriting history.
+    /// later build can enable `evidence_role` without rewriting history.
     #[serde(default)]
     pub weights: MemoryWeights,
     /// Diagnostic score inputs aligned one-to-one with `items`. Summary sources
@@ -2428,13 +2428,13 @@ pub struct MemorySnapshot {
     pub conversation_summary_version: Option<i64>,
     #[serde(default)]
     pub project_summary_version: Option<i64>,
-    /// Bots M015: the owner-context channel, when one was composed.
+    /// The owner-context channel, when one was composed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_context: Option<OwnerContextSnapshot>,
-    /// Bots M015: bytes of the bot's own channel, excluding owner context.
+    /// Bytes of the bot's own channel, excluding owner context.
     #[serde(default)]
     pub own_memory_bytes: usize,
-    /// Memory M018: the resolved harness snapshot; absent on older runs.
+    /// The resolved harness snapshot; absent on older runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2449,7 +2449,7 @@ pub struct MemorySnapshot {
     pub paused: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// Bots M022: whether any composed section was cut by a cap. `None` on
+    /// Whether any composed section was cut by a cap. `None` on
     /// runs recorded before the field existed, so a health comparison never
     /// treats an unknown cut as a clean one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2544,7 +2544,7 @@ pub struct ProjectSummaryRecord {
     pub rejected_updates: i64,
 }
 
-/// Bots M020: which writer is installing a conversation summary. The
+/// Which writer is installing a conversation summary. The
 /// compaction owns the row's text and its boundary; the extraction may only
 /// seed a row the compaction has not claimed.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2567,7 +2567,7 @@ pub enum SummaryUpdate<T> {
     /// The replacement dropped known distinctive tokens; nothing but the
     /// rejection counter changed.
     Rejected { tokens: Vec<String> },
-    /// Bots M021: the row already belongs to the compaction, so the write was
+    /// The row already belongs to the compaction, so the write was
     /// skipped and nothing changed.
     Claimed,
 }
@@ -2943,7 +2943,7 @@ pub struct AppendResult {
     pub run: RunRecord,
 }
 
-/// Integration M015: one observed MCP tool's pinned metadata and approval
+/// One observed MCP tool's pinned metadata and approval
 /// state. The row is the whole allowlist: a server's tools are advertised only
 /// from rows where [`Self::allowed`] is true.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2979,11 +2979,11 @@ impl McpToolMetadataRow {
 /// The state one database file needs, shared by every clone of its `Store`.
 struct StoreInner {
     path: PathBuf,
-    /// H007: a bounded set of connections opened once and reused. The pool is
+    /// A bounded set of connections opened once and reused. The pool is
     /// built only after `initialize` has migrated the file.
     pool: pool::ConnectionPool,
     coding_workspace_quota: Mutex<Option<i64>>,
-    /// H006: the process-wide metric registry. A clone shares the window, so
+    /// The process-wide metric registry. A clone shares the window, so
     /// every operation on one account records into the same counters.
     metrics: &'static eggui_core::metrics::Metrics,
 }
@@ -3027,7 +3027,7 @@ impl Store {
                 .map_err(|_| StoreError("Store initialization task failed.".into()))??;
             set_private_file(&path)
                 .map_err(|_| StoreError("Cannot secure conversation database.".into()))?;
-            // H007: the pool is built after the migration above, so no pooled
+            // The pool is built after the migration above, so no pooled
             // connection can observe a half-built schema.
             pool::ConnectionPool::open(&path, pool::configured_pool_size())?
         };
@@ -3040,7 +3040,7 @@ impl Store {
             }),
         };
         store.recover_incomplete_runs().await?;
-        // Bots M011: a check run row outlives a crash, so startup turns every
+        // A check run row outlives a crash, so startup turns every
         // unfinished row into one failed/interrupted result. The update is
         // idempotent, and the check's next due time was already advanced at
         // claim time, so a restart neither duplicates nor loses a run.
@@ -3052,7 +3052,7 @@ impl Store {
         &self.inner.path
     }
 
-    /// H007: how many connections this store holds open. `doctor` uses it in
+    /// How many connections this store holds open. `doctor` uses it in
     /// the descriptor footprint, and a test uses it to prove reuse.
     pub fn pool_size(&self) -> usize {
         self.inner.pool.size()
@@ -3134,7 +3134,7 @@ impl Store {
     }
 
     pub async fn integrity_check(&self) -> Result<bool, StoreError> {
-        // H007: a whole-database verification needs sole ownership, so it
+        // A whole-database verification needs sole ownership, so it
         // drains the pool rather than reading beside a live connection.
         self.call_exclusive(|connection| {
             let result: String =
@@ -3169,7 +3169,7 @@ impl Store {
         .await
     }
 
-    /// Coding M001: the workspace feature switch. On by default; the runtime
+    /// The workspace feature switch. On by default; the runtime
     /// itself is reported separately by the server because it is files, not a
     /// database row. No schema change is involved.
     pub async fn coding_enabled(&self) -> Result<bool, StoreError> {
@@ -3197,7 +3197,7 @@ impl Store {
         .await
     }
 
-    // Integration M014: the browser master switch and its two launch choices.
+    // The browser master switch and its two launch choices.
     // All three default off, so an upgrade never starts a browser process and
     // the nine tools stay absent from every provider request until the owner
     // turns them on. The dedicated profile lives under the data directory; no
@@ -3238,7 +3238,7 @@ impl Store {
             .await
     }
 
-    // Coding M002 workspace settings. Defaults are deliberately conservative:
+    // Workspace settings. Defaults are deliberately conservative:
     // the TTL never prunes, the idle stop is 15 minutes, and the running limit
     // is two helpers. The accessors clamp as a backstop; `patch_settings`
     // owns the range, step and message contract.
@@ -3324,7 +3324,7 @@ impl Store {
             .await
     }
 
-    // Coding M003 CodeGG settings. The server owns the ranges and messages;
+    // CodeGG settings. The server owns the ranges and messages;
     // the accessors clamp so an old or hand-edited row cannot disable a bound.
     pub async fn coding_model(&self) -> Result<String, StoreError> {
         Ok(self
@@ -3439,7 +3439,7 @@ impl Store {
             .await
     }
 
-    // Coding M002 workspace rows. The server allocates the ID and both host
+    // Workspace rows. The server allocates the ID and both host
     // paths; nothing here returns or formats a path for a response.
 
     /// Create an owner coding workspace (`kind='coding'`). Existing callers
@@ -3620,7 +3620,7 @@ impl Store {
     }
 
     /// Bind a workspace to the CodeGG ACP session it last used, together with
-    /// the model and agent that session was prompted with. Coding M003 stores
+    /// the model and agent that session was prompted with. It stores
     /// no prompt text and no credential here.
     pub async fn set_coding_session(
         &self,
@@ -3761,7 +3761,7 @@ impl Store {
     }
 
     // ---------------------------------------------------------------
-    // Coding M004 artifacts
+    // Artifacts
     // ---------------------------------------------------------------
 
     /// Insert one captured artifact, idempotently. The partial unique index on
@@ -4078,7 +4078,7 @@ impl Store {
             .await
     }
 
-    /// Explicit deep-research wall clock in seconds (M008). Default 1,200;
+    /// Explicit deep-research wall clock in seconds. Default 1,200;
     /// the API validates 600–3,600 and this accessor clamps as a backstop.
     pub async fn deep_research_deadline_seconds(&self) -> Result<u64, StoreError> {
         Ok(self
@@ -4174,7 +4174,7 @@ impl Store {
             .await
     }
 
-    // Scheduled tasks M001 settings. Defaults keep the feature on, model
+    // Settings. Defaults keep the feature on, model
     // creation on, notifications on, and the timezone unset until the owner or
     // the first-boot prompt chooses one.
     pub async fn scheduled_tasks_enabled(&self) -> Result<bool, StoreError> {
@@ -4214,7 +4214,7 @@ impl Store {
             .await
     }
 
-    // Attachments M004: the read-only file tools are a per-workspace setting.
+    // The read-only file tools are a per-workspace setting.
     // Default on; when off, inline grounding remains the only attachment path.
     pub async fn attachment_tools_enabled(&self) -> Result<bool, StoreError> {
         self.setting_flag("attachment_tools_enabled", true).await
@@ -5218,7 +5218,7 @@ impl Store {
         .map(|(scores, _)| scores)
     }
 
-    /// M013/M015 agent context retrieval: the persistent agent's own folder
+    /// Agent context retrieval: the persistent agent's own folder
     /// is ranked against goal, acceptance and recent terms even when a matching
     /// row would be skipped as unused by ordinary prompt retrieval. Episodes
     /// and summary nodes are appended by the agent context builder.
@@ -5245,7 +5245,7 @@ impl Store {
         .map(|(scores, _)| scores)
     }
 
-    /// M018 retrieval entry point. The old entry point above keeps the same
+    /// Retrieval entry point. The old entry point above keeps the same
     /// defaults, while bot composition can supply its resolved, bounded overlay.
     #[allow(clippy::too_many_arguments)]
     pub async fn retrieve_memories_with_harness(
@@ -5350,7 +5350,7 @@ impl Store {
         .await
     }
 
-    /// Shared retrieval pipeline with an explicit M013 unused-eligibility
+    /// Shared retrieval pipeline with an explicit unused-eligibility
     /// switch: ordinary prompt retrieval keeps the filter, while agent goal
     /// context opts out so an older matching row still competes.
     #[allow(clippy::too_many_arguments)]
@@ -5556,12 +5556,12 @@ impl Store {
     }
 
     /// The set of existing memories shown to the extraction model so it can name
-    /// a `supersedes` id. Memory M006 replaces the old "eight most important
+    /// a `supersedes` id. It replaces the old "eight most important
     /// items" window with a deterministic union, capped at 16:
     ///
-    /// 1. up to 12 items nearest the conversation tail by retrieval rank;
-    /// 2. up to 4 pinned or profile items from the same scope;
-    /// 3. up to 8 most recently updated active items.
+    /// 1. Up to 12 items nearest the conversation tail by retrieval rank;
+    /// 2. Up to 4 pinned or profile items from the same scope;
+    /// 3. Up to 8 most recently updated active items.
     ///
     /// Items are deduplicated by id in that stable order and truncated to 16.
     /// Superseded items are excluded because superseding an already-superseded
@@ -6046,7 +6046,7 @@ impl Store {
     }
 
     // ---------------------------------------------------------------------
-    // Bots M001
+    // Bots
     // ---------------------------------------------------------------------
 
     /// Active first, then paused, then retired; oldest first inside a group.
@@ -6064,7 +6064,7 @@ impl Store {
         .await
     }
 
-    /// Memory M016: the per-bot quota and retention policy. A missing row is
+    /// The per-bot quota and retention policy. A missing row is
     /// the bounded default, never an error.
     pub async fn bot_memory_policy(
         &self,
@@ -6096,7 +6096,7 @@ impl Store {
         .await
     }
 
-    /// Memory M016: upsert the bounded policy row. The schema CHECKs enforce
+    /// Upsert the bounded policy row. The schema CHECKs enforce
     /// positive quotas and `cold >= warm`; the route validates before calling.
     pub async fn set_bot_memory_policy(
         &self,
@@ -6281,7 +6281,7 @@ impl Store {
     /// layer maps JSON `null` to `Some(None)` so a nullable field can be
     /// cleared; an empty string clears it too.
     ///
-    /// Bots M010: `binding` uses the same triple state for the explicit model
+    /// `binding` uses the same triple state for the explicit model
     /// pair. `Some(None)` clears both columns together, so a half binding can
     /// never be written; `Some(Some(pair))` replaces both.
     ///
@@ -6677,7 +6677,7 @@ impl Store {
     /// onboarding flag and the profile memory are one transaction, and the run
     /// conversation must be the bot's own conversation.
     ///
-    /// Bots M010: exactly one profile note stays live. A rename supersedes the
+    /// Exactly one profile note stays live. A rename supersedes the
     /// previous `Bot name` note with `valid_to_ms` and `superseded_by` before
     /// the new note is inserted; the old row is history and is never deleted or
     /// rewritten.
@@ -6692,7 +6692,7 @@ impl Store {
         self.call(move |connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            // Bots M010: the superseded note names the new memory id before that
+            // The superseded note names the new memory id before that
             // row exists. Deferring the foreign-key check to commit keeps the
             // "supersede, then insert" order without a half-written link.
             transaction.execute_batch("PRAGMA defer_foreign_keys=ON")?;
@@ -6751,7 +6751,7 @@ impl Store {
             validate_new_memory(&memory)?;
             let entities = normalize_memory_entities(&memory.entities)?;
             let memory_id = Uuid::new_v4().to_string();
-            // Bots M010: supersede every live profile note before inserting the
+            // Supersede every live profile note before inserting the
             // new one, inside the same transaction. The invariant is "at most
             // one live note", so a folder that accumulated notes before this
             // fix converges on the next rename. Old rows keep their content and
@@ -6799,7 +6799,7 @@ impl Store {
     }
 
     // ---------------------------------------------------------------------
-    // Bots M002: token budget, usage ledger and pause flags
+    // Token budget, usage ledger and pause flags
     // ---------------------------------------------------------------------
 
     /// The allowance and charged usage for one local day, computed from the
@@ -7216,7 +7216,7 @@ impl Store {
     /// owner and a wake can tell notes apart and a bad rewrite always has a
     /// rollback point.
     ///
-    /// Bots M012: a note of at least [`BOT_CONTINUITY_SHRINK_FLOOR_BYTES`] may
+    /// A note of at least [`BOT_CONTINUITY_SHRINK_FLOOR_BYTES`] may
     /// not be replaced by one smaller than half its size unless `allow_shrink`
     /// is set. A refused write changes neither text and increments
     /// `continuity_refusals`; the error carries both sizes.
@@ -7751,7 +7751,7 @@ impl Store {
         .await
     }
 
-    /// Bots M009: completed wakes whose outcome landed after `since_ms`. This
+    /// Completed wakes whose outcome landed after `since_ms`. This
     /// is the third dream trigger: twelve completed wakes since the last dream
     /// make the next pass due. A completed dream moves `last_dream_at_ms` to
     /// its own finish instant, so it never counts itself.
@@ -7883,7 +7883,7 @@ impl Store {
     }
 
     // ---------------------------------------------------------------------
-    // Bots M003: wakes, the model binding and the one-open-wake invariant
+    // Wakes, the model binding and the one-open-wake invariant
     // ---------------------------------------------------------------------
 
     /// Enqueue one trigger for a bot. Coalescing is the normal path: any later
@@ -7983,7 +7983,7 @@ impl Store {
                     },
                 )
                 .optional()?;
-            // Bots M004: a dream request is the one trigger that may replace an
+            // A dream request is the one trigger that may replace an
             // open wake's trigger. Coalescing it into a timer wake while
             // keeping `timer` would silently drop the dream brief and its
             // completion semantics; the reason still merges, so nothing is lost.
@@ -8282,7 +8282,7 @@ impl Store {
         .await
     }
 
-    /// Bots M012: the distinct tool labels each run recorded, in first-seen
+    /// The distinct tool labels each run recorded, in first-seen
     /// order, at most three per run. The wake brief's outcomes section renders
     /// them; a run with no `tool_activity` event is absent from the map.
     ///
@@ -8475,7 +8475,7 @@ impl Store {
             ));
         }
         self.call(move |connection| {
-            // Bots M015: a valid binding is the documented resume path for a
+            // A valid binding is the documented resume path for a
             // paused dream. Reset the failure episode only when the binding
             // actually changes, so an unrelated re-send cannot erase it.
             let updated = connection.execute(
@@ -8778,7 +8778,7 @@ impl Store {
         .await
     }
 
-    /// Bots M009: running wakes whose lease has expired. A wake is expired when
+    /// Running wakes whose lease has expired. A wake is expired when
     /// its newest heartbeat is older than the lease TTL, or when its start is
     /// older than the hard maximum runtime. A row that never recorded a
     /// heartbeat falls back to its start (or claim) so an upgrade cannot strand
@@ -8808,7 +8808,7 @@ impl Store {
         .await
     }
 
-    /// Bots M009: extend the lease of the run that holds it. Fenced by the
+    /// Extend the lease of the run that holds it. Fenced by the
     /// token, so a superseded owner cannot keep a wake alive; `false` means the
     /// lease is no longer current and the caller should stop heartbeating.
     pub async fn heartbeat_bot_wake(
@@ -8866,7 +8866,7 @@ impl Store {
 
     /// Settle a claimed or running wake with exactly one terminal outcome.
     ///
-    /// Bots M009: the settle is fenced by the lease token the claim holds. A
+    /// The settle is fenced by the lease token the claim holds. A
     /// finish with any other token changes nothing and reports `stale`; an
     /// idempotent replay of the current token reports `applied = false` but is
     /// not stale. A completed dream moves `last_dream_at_ms` in the same
@@ -8938,7 +8938,7 @@ impl Store {
                         params![wake_id, now],
                     )?;
                 } else if matches!(state.as_str(), "failed" | "cancelled") {
-                    // Bots M015: the dream path retains its independent backoff
+                    // The dream path retains its independent backoff
                     // and notice fence. Ordinary wake retries are settled below.
                     transaction.execute(
                         "UPDATE bots SET
@@ -9070,7 +9070,7 @@ impl Store {
     }
 
     // ---------------------------------------------------------------------
-    // Bots M011 checks
+    // Checks
     // ---------------------------------------------------------------------
 
     /// Create one check. The name is unique per bot and the script path must
@@ -9925,7 +9925,7 @@ impl Store {
         .await
     }
 
-    /// Bots M021: the seed write of the extraction worker. It installs text
+    /// The seed write of the extraction worker. It installs text
     /// only on a row that no compaction has claimed — a row with no watermark —
     /// and it never creates, moves or lowers a watermark. A write to a claimed
     /// row is refused with `SummaryUpdate::Claimed`, so the compaction's
@@ -9954,7 +9954,7 @@ impl Store {
         .await
     }
 
-    /// Bots M016 / M020: install a summary and archive the prefix it covers in
+    /// Install a summary and archive the prefix it covers in
     /// the same transaction. A drift refusal writes neither, so the watermark
     /// and the archived prefix can never disagree.
     ///
@@ -10018,7 +10018,7 @@ impl Store {
         .await
     }
 
-    /// Bots M016: mark every stored message from the branch root through
+    /// Mark every stored message from the branch root through
     /// `through_message_id` as archived. The prefix is walked backwards from
     /// the watermark, so exactly the covered ancestor chain closes and a later
     /// message is never touched. No row is deleted or rewritten.
@@ -10053,7 +10053,7 @@ impl Store {
         Ok(archived)
     }
 
-    /// Bots M016: archive a prefix without touching the summary. It has no
+    /// Archive a prefix without touching the summary. It has no
     /// production caller: the compaction installs the summary and archives in
     /// one transaction, and the repair closes the prefix and moves the
     /// watermark in one transaction. This call exists for tests that need an
@@ -10080,7 +10080,7 @@ impl Store {
         .await
     }
 
-    /// Bots M020: branches whose installed watermark claims messages that are
+    /// Branches whose installed watermark claims messages that are
     /// not archived. The maintenance pass closes these prefixes; the query is
     /// bounded, so the pass never loads every transcript to decide.
     pub async fn branches_needing_prefix_close(
@@ -10106,7 +10106,7 @@ impl Store {
         .await
     }
 
-    /// Bots M020: realign the boundary with the archived prefix.
+    /// Realign the boundary with the archived prefix.
     ///
     /// `archive_through` is the last message of the prefix to archive, and
     /// `watermark` is the end of the archived prefix the row may claim. When
@@ -10180,7 +10180,7 @@ impl Store {
         .await
     }
 
-    /// Bots M015: the deterministic background branch of a bot conversation.
+    /// The deterministic background branch of a bot conversation.
     /// `INSERT OR IGNORE` makes it idempotent across maintenance passes, so two
     /// passes can never create two backgrounds.
     pub async fn ensure_background_branch(
@@ -10279,7 +10279,7 @@ impl Store {
         .await
     }
 
-    /// Bots M016 / Chat M010: branches whose live tail crossed the compaction
+    /// Branches whose live tail crossed the compaction
     /// thresholds. The query is bounded to candidates, so the maintenance pass
     /// never loads every transcript to decide.
     pub async fn branches_needing_compaction(
@@ -10306,7 +10306,7 @@ impl Store {
         .await
     }
 
-    /// Bots M015: record what the run actually sent, before tools. A failed
+    /// Record what the run actually sent, before tools. A failed
     /// oversized run keeps its number, which is the evidence the owner needs.
     pub async fn set_run_context_bytes(
         &self,
@@ -10323,7 +10323,7 @@ impl Store {
         .await
     }
 
-    /// Bots M016: the archived transcript of a branch, oldest first. It is a
+    /// The archived transcript of a branch, oldest first. It is a
     /// separate read from the live branch, so a caller cannot confuse the two.
     pub async fn archived_branch_messages(
         &self,
@@ -10655,7 +10655,7 @@ impl Store {
         .await
     }
 
-    /// Tools M001: every stored per-tool override as `catalog id -> enabled`.
+    /// Every stored per-tool override as `catalog id -> enabled`.
     /// Rows that do not have the `tool.<id>.enabled` shape, or that carry a
     /// value other than `1`/`0`, are ignored so the catalog default applies.
     pub async fn tool_settings(&self) -> Result<BTreeMap<String, bool>, StoreError> {
@@ -10725,7 +10725,7 @@ impl Store {
     }
 
     // -----------------------------------------------------------------
-    // Integration M015: MCP tool metadata, consent and the kill switch.
+    // MCP tool metadata, consent and the kill switch.
     //
     // Definitions and secrets live in `mcp.toml`; these rows are the observed
     // metadata and the owner's approval. The table is local approval state, not
@@ -12379,7 +12379,7 @@ impl Store {
 
     /// Load history for an explicit branch. Generation uses the branch captured
     /// by the run, even if the user switches the visible branch mid-stream.
-    /// Bots M016: the default is the live branch; an archived prefix is only
+    /// The default is the live branch; an archived prefix is only
     /// reachable through `get_conversation_branch_all`.
     pub async fn get_conversation_branch(
         &self,
@@ -12688,7 +12688,7 @@ impl Store {
         self.call(move |connection| {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let (role,parent_id,source_branch,archived_at_ms): (String,Option<String>,String,Option<i64>) = transaction.query_row("SELECT role,parent_id,branch_id,archived_at_ms FROM messages WHERE id=?1 AND conversation_id=?2", params![message_id,conversation_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional()?.ok_or_else(|| StoreError("Message was not found.".into()))?;
-            // Bots M016: editing a closed message would resurrect its content as
+            // Editing a closed message would resurrect its content as
             // a live message. The archive is read-only; continue from the tail.
             if archived_at_ms.is_some() {
                 return Err(StoreError("This message is in the summarized prefix and cannot be edited. Open the archived transcript to read it, or continue from the newest turn.".into()));
@@ -12845,7 +12845,7 @@ impl Store {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let (conversation_id,source_branch,parent_id,role,archived_at_ms): (String,String,Option<String>,String,Option<i64>) = transaction.query_row("SELECT conversation_id,branch_id,parent_id,role,archived_at_ms FROM messages WHERE id=?1", [&message_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?))).optional()?.ok_or_else(|| StoreError("Message was not found.".into()))?;
             if role != "assistant" { return Err(StoreError("Only assistant messages can be regenerated.".into())); }
-            // Bots M016: regenerating a closed message would resurrect it live.
+            // Regenerating a closed message would resurrect it live.
             if archived_at_ms.is_some() {
                 return Err(StoreError("This message is in the summarized prefix and cannot be regenerated. Continue from the newest turn instead.".into()));
             }
@@ -12969,7 +12969,7 @@ impl Store {
 
     /// Count the content attachment rows that name one SHA-256.
     ///
-    /// H020: content addressing stores identical bytes once per account, so
+    /// Content addressing stores identical bytes once per account, so
     /// a bucket object may be shared by several attachment rows. The
     /// authoritative count comes from the content database, never from the
     /// control catalogue.
@@ -13535,7 +13535,7 @@ impl Store {
 
     /// Delete unreferenced old attachment rows and return their metadata.
     ///
-    /// H020: callers that own bucket objects need the SHA after the row is
+    /// Callers that own bucket objects need the SHA after the row is
     /// gone; returning the metadata keeps the object cleanup keyed by hash.
     pub async fn prune_unreferenced_attachments_returning_meta(
         &self,
@@ -13589,7 +13589,7 @@ impl Store {
 
     /// Delete specific unreferenced attachment rows and return their metadata.
     ///
-    /// H020: a bucket-backed caller removes the object by SHA after the
+    /// A bucket-backed caller removes the object by SHA after the
     /// content row is gone, so the metadata is captured in the same
     /// transaction that checks references and deletes the row.
     pub async fn delete_unreferenced_attachments_returning_meta(
@@ -13658,7 +13658,7 @@ impl Store {
     /// Delete one unreferenced attachment row and return the metadata that
     /// described it, in the same transaction.
     ///
-    /// H020: the delete path for bucket objects needs the SHA and id before
+    /// The delete path for bucket objects needs the SHA and id before
     /// the content row is gone. Checking references and removing the row
     /// atomically keeps the refusal rule intact: when a message, Library row
     /// or page still names the attachment, the row and its bytes stay.
@@ -14588,7 +14588,7 @@ fn page_descendants(connection: &Connection, id: &str) -> Result<Vec<(String, i6
 
 impl Store {
     // ---------------------------------------------------------------
-    // Space Pages M001
+    // Space Pages
     // ---------------------------------------------------------------
 
     pub async fn list_page_watches(&self, page_id: String) -> Result<Vec<PageWatch>, StoreError> {
@@ -16019,7 +16019,7 @@ impl Store {
         .await
     }
     // ---------------------------------------------------------------
-    // Library M001
+    // Library
     // ---------------------------------------------------------------
 
     /// Save one attachment to Library, idempotently. A client cannot choose
@@ -16627,7 +16627,7 @@ impl Store {
         self.begin_run_with_thinking_level(request, None).await
     }
 
-    /// Provider M004: the ordinary chat path records the canonical thinking
+    /// The ordinary chat path records the canonical thinking
     /// level it sent. Every other caller keeps `begin_run`, which stores NULL
     /// and therefore means "the request omitted `reasoning_effort`".
     pub async fn begin_run_with_thinking_level(
@@ -16638,7 +16638,7 @@ impl Store {
         self.begin_run_inner(request, thinking_level, None).await
     }
 
-    /// Bots M015: start a run whose user message and reply live on a background
+    /// Start a run whose user message and reply live on a background
     /// branch instead of the conversation's selected branch. Wake and dream
     /// turns use it so the owner's window never sees a server-authored brief.
     /// The branch must already belong to the conversation.
@@ -16674,7 +16674,7 @@ impl Store {
         self.call(move |connection| {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let default_branch: String = transaction.query_row("SELECT selected_branch_id FROM conversations WHERE id=?1", [&request.conversation_id], |row| row.get(0))?;
-            // Bots M015: a wake or dream writes to its background branch; the
+            // A wake or dream writes to its background branch; the
             // owner's selected branch is never touched by it.
             let branch_id = match target_branch.as_deref() {
                 Some(branch_id) => {
@@ -17060,7 +17060,7 @@ impl Store {
     }
 
     pub async fn get_run(&self, id: String) -> Result<Option<RunRecord>, StoreError> {
-        // H006: replay and the drain loop read a run far more often than they
+        // Replay and the drain loop read a run far more often than they
         // write one, so this read carries its own metric label.
         self.call_op(StoreOp::RunRead, move |connection| {
             load_run(connection, &id)
@@ -17209,7 +17209,7 @@ impl Store {
     }
 
     // ---------------------------------------------------------------------
-    // Scheduled tasks M001
+    // Scheduled tasks
     // ---------------------------------------------------------------------
 
     /// Create a task. One transaction enforces the ten-active-task cap and the
@@ -17521,7 +17521,7 @@ impl Store {
         .await
     }
 
-    /// H009: the earliest instant at which this account has scheduled work.
+    /// The earliest instant at which this account has scheduled work.
     ///
     /// It is the account's next task occurrence or its next bot wake, whichever
     /// is sooner, and it is what the tasks loop writes into the control plane's
@@ -17922,7 +17922,7 @@ impl Store {
         .await
     }
 
-    /// Coding M003: extend the watchdog for one running task run. The deadline
+    /// Extend the watchdog for one running task run. The deadline
     /// is absolute (`now + 30 minutes` at the first coding call); a run that
     /// never calls coding keeps a NULL deadline and the ten-minute watchdog.
     /// A run that already settled is left alone rather than resurrected.
@@ -17942,7 +17942,7 @@ impl Store {
         .await
     }
 
-    /// Coding M003/M004: append a visible `coding_result` or `coding_artifact`
+    /// Append a visible `coding_result` or `coding_artifact`
     /// part to the assistant message the run just committed. The part is
     /// derived from the coding turn, bounded, and carries no host path,
     /// artifact path or credential. Returns `false` when the run has no
@@ -17986,7 +17986,7 @@ impl Store {
             };
             // One card per completed coding call and one card per captured
             // artifact; a repeated flush is a no-op. The artifact identity is
-            // its row id; the result identity is the M003 signature.
+            // its row id; the result identity is its signature.
             if !push_unique_part(&mut parts, part) {
                 commit_timed(transaction)?;
                 return Ok(false);
@@ -18002,7 +18002,7 @@ impl Store {
         .await
     }
 
-    /// Attachments M005: append one `document` part to the assistant message
+    /// Append one `document` part to the assistant message
     /// its run is streaming into. The identity is the attachment id, so a
     /// repeated flush is a no-op. This is the same message-part column the
     /// coding cards use; there is no new table or column.
@@ -18057,7 +18057,7 @@ impl Store {
         .await
     }
 
-    /// Coding M003: drop the extension when the run finishes, is cancelled or
+    /// Drop the extension when the run finishes, is cancelled or
     /// fails, so a later run never inherits a stale deadline.
     pub async fn clear_run_coding_deadline(&self, task_run_id: String) -> Result<(), StoreError> {
         self.call(move |connection| {
@@ -18367,7 +18367,7 @@ impl Store {
         let inner = self.inner.clone();
         task::spawn_blocking(move || {
             let started = std::time::Instant::now();
-            // H007: a pooled connection, not a fresh one per operation. The
+            // A pooled connection, not a fresh one per operation. The
             // pool replaces a handle that can no longer read the schema.
             let outcome = inner.pool.with(operation);
             inner.metrics.store_ops_total.inc(op);
@@ -19169,7 +19169,7 @@ fn strip_widget_fences(text: &str) -> String {
 /// Commit one write transaction and record how long it took.
 ///
 /// `synchronous=FULL` makes the commit the fsync point, so this histogram is
-/// the durability cost of a single write. H008 uses it to show that fewer
+/// the durability cost of a single write. Fewer
 /// events per answer means fewer fsyncs, not a weaker guarantee.
 fn commit_timed(transaction: Transaction<'_>) -> Result<(), rusqlite::Error> {
     let started = Instant::now();
@@ -20054,7 +20054,7 @@ fn commit_assistant_message(
     }
     if let Some((part, snapshot)) = memory_part {
         parts.push(part);
-        // Memory M009: `use_count` counts citations when the final text cites
+        // `use_count` counts citations when the final text cites
         // `[mem:n]`, and falls back to the legacy "every injected item" when it
         // cites nothing. `last_used_at_ms` records exposure either way.
         let cited = cited_memory_item_ids(content, &snapshot);
@@ -20082,14 +20082,14 @@ fn commit_assistant_message(
             "source_count": paper.source_count,
             "verification": paper.verification,
         });
-        // M008 audit counters are optional; old parts and old exports stay valid.
+        // Audit counters are optional; old parts and old exports stay valid.
         if let Some(audit) = &paper.audit
             && let Ok(value) = serde_json::to_value(audit)
             && let Some(object) = part.as_object_mut()
         {
             object.insert("audit".to_string(), value);
         }
-        // M012 export formats are optional; the primary fields still describe
+        // Export formats are optional; the primary fields still describe
         // the PDF, and old-shaped parts remain identical.
         if !paper.exports.is_empty()
             && let Ok(value) = serde_json::to_value(&paper.exports)
@@ -20865,7 +20865,7 @@ fn apply_conversation_summary_tx(
         )
         .optional()?;
     if let Some(existing) = existing {
-        // Bots M021: a row with a watermark belongs to the compaction. The
+        // A row with a watermark belongs to the compaction. The
         // seed may not replace it, so the compaction's commitment handoff
         // survives an extraction.
         if writer == SummaryWriter::Seed && existing.through_message_id.is_some() {
@@ -20892,7 +20892,7 @@ fn apply_conversation_summary_tx(
             return Ok(SummaryUpdate::Rejected { tokens: dropped });
         }
         let now = now_ms();
-        // Bots M020: the compaction moves the boundary it archives and rotates
+        // The compaction moves the boundary it archives and rotates
         // the current text into the history slot. The seed installs text on
         // an unclaimed row only: it never touches the watermark and it never
         // writes the compaction's history slot.
@@ -20918,7 +20918,7 @@ fn apply_conversation_summary_tx(
         }
     } else {
         let now = now_ms();
-        // Bots M020: only the archiving writer may claim the boundary, so a
+        // Only the archiving writer may claim the boundary, so a
         // seed installs the row without a watermark.
         let watermark = match writer {
             SummaryWriter::Compaction => through_message_id.map(str::to_owned),
@@ -20929,7 +20929,7 @@ fn apply_conversation_summary_tx(
             params![conversation_id, branch_id, watermark, summary, now],
         )?;
     }
-    // Bots M016: the closed prefix commits with the summary. A refusal above
+    // The closed prefix commits with the summary. A refusal above
     // returned before this point, so a rejected summary never closes a prefix.
     if writer == SummaryWriter::Compaction
         && let Some(through) = through_message_id
@@ -21690,7 +21690,7 @@ fn consolidation_groups(candidates: &[ConsolidationCandidate]) -> Vec<Vec<usize>
 }
 
 /// A retrieved candidate before scoring. `bm25` is the raw FTS5 rank (smaller,
-/// i.e. more negative, is better); `None` means the candidate came from the
+/// i.e. More negative, is better); `None` means the candidate came from the
 /// pinned/profile collector and the query did not match it.
 struct MemoryRetrievalCandidate {
     item: MemoryItem,
@@ -22154,7 +22154,7 @@ fn collect_memory_candidates_v5(
     Ok(candidates)
 }
 
-/// M012 requires relevance to be independent of the candidate set. FTS5's
+/// Relevance must be independent of the candidate set. FTS5's
 /// `bm25()` mixes corpus-wide document frequency and average length into
 /// every row, so adding one strong memory would change every other row's
 /// score. Score each indexed field locally with the same field weights and
@@ -22301,7 +22301,7 @@ fn rebuild_memory_fts(connection: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Memory M028: both memory indexes are derived from canonical rows and are
+/// Both memory indexes are derived from canonical rows and are
 /// rebuilt together after an import or from the owner's rebuild action.
 fn rebuild_memory_indexes(connection: &Connection) -> Result<(), StoreError> {
     rebuild_memory_fts(connection)?;
@@ -22484,7 +22484,7 @@ fn library_asset_by_attachment_tx(
         .optional()?)
 }
 
-/// Derive the Library display kind from the M002 attachment kind inputs. It
+/// Derive the Library display kind from the attachment kind inputs. It
 /// mirrors the migration CASE so live capture and a backfilled database agree.
 pub fn library_kind_for(media_type: &str, name: &str) -> &'static str {
     let media = media_type.to_ascii_lowercase();
@@ -23743,7 +23743,7 @@ fn bot_wake_cap_and_plan(
 }
 
 /// Turn a parked successor into the bot's one queued wake when the running
-/// wake settles. The plan is consumed exactly once, inside the same transaction
+/// wake settles. The successor is consumed exactly once, inside the same transaction
 /// that makes the finished wake terminal, so a crash cannot materialize it
 /// twice. A bot that is no longer active discards its plan.
 ///
@@ -24567,7 +24567,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn store_discards_error_and_open_transaction_connections() {
+    async fn store_keeps_a_healthy_connection_after_an_error_and_discards_an_open_transaction() {
         let (_directory, store) = new_store().await;
         let size = store.pool_size();
         assert!((1..=pool::MAX_POOL_SIZE).contains(&size));
@@ -24583,7 +24583,7 @@ mod tests {
         assert_eq!(
             store.inner.pool.opens(),
             opens_before,
-            "a failed operation must discard its connection without reopening it immediately"
+            "a failed operation must keep its healthy connection"
         );
         for _ in 0..size {
             store
@@ -24596,8 +24596,8 @@ mod tests {
         }
         assert_eq!(
             store.inner.pool.opens(),
-            opens_before + size as u64,
-            "an open transaction must be rolled back and its connection discarded"
+            opens_before,
+            "an open transaction must be rolled back and its connection discarded without reopening it immediately"
         );
         for _ in 0..size {
             let value: i64 = store
@@ -24608,7 +24608,7 @@ mod tests {
         }
         assert_eq!(
             store.inner.pool.opens(),
-            opens_before + 2 * size as u64,
+            opens_before + size as u64,
             "every discarded slot reopens exactly once on its next use"
         );
         assert_eq!(store.pool_size(), size);
@@ -25900,7 +25900,7 @@ mod tests {
         assert_eq!(index_count, 1);
     }
 
-    /// Tools M005: the sidebar's provider-failure query has to see a surface
+    /// The sidebar's provider-failure query has to see a surface
     /// refusal — a bot whose binding cannot produce a valid request would
     /// otherwise be retried into silence — and must still ignore an unrelated
     /// newest failure code.
@@ -27348,7 +27348,7 @@ mod tests {
             Some(conversation.id.as_str())
         );
         store.delete_conversation(conversation.id).await.unwrap();
-        // Library M001 intentionally supersedes the M002 assertion that a
+        // Intentionally supersedes the earlier assertion that a
         // conversation delete frees a sent file: the asset survives with its
         // source cleared and keeps the bytes alive.
         let asset = store
@@ -31879,7 +31879,7 @@ mod tests {
             panic!("the seed write installs the summary");
         };
         assert_eq!(first.version, 1);
-        // Bots M020: the seed never claims a boundary.
+        // The seed never claims a boundary.
         assert_eq!(first.through_message_id, None);
         let SummaryUpdate::Written(second) = store
             .apply_conversation_summary(
@@ -32632,7 +32632,7 @@ mod tests {
         // work is deterministic, but the measured wall clock also absorbs host
         // load and page-cache pressure: local runs measure about 5.3 ms p95,
         // while shared GitHub Linux runners measured 10.2-10.8 ms. The 5 ms
-        // figure is the plan's target and stays printed; the enforced bound is
+        // figure is the target and stays printed; the enforced bound is
         // 3x that target to tolerate runner overhead while still catching
         // larger algorithmic regressions. Each batch is printed so the spread
         // stays visible.
@@ -32662,7 +32662,7 @@ mod tests {
         );
         // A query whose single term matches every stored row is a pathological
         // bound, not the prompt workload: FTS5 must order all matches by bm25
-        // and no M005-side change can avoid that scan without an index. Keep it
+        // and no query-side change can avoid that scan without an index. Keep it
         // measured and bounded so a regression cannot pass silently, and record
         // the number as a known limit in the closure evidence.
         assert!(
@@ -33682,7 +33682,7 @@ mod tests {
             Some("Original conversation rules.")
         );
 
-        // A pre-M007 run keeps a null project snapshot, even when the chat has
+        // A earlier run keeps a null project snapshot, even when the chat has
         // since moved into a project, and a retry keeps it null.
         let conversation_id =
             conversation_with_instructions(&store, None, Some("Legacy conversation rules.")).await;
@@ -34016,7 +34016,7 @@ mod tests {
         );
     }
 
-    /// A pre-M006 database at schema 15 with two memories, entities, a
+    /// A earlier database at schema 15 with two memories, entities, a
     /// supersession link and an inferred origin.
     fn schema_fifteen_database(path: &std::path::Path) -> (String, String) {
         let connection = open_connection(path).unwrap();
@@ -34749,7 +34749,7 @@ mod tests {
             .unwrap();
         let mut bundle = store.export_bundle().await.unwrap();
         assert_eq!(bundle.format_version, 7);
-        // A pre-M006 export cannot prove owner attribution, even when the
+        // A earlier export cannot prove owner attribution, even when the
         // serialized item happens to carry a role.
         bundle.format_version = 6;
         bundle.data.format_version = 6;
@@ -34860,7 +34860,7 @@ mod tests {
     }
 
     /// A schema-23 database with a workspace and a running task run in it, so
-    /// the M003 migration is proven against populated tables rather than empty
+    /// the migration is proven against populated tables rather than empty
     /// ones.
     fn open_schema_23_replica(path: &Path) -> i64 {
         let connection = open_connection(path).unwrap();
@@ -34908,7 +34908,7 @@ mod tests {
     }
 
     /// A schema-24 database with a conversation, a run, a message, one
-    /// attachment, one Library asset and one workspace, so the M004 migration
+    /// attachment, one Library asset and one workspace, so the migration
     /// is proven against populated tables rather than empty ones.
     fn open_schema_24_replica(path: &Path) -> i64 {
         let connection = open_connection(path).unwrap();
@@ -35073,7 +35073,7 @@ mod tests {
             .unwrap();
         assert_eq!(violations, 0, "the additive migration keeps every FK valid");
 
-        // A workspace that predates M003 keeps its lifecycle and gains four
+        // A workspace that predates the migration keeps its lifecycle and gains four
         // nullable CodeGG fields.
         let workspace = store
             .get_coding_workspace("ws-legacy".into())
@@ -35088,7 +35088,7 @@ mod tests {
         assert!(workspace.network_mode.is_none());
 
         // An existing run keeps a NULL deadline, so the ten-minute watchdog is
-        // unchanged for every run that predates M003.
+        // unchanged for every run that predates the migration.
         let run = store
             .scheduled_task_run("tr-legacy".into())
             .await
@@ -36636,7 +36636,7 @@ mod tests {
         );
     }
 
-    /// Bots M020 / M021: the non-archiving writer never claims a boundary and
+    /// The non-archiving writer never claims a boundary and
     /// never replaces a summary the compaction owns.
     #[tokio::test]
     async fn a_seed_write_never_claims_or_moves_a_boundary() {
@@ -36693,7 +36693,7 @@ mod tests {
         );
     }
 
-    /// Bots M020: the repair closes a claimed prefix and moves the boundary to
+    /// The repair closes a claimed prefix and moves the boundary to
     /// the end of the archived prefix. It rewrites neither the summary text
     /// nor its version, and a second close archives nothing.
     #[tokio::test]
@@ -36953,7 +36953,7 @@ mod tests {
             other => panic!("a single dropped token must be accepted, got {other:?}"),
         };
         assert_eq!(written.summary, "The owner deploys with Priya on Tuesdays.");
-        // Bots M021: the seed writes the text of an unclaimed row. It does not
+        // The seed writes the text of an unclaimed row. It does not
         // write the compaction's history slot, which the compaction's own
         // first write fills with the text it replaces.
         assert_eq!(written.previous_summary, None);
@@ -37202,7 +37202,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // Scheduled tasks M001
+    // Scheduled tasks
     // -----------------------------------------------------------------
 
     fn schedule_fixture(kind: &str, next_run_at_ms: Option<i64>) -> TaskSchedule {
@@ -39784,7 +39784,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(first.rollups, 1, "one over-threshold day writes one node");
-        // An active playbook cites ep-0 as evidence; M016 protects it.
+        // An active playbook cites ep-0 as evidence; the write path protects it.
         let connection = rusqlite::Connection::open(store.path()).unwrap();
         connection
             .execute(
@@ -40871,7 +40871,7 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------
-    // Bots M011 checks
+    // Checks
     // ---------------------------------------------------------------------
 
     fn check_fixture(bot_id: &str, id: &str, name: &str, due_at_ms: i64) -> NewBotCheck {
@@ -43730,7 +43730,7 @@ mod page_order_tests {
                         params![id, created_at_ms, updated_at_ms],
                     )?;
                 }
-                // Reconstruct the schema-69 shape; position is the sole M010 column.
+                // Reconstruct the schema-69 shape; position is the sole added column.
                 crate::remove_merged_migration_objects(connection)?;
                 connection.execute_batch(
                     "ALTER TABLE pages DROP COLUMN position;

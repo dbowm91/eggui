@@ -1,5 +1,5 @@
 /**
- * Space M014: inline formatting without Markdown.
+ * Inline formatting without Markdown.
  *
  * The owner selects words and presses a control, so the formatting lives in the
  * DOM and the Markdown is produced behind the scenes by the block serializer.

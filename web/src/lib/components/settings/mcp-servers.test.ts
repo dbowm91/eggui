@@ -1,4 +1,4 @@
-// Integration M015: the self-contained MCP server section.
+// The self-contained MCP server section.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';

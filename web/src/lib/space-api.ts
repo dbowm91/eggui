@@ -380,7 +380,7 @@ export type PageChecklistToggleInput = {
 };
 
 /**
- * Space M008: check or uncheck one checklist item.
+ * Check or uncheck one checklist item.
  *
  * The write is line addressed and revision checked: a stale revision throws
  * the 409 conflict shape and a moved line throws 400 checklist_line_moved.
@@ -394,7 +394,7 @@ export async function togglePageChecklist(id: string, input: PageChecklistToggle
 }
 
 /**
- * Space M010: move a page one slot up or down among its siblings.
+ * Move a page one slot up or down among its siblings.
  *
  * The server swaps the positions in one transaction and returns the new
  * sibling order, so the client never has to recompute it.

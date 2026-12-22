@@ -136,6 +136,31 @@ fn marker_output_is_parsed_sanitized_and_digested() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn marker_output_does_not_follow_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join(CHECK_STDOUT_FILE), b"host secret").unwrap();
+    std::fs::create_dir_all(root.path().join(CHECK_MARKER_DIR)).unwrap();
+    symlink(
+        outside.path().join(CHECK_STDOUT_FILE),
+        root.path().join(CHECK_MARKER_DIR).join(CHECK_STDOUT_FILE),
+    )
+    .unwrap();
+    let output = read_check_output(root.path(), Some(0), false);
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.exit_code, 0);
+
+    let linked_root = tempfile::tempdir().unwrap();
+    symlink(outside.path(), linked_root.path().join(CHECK_MARKER_DIR)).unwrap();
+    let output = read_check_output(linked_root.path(), Some(0), false);
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.exit_code, 0);
+}
+
 #[test]
 fn marker_output_is_bounded() {
     let directory = tempfile::tempdir().unwrap();
@@ -480,9 +505,9 @@ async fn a_missing_script_fails_before_any_vm_starts() {
     assert_eq!(supervisor.running_count().await, 0);
 }
 
-// ---- M027 live qualification (ignored by default) ------------------------
+// ---- Live qualification (ignored by default) ------------------------
 
-/// M027 acceptance on a real VM: the check workspace has Python 3, reaches a
+/// Acceptance on a real VM: the check workspace has Python 3, reaches a
 /// host-served URL under nat, and cannot reach it under none.
 ///
 /// Ignored by default: it needs the installed eggui-vm runtime and the check

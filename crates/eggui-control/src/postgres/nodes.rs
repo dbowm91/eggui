@@ -452,6 +452,8 @@ impl PostgresControl {
 
     /// Record that a move finished and every hash was verified.
     pub async fn complete_move(&self, account_id: &str, now_ms: i64) -> Result<bool, ControlError> {
+        let mut transaction = self.pool().begin().await?;
+        lock_account(&mut transaction, account_id).await;
         let result = sqlx::query(
             "UPDATE account_move SET state=$2,verified_at_ms=$3 WHERE account_id=$1 AND state=$4",
         )
@@ -459,8 +461,20 @@ impl PostgresControl {
         .bind(MOVE_STATE_VERIFIED)
         .bind(now_ms)
         .bind(MOVE_STATE_MOVING)
-        .execute(self.pool())
+        .execute(&mut *transaction)
         .await?;
+        if result.rows_affected() == 1 {
+            sqlx::query(
+                "UPDATE account_placement SET state=$2,updated_at_ms=$3 WHERE account_id=$1 AND state=$4",
+            )
+            .bind(account_id)
+            .bind(PLACEMENT_STATE_READY)
+            .bind(now_ms)
+            .bind(PLACEMENT_STATE_MOVING)
+            .execute(&mut *transaction)
+            .await?;
+        }
+        transaction.commit().await?;
         Ok(result.rows_affected() == 1)
     }
 

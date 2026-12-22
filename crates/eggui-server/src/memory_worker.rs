@@ -42,16 +42,16 @@ const JOB_TIMEOUT: Duration = Duration::from_secs(120);
 const ASSISTANT_CONFIDENCE_CAP: f64 = 0.6;
 const MAX_JOB_DIAGNOSTICS_BYTES: usize = 500;
 
-/// H002: the per-account bound on jobs claimed in one tick. The global
+/// The per-account bound on jobs claimed in one tick. The global
 /// bound below still applies, so a busy account cannot starve the others.
 const MAX_PER_ACCOUNT_JOBS: usize = 2;
 
-/// H009: how long an account with no extraction work may go unvisited. A job
+/// How long an account with no extraction work may go unvisited. A job
 /// enqueued by the chat path pulls its account's row to now, so this is the
 /// bound on a missed producer, not the latency the owner sees.
 const IDLE_MS: i64 = 60_000;
 
-/// H009: how often the loops ask the due index.
+/// How often the loops ask the due index.
 const POLL: Duration = Duration::from_secs(10);
 
 /// A failed poll is warned at most once per minute so a broken store cannot
@@ -141,7 +141,7 @@ pub(crate) fn spawn(
             if sleep_or_shutdown(POLL, &mut shutdown).await {
                 break;
             }
-            // H009: the due index decides which accounts can have extraction
+            // The due index decides which accounts can have extraction
             // work, so an idle account no longer costs a runtime open every
             // tick.
             let next = crate::now_ms() + IDLE_MS;
@@ -200,7 +200,9 @@ pub(crate) fn spawn(
 }
 
 const MAINTENANCE_TICK: Duration = Duration::from_secs(10);
-const MAINTENANCE_SWEEP: Duration = Duration::from_secs(6 * 60 * 60);
+/// The full-scope memory-maintenance sweep cadence, shared with the worker fleet.
+pub(crate) const MAINTENANCE_SWEEP_MS: i64 = 6 * 60 * 60 * 1000;
+const MAINTENANCE_SWEEP: Duration = Duration::from_millis(MAINTENANCE_SWEEP_MS as u64);
 const MAINTENANCE_THRESHOLD: usize = 25;
 
 /// One serialised maintenance loop. It shares the extraction worker's
@@ -223,7 +225,7 @@ pub(crate) fn spawn_maintenance(
             if sweep {
                 next_sweep = Instant::now() + MAINTENANCE_SWEEP;
             }
-            // H009: the six-hourly sweep must still reach every account, so that
+            // The six-hourly sweep must still reach every account, so that
             // pass enumerates; the ten-second drain uses the due index.
             if sweep {
                 for account in state
@@ -243,7 +245,7 @@ pub(crate) fn spawn_maintenance(
     })
 }
 
-/// H013: one account's memory extraction work for one claim.
+/// One account's memory extraction work for one claim.
 ///
 /// The worker fleet claims the account's memory item and calls this. It
 /// claims the account's due jobs transactionally and processes them one at a
@@ -266,6 +268,13 @@ pub(crate) async fn run_account_work(state: &AppState) -> Result<(), String> {
         .await;
     }
     Ok(())
+}
+
+/// One account's memory maintenance work for one fleet work item.
+pub(crate) async fn run_account_maintenance(state: &AppState, sweep: bool) {
+    let poll_warnings = RateLimitedWarn::new(POLL_WARN_INTERVAL);
+    let mut recovered = Vec::new();
+    maintain_account(state, sweep, &mut recovered, &poll_warnings).await;
 }
 
 /// One account's memory maintenance work for one pass.
@@ -471,7 +480,7 @@ async fn process_job(store: &Store, providers: &ProviderManager, job: &MemoryJob
     process_job_with(store, providers, job, None).await;
 }
 
-/// H002: the job runner with the account-scoped notifier.
+/// The job runner with the account-scoped notifier.
 ///
 /// The notifier is a handle the worker passes in, not a process-wide global:
 /// a memory charge moves the budget panel of the account that earned it.
@@ -575,10 +584,10 @@ struct ExtractionDiagnostics {
     duplicate_noop: usize,
     superseded: usize,
     summary_drift_rejected: usize,
-    /// Bots M021: the extraction's note was dropped because the compaction
+    /// The extraction's note was dropped because the compaction
     /// already owns the conversation summary row.
     summary_claimed_skipped: usize,
-    /// Memory M009: server-authored messages (wake briefs) dropped before role
+    /// Server-authored messages (wake briefs) dropped before role
     /// assignment. They are not owner evidence and never reach a candidate.
     rejected_server: usize,
 }
@@ -890,7 +899,7 @@ async fn run_job_with(
             // A failed attribution degrades to tainted, never to owner.
             .unwrap_or_default()
     };
-    // Memory M009: a wake run's assistant prose is the bot's own output, not
+    // A wake run's assistant prose is the bot's own output, not
     // owner evidence. It is tainted whether or not the wake used a tool, so the
     // "clean wake" path is closed; a durable fact from a wake goes through the
     // owner-applied proposal path instead.
@@ -955,7 +964,7 @@ async fn run_job_with(
         detail.conversation.folder_name.as_deref(),
     );
     let completion = complete(providers, job, messages).await?;
-    // Memory M009: the extraction call is made on the bot's behalf, so it is
+    // The extraction call is made on the bot's behalf, so it is
     // charged once per attempt before anything can fail. A parse retry is a new
     // attempt with its own key; a non-bot conversation charges nothing.
     charge_extraction_with(store, job, &completion, notify).await;
@@ -1130,7 +1139,7 @@ async fn run_job_with(
             Ok(eggui_store::SummaryUpdate::Rejected { .. }) => {
                 diagnostics.summary_drift_rejected += 1;
             }
-            // Bots M021: the compaction owns the row, so the extraction's note
+            // The compaction owns the row, so the extraction's note
             // is dropped rather than replacing the rolling summary. The skip
             // is counted so the branch is auditable.
             Ok(eggui_store::SummaryUpdate::Claimed) => {
@@ -1165,7 +1174,7 @@ async fn run_job_with(
     })
 }
 
-/// Memory M009: put one extraction provider call on the bot's ledger.
+/// Put one extraction provider call on the bot's ledger.
 ///
 /// The charge key is `(run_id, 'extraction', attempt)`, so a retry charges once
 /// per attempt and a replayed job cannot double-charge. A conversation that is
@@ -1213,7 +1222,7 @@ async fn charge_extraction_with(
         }
         Ok(false) => {}
         Err(error) => {
-            // Bounded loss, the same one M007 accepted for a crash between the
+            // Bounded loss, the same one accepted for a crash between the
             // terminal event and the accounting write.
             tracing::warn!(
                 run_id = %run_id,
@@ -1683,7 +1692,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(summary.summary.contains("Rust async"));
-        // Bots M020: the extraction's note never claims a boundary. Only the
+        // The extraction's note never claims a boundary. Only the
         // archiving compaction writer may create or move the watermark.
         assert_eq!(summary.through_message_id, None);
     }
@@ -2025,7 +2034,7 @@ mod tests {
         ));
     }
 
-    /// Bots M021: on a branch the compaction has claimed, the extraction's
+    /// On a branch the compaction has claimed, the extraction's
     /// note is dropped and the skip is counted, so the branch is auditable
     /// instead of silently losing the note.
     #[tokio::test]

@@ -42,7 +42,7 @@ function inlineAfter(tokens: MarkdownToken[], index: number): MarkdownToken | nu
 };
 
 /**
- * Space M008: render a Markdown task item as a checkbox input.
+ * Render a Markdown task item as a checkbox input.
  *
  * The plugin is registered on the shared renderer but only acts when the render
  * environment asks for it, so a chat message keeps rendering the same
@@ -73,7 +73,7 @@ export function taskListPlugin(md: MarkdownItInstance): void {
       }
       const line = (entry.map ? entry.map[0] : 0) + (env.lineOffset ?? 0);
       const label = trimmedRest.split('\n')[0].trim().slice(0, 200);
-      // Space M015: the input is the target and the mark is painted, so a
+      // The input is the target and the mark is painted, so a
       // phone shows a small box in a 44 pixel target rather than a native
       // 44 pixel tick.
       const html =

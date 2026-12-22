@@ -47,7 +47,7 @@ export type PageTreeNode = { page: PageSummary; children: PageTreeNode[] };
 export type OpenPageResult = 'opened' | 'superseded' | 'failed';
 
 /**
- * The outcome of a live head read (Space M007).
+ * The outcome of a live head read.
  *
  * `reloaded` is a clean page taking a write, `merged` is an append-only
  * write folded into the owner's draft, and `conflict` is anything else.
@@ -112,13 +112,13 @@ class SpaceState {
   draftTitle = $state('');
   draftBody = $state('');
   /**
-   * Space M007: the body the draft was built from.
+   * The body the draft was built from.
    *
    * The merge rule needs the base the owner's text started from: a head that
    * extends it is an append, and anything else is a conflict.
    */
   draftBaseBody = $state('');
-  /** Space M007: the notice naming the write that landed beside the page. */
+  /** The notice naming the write that landed beside the page. */
   headNotice = $state('');
   revisions = $state<PageRevision[]>([]);
   sources = $state<PageSource[]>([]);
@@ -159,6 +159,7 @@ class SpaceState {
   private pageToken = 0;
   private openPromise: Promise<OpenPageResult> | null = null;
   private pageChatLoadToken = 0;
+  private headCheckToken = 0;
 
   get dirty(): boolean {
     return Boolean(this.current && (this.draftTitle !== this.current.title || this.draftBody !== this.current.body_md));
@@ -249,6 +250,7 @@ class SpaceState {
       return 'opened';
     }
     if (guard && !this.confirmLeave()) return 'failed';
+    this.headCheckToken += 1;
     this.error = '';
     this.conflict = null;
     this.revisions = [];
@@ -335,6 +337,7 @@ class SpaceState {
       return false;
     }
     this.saving = true;
+    this.headCheckToken += 1;
     this.error = '';
     this.conflict = null;
     try {
@@ -368,7 +371,7 @@ class SpaceState {
   }
 
   /**
-   * Space M008: check or uncheck one checklist item.
+   * Check or uncheck one checklist item.
    *
    * The write is line addressed and revision checked. A stale revision leaves
    * the draft alone and fills the conflict shape the editor already shows.
@@ -376,6 +379,7 @@ class SpaceState {
   async toggleChecklist(line: number, checked: boolean, expectText: string): Promise<boolean> {
     const page = this.current;
     if (!page) return false;
+    this.headCheckToken += 1;
     this.error = '';
     this.conflict = null;
     this.checklistNotice = '';
@@ -415,14 +419,17 @@ class SpaceState {
   }
 
   /**
-   * Space M007: take a page the server just wrote.
+   * Take a page the server just wrote.
    *
    * The undo restores a revision, and a write the owner did not make never
    * replaces the owner's draft: a dirty draft is left exactly as it is.
    */
   async adoptHead(head: Page): Promise<void> {
     const page = this.current;
-    if (!page) return;
+    // A restore can finish after the owner moved to another page or after a
+    // newer write landed; a stale head never replaces that state.
+    if (!page || page.id !== head.id || head.revision < page.revision) return;
+    this.headCheckToken += 1;
     const wasDirty = this.dirty;
     this.current = { ...page, ...head };
     if (!wasDirty) {
@@ -434,7 +441,7 @@ class SpaceState {
   }
 
   /**
-   * Space M007: read the page head and settle what the owner sees.
+   * Read the page head and settle what the owner sees.
    *
    * Three outcomes, and only one of them touches the owner's text: a clean
    * draft reloads the page, a draft built on the same base takes an append,
@@ -445,16 +452,25 @@ class SpaceState {
   async pollHead(): Promise<HeadOutcome> {
     const page = this.current;
     if (!page) return 'unchanged';
+    const token = ++this.headCheckToken;
     let head: PageDetail;
     try {
       head = await getPage(page.id);
     } catch {
       return 'unchanged';
     }
-    // The owner moved on while the head was in flight.
-    if (this.current?.id !== page.id) return 'unchanged';
-    if (head.revision === page.revision) return 'unchanged';
+    // The owner moved on, or a newer head/open/save replaced this check.
+    if (token !== this.headCheckToken) return 'unchanged';
+    const current = this.current;
+    if (!current || current.id !== page.id) return 'unchanged';
+    if (head.revision <= current.revision) return 'unchanged';
     const author = await this.describeHeadAuthor(page.id);
+    // The draft, page, save or conflict state may have moved while the
+    // author lookup was in flight; never apply the older head over it.
+    if (token !== this.headCheckToken) return 'unchanged';
+    const latest = this.current;
+    if (!latest || latest.id !== page.id) return 'unchanged';
+    if (head.revision <= latest.revision) return 'unchanged';
     if (!this.dirty) {
       this.current = head;
       this.draftTitle = head.title;
@@ -467,7 +483,7 @@ class SpaceState {
     if (merge.ok) {
       // The head moves to the new revision, so the next save is guarded by
       // it. The base stays, so a second append can still be merged.
-      this.current = { ...this.current, ...head };
+      this.current = { ...latest, ...head };
       this.draftBody = merge.merged;
       this.headNotice = appendedDraftNotice(author, head.revision);
       return 'merged';
@@ -479,7 +495,7 @@ class SpaceState {
   }
 
   /**
-   * Space M007: who wrote the newest revision of a page, in words.
+   * Who wrote the newest revision of a page, in words.
    *
    * A bot is named by the page's watch list, an agent is the agent, and the
    * owner is the owner. An unreadable history falls back to the agent.
@@ -593,7 +609,7 @@ class SpaceState {
   }
 
   /**
-   * Space M006: create the server-side page_assets reference only.
+   * Create the server-side page_assets reference only.
    *
    * The reference lands before any Markdown line points at it, so a failed
    * reference never leaves an image line pointing at nothing.

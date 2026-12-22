@@ -1,4 +1,4 @@
-//! H012: the stateless router that fronts several content nodes.
+//! The stateless router that fronts several content nodes.
 //!
 //! ADR-0045 decides that the router reads no content. It resolves the
 //! session against the shared control plane, reads the placement of the
@@ -104,7 +104,7 @@ pub struct RouterState {
     pub host_allowlist: Arc<crate::hosting::HostOriginAllowlist>,
     /// The installation's shared budgets.
     pub shared_limits: Arc<crate::rate_limit::SharedLimits>,
-    /// H012/H021: the shared router trust token sent on forwarded requests.
+    /// The shared router trust token sent on forwarded requests.
     ///
     /// `Unconfigured` forwards no token (existing deployments);
     /// `Configured` adds `x-eggui-router-token`; `Invalid` refuses forwarding
@@ -397,7 +397,7 @@ async fn proxy_request(
         );
     }
 
-    // H012/H021: a configured-but-unusable token file fails closed before
+    // A configured-but-unusable token file fails closed before
     // any account, placement or node work. Health and readiness are served
     // directly and stay available to the operator.
     if matches!(
@@ -575,7 +575,7 @@ async fn forward_request(
                 name.as_str(),
                 "x-forwarded-for" | "x-forwarded-proto" | "x-forwarded-host"
             )
-            // H021: never forward a client-supplied router token. A configured
+            // Never forward a client-supplied router token. A configured
             // router inserts its own below; an unconfigured router forwards none.
             || name.as_str() == crate::auth::ROUTER_TOKEN_HEADER
         {
@@ -1126,7 +1126,7 @@ mod tests {
                 format!("{}={token}", crate::auth::SESSION_COOKIE),
             );
         }
-        // H012: the router applies the same Origin admission the node
+        // The router applies the same Origin admission the node
         // applies, so a state-changing request carries an allowed Origin.
         builder = builder.header(header::ORIGIN, TEST_ORIGIN);
         builder.body(body).expect("build test request")

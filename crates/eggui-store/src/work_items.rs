@@ -1087,7 +1087,7 @@ mod tests {
         assert_eq!(row.budget_remaining_tokens, 80);
     }
 
-    /// A014: the plan's scale fixture. One thousand work items and ten
+    /// The plan's scale fixture. One thousand work items and ten
     /// thousand events must still answer one bounded page inside the
     /// documented latency bound, and the page must never grow past its cap.
     #[tokio::test]

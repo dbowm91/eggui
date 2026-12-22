@@ -1,4 +1,4 @@
-//! Workspace allocation and path confinement for Coding M002.
+//! Coding workspace allocation and path confinement.
 //!
 //! A workspace is `<data_dir>/coding/workspaces/<id>/` containing a mountable
 //! `root` and a persistent `home.ext4` image. The server allocates both; the
@@ -30,19 +30,19 @@ pub const PROBE_FILE_NAME: &str = ".eggui-probe";
 /// The exact line the probe writes into that file.
 pub const PROBE_MARKER: &str = "eggui-probe: ok";
 
-/// The M002 long-lived guest process. One constant so the coding milestones can
+/// The long-lived guest process. One constant so the coding paths can
 /// swap in `["/usr/local/bin/codegg", "host", "--stdio"]` without touching the
 /// lifecycle code.
 pub const WORKSPACE_COMMAND: [&str; 3] = ["/bin/sh", "-lc", "sleep infinity"];
 
-/// The M001 qualification image. The reference lives here, and only here, so
-/// M003 replaces it with the pinned coding image in one place.
+/// The qualification image. The reference lives here, and only here, so the
+/// pinned coding image replaces it in one place.
 pub const WORKSPACE_IMAGE: &str = "docker.io/library/node:22-bookworm-slim";
 
-/// Bots M027: the image a check workspace runs in.
+/// The image a check workspace runs in.
 ///
 /// A check needs a shell and Python 3 and nothing else, so it gets its own
-/// image instead of borrowing the coding workspace image: the M001
+/// image instead of borrowing the coding workspace image: the
 /// `node:22-bookworm-slim` image ships no interpreter, and a Python check in it
 /// exits 127 before its first line runs. Keeping the two references separate
 /// means a coding image change cannot silently take Python away from checks,
@@ -901,7 +901,7 @@ pub async fn changed_paths(root: &Path, limit: usize) -> ChangedPaths {
 }
 
 /// Names only from `.eggui/artifacts.json`, bounded and never trusted. A
-/// missing or unreadable manifest returns `None`; validation is Coding M004.
+/// missing or unreadable manifest returns `None`; names are validated and bounded here.
 pub fn read_artifact_manifest(root: &Path, limit: usize) -> Option<Vec<String>> {
     let guard = WorkspacePaths::new(root.to_path_buf()).ok()?;
     let file = guard.open_file(".eggui/artifacts.json").ok()?;
@@ -915,7 +915,7 @@ pub fn read_artifact_manifest(root: &Path, limit: usize) -> Option<Vec<String>> 
     }
     let raw = String::from_utf8(bytes).ok()?;
     let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    // Coding M003 wrote `{"artifacts":[...]}`; Coding M004 writes
+    // The older shape wrote `{"artifacts":[...]}`; the current one writes
     // `{"version":1,"deliverables":[...]}`. Both are read here so the compact
     // tool result keeps naming the deliverables either way.
     let entries = match &value {

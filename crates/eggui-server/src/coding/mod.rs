@@ -1,17 +1,17 @@
 //! Coding: the local VM runtime and its workspaces.
 //!
-//! M001 owns [`RuntimeManager`], the versioned `eggui-vm` helper, the kernel
-//! and initfs pins, the `probe` and the only helper spawn. M002 builds the
-//! workspace store, allocation, path guard and [`WorkspaceSupervisor`] on top
-//! and never starts a VM any other way.
+//! This module owns [`RuntimeManager`], the versioned `eggui-vm` helper, the
+//! kernel and initfs pins, the `probe` and the only helper spawn. The
+//! workspace store, allocation, path guard and [`WorkspaceSupervisor`] build on
+//! top, and the module never starts a VM any other way.
 //!
 //! There is no Apple `container` dependency here: no CLI, no daemon, no
 //! launchd label, no XPC service and no administrator install. The helper is an
 //! ordinary child process that boots one Linux VM per workspace and stops when
 //! its stdin closes.
 
-// `RuntimeManager::run` and `RunningHelper` are the frozen M001 contract the
-// workspace supervisor (M002) and the host client (M003/M008) call. Some
+// `RuntimeManager::run` and `RunningHelper` are the frozen contract the
+// workspace supervisor and the host client call. Some
 // supervisor entry points (clean artifacts, reconciliation helpers) also land
 // before their first caller, so the module is not dead code.
 #![allow(dead_code)]
@@ -35,7 +35,7 @@ pub use routes::{
     RollbackRequest, coding_runtime_rollback, coding_runtime_setup, coding_runtime_status,
     coding_runtime_versions, create_coding_artifact_preview, remove_coding_artifact,
 };
-// The full set is the M001 contract; M002 and M003 import it from here.
+// The full set is the frozen contract; later modules import it from here.
 #[allow(unused_imports)]
 pub use runtime_manager::{
     CONTAINERIZATION_COMMIT, InitfsPin, KernelPin, NetworkMode, ProbeReport, READY_MARKER, RunSpec,

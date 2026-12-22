@@ -1,7 +1,7 @@
 //! The Postgres half of the control contract suite.
 //!
-//! The suite runs only when `EGGUI_TEST_POSTGRES` names a database, and the
-//! closure record states whether it ran. Each test gets its own schema, so the
+//! The suite runs only when `EGGUI_TEST_POSTGRES` names a database, and skips
+//! itself otherwise. Each test gets its own schema, so the
 //! tests may run in parallel and a failure in one cannot move a row another
 //! test reads; the schema is dropped when the guard is dropped.
 

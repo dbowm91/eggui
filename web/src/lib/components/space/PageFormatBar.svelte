@@ -2,7 +2,7 @@
   import type { InlineFormat } from '../../inline-format';
 
   /**
-   * Space M014: the formatting controls of the document.
+   * The formatting controls of the document.
    *
    * The owner selects words and presses a control, so bold, italic, code and a
    * link never need Markdown. The controls keep the selection, because a press
@@ -89,7 +89,7 @@
   .page-format-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--fs-md); }
   .page-format-link { padding: 0 .45rem; font-size: var(--fs-md); }
   @media (max-width: 639px) {
-    /* Space M015: the phone head is one row, so the controls are compact. */
+    /* The phone head is one row, so the controls are compact. */
     .page-format-button { min-width: 30px; height: 30px; }
     .page-format-link { padding: 0 .35rem; font-size: var(--fs-md); }
   }

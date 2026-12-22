@@ -1,4 +1,4 @@
-//! Hosting H002: the registry that keeps at most a bounded number of
+//! Hosting the registry that keeps at most a bounded number of
 //! account runtimes open.
 //!
 //! A runtime is opened lazily on the first request that needs it and closed
@@ -45,11 +45,11 @@ struct Inner {
     /// account at the same time would race that migration and one of them
     /// would fail. The lock makes the opening of an account single-flight.
     opens: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
-    /// H009: the accounts whose content schema this process has already
+    /// The accounts whose content schema this process has already
     /// recorded. The first open is the only one that can change the recorded
     /// version, because the open is what runs the migration.
     recorded: Mutex<HashSet<String>>,
-    /// H033: the node-wide verified read cache cleared when an account
+    /// The node-wide verified read cache cleared when an account
     /// runtime is closed or evicted.
     cache: Arc<BlobReadCache>,
 }
@@ -137,7 +137,7 @@ impl AccountRegistry {
             .map_err(|error| AccountError(format!("The control plane could not be read: {error}")))
     }
 
-    /// H009: the accounts among a claimed batch that may still serve content.
+    /// The accounts among a claimed batch that may still serve content.
     ///
     /// The due query decides which accounts a tick visits, so the tick reads
     /// only those. Enumerating every account here would put back the per-account
@@ -160,7 +160,7 @@ impl AccountRegistry {
 
     /// The data directory this registry serves.
     ///
-    /// H016: a scheduled backup reads one account's directory through the
+    /// A scheduled backup reads one account's directory through the
     /// export path, which is rooted at the data directory.
     pub fn data_dir(&self) -> &std::path::Path {
         &self.inner.data_dir
@@ -209,7 +209,7 @@ impl AccountRegistry {
         eggui_core::metrics::global()
             .account_runtime_open
             .set(state.entries.len() as i64);
-        // H006: an open is the expensive event in this registry, because the
+        // An open is the expensive event in this registry, because the
         // content store migrates and the provider file and MCP config load.
         let metrics = eggui_core::metrics::global();
         metrics
@@ -270,13 +270,13 @@ impl AccountRegistry {
         Ok(Some(runtime))
     }
 
-    /// H009: record the account content schema once per process.
+    /// Record the account content schema once per process.
     ///
     /// The open above is what runs the content migration, so the first open in
     /// this process is the only one that can change what the inventory holds. A
     /// later open of the same account, after an eviction, would write the value
     /// already stored: one control write per open for no new information, and
-    /// one network round trip per open once H011 moves the table to Postgres.
+    /// one network round trip per open once the table moves to Postgres.
     /// A failed write is retried on the next open, so the inventory still
     /// converges.
     async fn record_content_schema_once(&self, account_id: &str) {

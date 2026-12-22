@@ -1,4 +1,4 @@
-//! Owner-facing A002 agent and task-group routes.
+//! Owner-facing agent and task-group routes.
 use super::*;
 use axum::{
     body::Bytes,
@@ -1573,7 +1573,7 @@ async fn start_due_inner(state: &AppState) {
                 .await;
             continue;
         }
-        // Bots M017: a persistent lead compacts its own conversation at the
+        // A persistent lead compacts its own conversation at the
         // wake boundary, so the run reads a summary plus a bounded tail instead
         // of its whole stored branch.
         if agent.parent_agent_id.is_some() && agent.lifetime == "persistent" {
@@ -3494,7 +3494,7 @@ fn attenuate_delegated_memory_tools(
     lifetime: &str,
     requested: &mut Vec<String>,
     parent_tools: &[String],
-) -> bool {
+) {
     if lifetime == "persistent" {
         for memory_tool in ["memory_search", "memory_open"] {
             if parent_tools.iter().any(|tool| tool == memory_tool)
@@ -3511,7 +3511,6 @@ fn attenuate_delegated_memory_tools(
             )
         });
     }
-    true
 }
 
 async fn handle_delegate_agent(
@@ -3559,10 +3558,8 @@ async fn handle_delegate_agent(
         .into_iter()
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    if let Some(requested) = requested.as_mut()
-        && !attenuate_delegated_memory_tools(&input.lifetime, requested, &parent_tools)
-    {
-        return super::tool_message(call, "An ephemeral child cannot receive memory tools.");
+    if let Some(requested) = requested.as_mut() {
+        attenuate_delegated_memory_tools(&input.lifetime, requested, &parent_tools);
     }
     if requested
         .as_ref()
@@ -3632,12 +3629,6 @@ async fn handle_delegate_agent(
         item_id: input.item_id,
         idempotency_key: input.idempotency_key,
     };
-    let parent_tools = tools
-        .tool_set
-        .enabled_ids()
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
     match state
         .store
         .delegate_agent(parent.id, request, parent_tools)
@@ -5694,7 +5685,7 @@ pub(crate) async fn owner_queue(state: AppState, Query(query): Query<OwnerQueueQ
     }
 }
 
-/// A014: the bounded read model over the existing task tables. The queue
+/// The bounded read model over the existing task tables. The queue
 /// never writes; the only actions are the existing item routes.
 #[derive(Deserialize, Default)]
 pub(crate) struct WorkItemsQuery {
@@ -6100,7 +6091,7 @@ pub(crate) struct VerifyTaskItemRequest {
     notes: String,
 }
 
-/// A014: the owner verifies a work item from the queue.
+/// The owner verifies a work item from the queue.
 ///
 /// The decision is the store's own verification: the actor must sit in the
 /// same root tree as the item's lead and must not be the assignee. Nothing
@@ -7230,20 +7221,16 @@ mod tests {
     fn delegated_memory_tools_are_inherited_or_stripped_by_lifetime() {
         let parent = vec!["memory_search".into(), "memory_open".into()];
         let mut persistent = vec!["delegate_agent".into()];
-        assert!(attenuate_delegated_memory_tools(
-            "persistent",
-            &mut persistent,
-            &parent,
-        ));
+        attenuate_delegated_memory_tools("persistent", &mut persistent, &parent);
         assert!(persistent.iter().any(|tool| tool == "memory_search"));
         assert!(persistent.iter().any(|tool| tool == "memory_open"));
 
         let mut partial_parent_child = vec!["delegate_agent".into()];
-        assert!(attenuate_delegated_memory_tools(
+        attenuate_delegated_memory_tools(
             "persistent",
             &mut partial_parent_child,
             &["memory_search".into()],
-        ));
+        );
         assert!(
             partial_parent_child
                 .iter()
@@ -7261,11 +7248,7 @@ mod tests {
             "memory_open".into(),
             "memory_remember".into(),
         ];
-        assert!(attenuate_delegated_memory_tools(
-            "ephemeral",
-            &mut ephemeral,
-            &parent
-        ));
+        attenuate_delegated_memory_tools("ephemeral", &mut ephemeral, &parent);
         assert_eq!(ephemeral, ["delegate_agent"]);
     }
 
@@ -7494,7 +7477,7 @@ mod tests {
         assert!(unverified.contains("[unverified]"));
     }
 
-    /// A009 acceptance 6: every agent context states its own budget, today's
+    /// Every agent context states its own budget, today's
     /// spend and the amount left, for a main, a lead and a subagent.
     #[tokio::test]
     async fn every_agent_context_states_budget_spend_and_remaining() {

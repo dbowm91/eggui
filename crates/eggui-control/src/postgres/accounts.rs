@@ -50,7 +50,7 @@ impl PostgresControl {
         Ok(rows.iter().map(account_from_row).collect())
     }
 
-    /// H009: the content schema recorded for one account, if it was checked.
+    /// The content schema recorded for one account, if it was checked.
     pub async fn content_schema_of(&self, account_id: &str) -> Result<Option<i64>, ControlError> {
         let row = sqlx::query("SELECT content_schema_version FROM accounts WHERE id = $1")
             .bind(account_id)
@@ -153,7 +153,7 @@ impl PostgresControl {
         Ok(rows.iter().map(account_from_row).collect())
     }
 
-    /// H009: the accounts among one claimed batch that may still serve content.
+    /// The accounts among one claimed batch that may still serve content.
     ///
     /// The scheduler has already chosen its batch, so it must not read the whole
     /// account list to learn whether a row's account is still active: that read is

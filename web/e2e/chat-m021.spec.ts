@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { mockProviderUrl } from './test-config';
 
-// Chat M021 browser gate: the owner's first message must reach the
+// The owner's first message must reach the
 // conversation the route names.
 //
 // The symptom was already known and was fixed in the harness, not in the

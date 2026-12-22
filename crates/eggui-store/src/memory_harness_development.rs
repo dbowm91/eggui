@@ -1,4 +1,4 @@
-//! Durable M019 candidate, edit and canary lifecycle storage.
+//! Durable candidate, edit and canary lifecycle storage.
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -564,7 +564,7 @@ impl Store {
         }).await
     }
 
-    /// Grant only the read-only M019 log tool to its persistent, direct-child lead.
+    /// Grant only the read-only log tool to its persistent, direct-child lead.
     pub async fn ensure_memory_harness_log_tool(
         &self,
         root_id: String,
@@ -1196,7 +1196,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unmeasured_canary_is_kept_and_records_its_outcome() {
-        // Memory M022: a window whose production sample cannot be measured is
+        // A window whose production sample cannot be measured is
         // kept, not reverted, and the edit says `unmeasured` so the owner can
         // see that the window was never measured.
         let (_directory, store, bot_id, _baseline_id, profile_id, candidate_id, memory_before) =

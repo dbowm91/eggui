@@ -20,10 +20,14 @@ import {
   type WidgetPart
 } from '../../api';
 
+const closeGate = vi.hoisted(() => ({ promise: null as Promise<void> | null }));
+
 vi.mock('@modelcontextprotocol/ext-apps/app-bridge', () => {
   class FakeAppBridge {
     connect = vi.fn(async () => {});
-    close = vi.fn(async () => {});
+    close = vi.fn(async () => {
+      if (closeGate.promise) await closeGate.promise;
+    });
     teardownResource = vi.fn(async () => ({}));
     sendSandboxResourceReady = vi.fn(async () => {});
     sendToolInput = vi.fn(async () => {});
@@ -204,6 +208,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  closeGate.promise = null;
   cleanup();
   for (const shell of shells.splice(0)) shell.remove();
   document.body.style.overflow = '';
@@ -537,6 +542,47 @@ describe('PluginWidget busy sandbox', () => {
     unmount();
     await waitFor(() => expect(releaseSpy).toHaveBeenCalledWith('fixture', 'session-token'));
   });
+
+  it('releases a session token that arrives after the widget unmounts', async () => {
+    app.plugins = [plugin];
+    let resolveSession!: (value: PluginUiSession) => void;
+    const pending = new Promise<PluginUiSession>(resolve => { resolveSession = resolve; });
+    const sessionSpy = vi.spyOn(app, 'pluginWidgetSession').mockReturnValue(pending);
+    vi.spyOn(app, 'pluginWidgetHtml').mockResolvedValue('<html><body></body></html>');
+    const releaseSpy = vi.spyOn(app, 'releasePluginUiSession').mockResolvedValue();
+    const { container, unmount } = render(PluginWidget, { props: { widget } });
+    await waitFor(() => expect(sessionSpy).toHaveBeenCalledTimes(1));
+
+    unmount();
+    resolveSession(session);
+
+    await waitFor(() => expect(releaseSpy).toHaveBeenCalledWith('fixture', 'session-token'));
+    expect(container.querySelector('iframe')).toBeNull();
+  });
+
+  it('does not let a stale teardown clear a newer session iframe', async () => {
+    const { container } = await renderReady();
+    let releaseClose!: () => void;
+    closeGate.promise = new Promise<void>(resolve => { releaseClose = resolve; });
+
+    bridgeCapture.deps!.onTeardown();
+    await waitFor(() => expect(container.querySelector('iframe')).toBeNull());
+    const reload = container.querySelector('[aria-label="Reload widget"]') as HTMLButtonElement;
+    await fireEvent.click(reload);
+    await waitFor(() => expect(container.querySelector('.plugin-widget-frame')).not.toBeNull());
+
+    releaseClose();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(container.querySelector('.plugin-widget-frame')).not.toBeNull();
+    expect(container.querySelector('.plugin-widget-closed')).toBeNull();
+  });
+
+  it('bounds a hung teardown close with the teardown timeout', async () => {
+    const { container } = await renderReady();
+    closeGate.promise = new Promise<void>(() => {});
+    bridgeCapture.deps!.onTeardown();
+    await waitFor(() => expect(container.querySelector('.plugin-widget-closed')).not.toBeNull(), { timeout: 2500 });
+  });
 });
 
 describe('PluginWidget tool consent', () => {
@@ -627,6 +673,22 @@ describe('PluginWidget tool consent', () => {
       annotations: { readOnlyHint: true, idempotentHint: true }
     });
     await expect(bridgeCapture.deps!.toolHints?.('missing_tool')).resolves.toBeUndefined();
+  });
+
+  it('retries discovery after a failed lookup instead of caching an empty list', async () => {
+    stubWidgetSession();
+    vi.mocked(app.pluginTools)
+      .mockRejectedValueOnce(new Error('plugin offline'))
+      .mockResolvedValue({ plugin, tools: pluginTools });
+    const { container } = render(PluginWidget, { props: { widget, messageId: 'm1' } });
+    await waitFor(() => expect(container.querySelector('[aria-label="View widget fullscreen"]')).not.toBeNull());
+    expect(vi.mocked(app.pluginTools)).toHaveBeenCalledTimes(1);
+
+    await expect(bridgeCapture.deps!.toolHints?.('get_weather')).resolves.toEqual({
+      description: 'Current weather for a place.',
+      annotations: { readOnlyHint: true, idempotentHint: true }
+    });
+    expect(vi.mocked(app.pluginTools)).toHaveBeenCalledTimes(2);
   });
 });
 

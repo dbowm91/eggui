@@ -1,5 +1,5 @@
 /**
- * Space M008: the page checklist grammar.
+ * The page checklist grammar.
  *
  * This mirrors the store's `page_task_items` exactly, so the client and the
  * server agree on what a task item is and on the text that guards a toggle: a

@@ -747,27 +747,26 @@ fn revoke_pending_tx(
     now_ms: i64,
     reason: &str,
 ) -> rusqlite::Result<u64> {
-    let (insert_sql, update_sql, count) = match (bot_id, server_id, tool_name) {
+    let count = match (bot_id, server_id, tool_name) {
         (Some(bot), Some(server), Some(tool)) => {
             tx.execute("INSERT INTO bot_mcp_audit(bot_id,capability,server_id,tool_name,arguments_hash,run_id,approval_id,decision,reason,created_at_ms) SELECT bot_id,'mcp.invoke',server_id,tool_name,arguments_hash,requesting_run_id,id,'revoked',?4,?5 FROM bot_mcp_approvals WHERE bot_id=?1 AND server_id=?2 AND tool_name=?3 AND status='pending'",params![bot,server,tool,reason,now_ms])?;
-            ("","",tx.execute("UPDATE bot_mcp_approvals SET status='revoked',arguments_json=NULL,resolved_at_ms=?4 WHERE bot_id=?1 AND server_id=?2 AND tool_name=?3 AND status='pending'",params![bot,server,tool,now_ms])? as u64)
+            tx.execute("UPDATE bot_mcp_approvals SET status='revoked',arguments_json=NULL,resolved_at_ms=?4 WHERE bot_id=?1 AND server_id=?2 AND tool_name=?3 AND status='pending'",params![bot,server,tool,now_ms])?
         }
         (Some(bot), None, None) => {
             tx.execute("INSERT INTO bot_mcp_audit(bot_id,capability,server_id,tool_name,arguments_hash,run_id,approval_id,decision,reason,created_at_ms) SELECT bot_id,'mcp.invoke',server_id,tool_name,arguments_hash,requesting_run_id,id,'revoked',?2,?3 FROM bot_mcp_approvals WHERE bot_id=?1 AND status='pending'",params![bot,reason,now_ms])?;
-            ("","",tx.execute("UPDATE bot_mcp_approvals SET status='revoked',arguments_json=NULL,resolved_at_ms=?2 WHERE bot_id=?1 AND status='pending'",params![bot,now_ms])? as u64)
+            tx.execute("UPDATE bot_mcp_approvals SET status='revoked',arguments_json=NULL,resolved_at_ms=?2 WHERE bot_id=?1 AND status='pending'",params![bot,now_ms])?
         }
         (None, Some(server), Some(tool)) => {
             tx.execute("INSERT INTO bot_mcp_audit(bot_id,capability,server_id,tool_name,arguments_hash,run_id,approval_id,decision,reason,created_at_ms) SELECT bot_id,'mcp.invoke',server_id,tool_name,arguments_hash,requesting_run_id,id,'revoked',?3,?4 FROM bot_mcp_approvals WHERE server_id=?1 AND tool_name=?2 AND status='pending'",params![server,tool,reason,now_ms])?;
-            ("","",tx.execute("UPDATE bot_mcp_approvals SET status='revoked',arguments_json=NULL,resolved_at_ms=?3 WHERE server_id=?1 AND tool_name=?2 AND status='pending'",params![server,tool,now_ms])? as u64)
+            tx.execute("UPDATE bot_mcp_approvals SET status='revoked',arguments_json=NULL,resolved_at_ms=?3 WHERE server_id=?1 AND tool_name=?2 AND status='pending'",params![server,tool,now_ms])?
         }
         (None, None, None) => {
             tx.execute("INSERT INTO bot_mcp_audit(bot_id,capability,server_id,tool_name,arguments_hash,run_id,approval_id,decision,reason,created_at_ms) SELECT bot_id,'mcp.invoke',server_id,tool_name,arguments_hash,requesting_run_id,id,'revoked',?1,?2 FROM bot_mcp_approvals WHERE status='pending'",params![reason,now_ms])?;
-            ("","",tx.execute("UPDATE bot_mcp_approvals SET status='revoked',arguments_json=NULL,resolved_at_ms=?1 WHERE status='pending'",[now_ms])? as u64)
+            tx.execute("UPDATE bot_mcp_approvals SET status='revoked',arguments_json=NULL,resolved_at_ms=?1 WHERE status='pending'",[now_ms])?
         }
         _ => return Ok(0),
     };
-    let _ = (insert_sql, update_sql);
-    Ok(count)
+    Ok(count as u64)
 }
 fn row_grant(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotMcpToolGrant> {
     Ok(BotMcpToolGrant {

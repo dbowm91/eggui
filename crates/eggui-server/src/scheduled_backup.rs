@@ -1,7 +1,7 @@
-//! H016: the scheduled per-account backup.
+//! The scheduled per-account backup.
 //!
-//! H012 made a per-account bundle the restore story and recorded when each
-//! account was last backed up. H016 makes the backup happen on the
+//! Made a per-account bundle the restore story and recorded when each
+//! account was last backed up. The backup happens on the
 //! account's own interval instead of waiting for an operator to remember.
 //!
 //! The scheduled backup runs where the account is placed, under the same

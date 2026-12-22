@@ -1,4 +1,4 @@
-//! Integration M015: the metadata hash and the approval/quarantine state
+//! The metadata hash and the approval/quarantine state
 //! machine.
 //!
 //! The store owns the rows; this module owns the *meaning*. One canonical
@@ -10,9 +10,9 @@
 //!
 //! ```text
 //! absent ──observe(new hash)──▶ Quarantined ──approve(current hash)──▶ Approved
-//!    ▲                              ▲                                     │
-//!    │                              └──observe(changed hash)──┐           │
-//!    │                                                        ▼           │
+//!    ▲ ▲ │
+//!    │ └──observe(changed hash)──┐ │
+//!    │ ▼ │
 //!    └────────────delete server────────────────────────── Changed ◀──disable
 //! ```
 //!

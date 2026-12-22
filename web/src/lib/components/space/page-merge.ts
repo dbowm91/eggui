@@ -1,5 +1,5 @@
 /**
- * Space M007: the merge rule for an agent write that lands beside an open
+ * The merge rule for an agent write that lands beside an open
  * page.
  *
  * This is the one place where a client change touches the owner's text, so

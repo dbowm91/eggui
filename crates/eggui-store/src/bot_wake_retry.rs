@@ -1,4 +1,4 @@
-//! Bounded automatic retry classification for ordinary bot wakes (Bots M023).
+//! Bounded automatic retry classification for ordinary bot wakes.
 
 use super::continuity;
 
@@ -25,7 +25,7 @@ pub fn retryable_wake_error(code: &str) -> Option<bool> {
         | "provider_unauthorized"
         | "provider_forbidden"
         | "provider_response_too_large"
-        // Tools M005: a request-shape failure is terminal. Retrying a surface
+        // A request-shape failure is terminal. Retrying a surface
         // that cannot be expressed would spend the daily allowance proving it.
         | "invalid_model"
         | "invalid_messages"

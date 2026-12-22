@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Locator, type Page } from '@playwright/test';
 import { mockProviderUrl } from './test-config';
 
-// Chat M023 browser gate: the styling defects a phone reveals.
+// The phone reveals these styling defects.
 //
 // 1. The assistant action row carries one labelled action, "Save as page",
 //    beside three icon-only ones. The row's own rule gave every button a
@@ -130,8 +130,8 @@ test('the phone page list is not squeezed into a rail', async ({ page }) => {
   await page.locator('.space-editor-save').getByRole('button', { name: 'Save', exact: true }).click();
   await expect(page.getByText('Saved', { exact: true })).toBeVisible();
 
-  // M028: with no page open the phone shows the page list in the page
-  // itself, so the long title has room in the list the owner is looking at.
+  // With no page open, the phone shows the page list in the page itself,
+  // so the long title has room in the list the owner is looking at.
   await page.goto('/#/space/pages');
   const list = page.locator('.space-inline-pages');
   await expect(list).toBeVisible();

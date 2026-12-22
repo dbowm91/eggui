@@ -40,8 +40,8 @@ async function waitForPanel(page: Page, tab: string) {
 }
 
 /**
- * Chat M016: the extension summaries are live, so a measurement taken while
- * one of them still reads "loading" measures the wrong page.
+ * The extension summaries are live, so a measurement taken while one of
+ * them still reads "loading" measures the wrong page.
  */
 async function waitForExtensions(page: Page) {
   await expect(page.locator('.tools-extension-button')).toHaveCount(3, { timeout: 20_000 });
@@ -59,18 +59,16 @@ test('every settings tab is measured after its content has settled', async ({ pa
     const height = await page.locator('#settings-panel').evaluate(element => element.scrollHeight);
     heights[tab.id] = height;
     expect(height, tab.id + ' panel height').toBeGreaterThan(0);
-    // Chat M014's target is 2,400 for every tab. One exception, recorded
+    // The target is 2,400 for every tab. One exception is recorded
     // rather than assumed.
     //
-    // Memory: Chat M012's acceptance item 4 measures Memory and records it
-    // without a ceiling — its height is the owner's own memory rows, so it
-    // is 1,986 pixels on an empty data directory and 2,439 in the aggregate
-    // run, where other specs write memories first.
+    // Memory has no fixed ceiling because its height depends on the owner's
+    // own memory rows: 1,986 pixels on an empty data directory and 2,439 in
+    // the aggregate run, where other specs write memories first.
     //
     // Tools & extensions: the filter-first catalog took the tab from 9,396 to
-    // 2,514, and Chat M016 moved the browser, plugins and MCP blocks behind
-    // one extensions list, so the tab fits the 2,400 ceiling outright.
-    // See plans/closure/chat/016-status.md.
+    // 2,514, and the browser, plugins and MCP blocks now live behind one
+    // extensions list, so the tab fits the 2,400 ceiling outright.
     if (tab.id === 'memory') {
       expect(height, tab.id + ' panel height').toBeGreaterThan(0);
     } else {
@@ -153,8 +151,8 @@ test('the Tool catalog heading, the route and the per-category landmark names su
 /**
  * The Tools tab's residual used to live below the fold: the Browser card, the
  * Plugins card and the MCP server manager were what the ceiling decision
- * rested on. Chat M016 deferred those three behind one extensions list, so
- * the tab fits and this capture shows the whole tab.
+ * rested on. The browser, plugins and MCP manager now live behind one
+ * extensions list, so the tab fits and this capture shows the whole tab.
  *
  * This is its own test on purpose. Scrolling the panel changes the layout the
  * next tab is measured in, and that made the axe scan report a target-size

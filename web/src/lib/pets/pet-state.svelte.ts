@@ -1,4 +1,4 @@
-// Pets M001: the companion that follows one bot.
+// The companion that follows one bot.
 //
 // The binding is local: the sprite sheet belongs to the owner, not to the
 // server, and a pet carries no shared state. The server only ever sees the
@@ -360,6 +360,24 @@ class PetState {
       this.timers.delete(botId);
     }
     this.persist();
+  }
+
+  /** Drop session runtime on sign-out; saved placements stay local. */
+  reset(): void {
+    for (const timer of this.timers.values()) clearTimeout(timer);
+    this.timers.clear();
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = undefined;
+    }
+    this.bubbles = {};
+    this.alerts = {};
+    this.working = {};
+    this.runStatus = {};
+    this.seen.clear();
+    this.watching.clear();
+    this.workspaceTick = 0;
+    this.messageTick = 0;
   }
 
   /** A workspace change may mean the bot just spoke. */

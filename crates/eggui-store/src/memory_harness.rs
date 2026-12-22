@@ -1,4 +1,4 @@
-//! Memory M018: local-only, bounded harness profile and evaluation storage.
+//! Local-only, bounded harness profile and evaluation storage.
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;

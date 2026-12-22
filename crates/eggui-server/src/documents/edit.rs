@@ -41,7 +41,7 @@ pub fn edit(
         DocumentFormat::Xlsx => edit_xlsx(bytes, request, cancel),
         DocumentFormat::Pptx => Err(DocumentError::new(
             "document_edit_unsupported",
-            "PPTX editing is not available in this milestone.",
+            "PPTX editing is not available.",
         )),
         DocumentFormat::Md => Err(DocumentError::new(
             "document_edit_unsupported",

@@ -5,9 +5,9 @@ const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = 'http://127.0.0.1:' + port;
 const headers = { Origin: origin, 'Content-Type': 'application/json' };
 
-// Integration M019: the fixture holds the deep fanout's perspective search
-// open for a query carrying this marker, so the stop lands while the
-// searches are in flight rather than after the run has finished.
+// The fixture holds the deep fanout's perspective search open for a query
+// carrying this marker, so the stop lands while the searches are in flight
+// rather than after the run has finished.
 const HOLD_MARKER = 'm019 deep fanout hold fixture';
 
 async function createConnection(request: APIRequestContext, name: string) {

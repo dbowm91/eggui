@@ -1,4 +1,4 @@
-//! Bounded concurrency for the M011 parallel search workers.
+//! Bounded concurrency for the parallel search workers.
 //!
 //! A [`ConcurrencyGate`] is a small dynamic semaphore: it tracks a limit and
 //! an active count, and hands out permits that release on drop. Waiting is

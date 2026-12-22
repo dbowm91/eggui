@@ -8,7 +8,7 @@ import type {
 } from './api';
 
 /**
- * Coding M003: the exact ranges the server validates for CodeGG delegation.
+ * The exact ranges the server validates for CodeGG delegation.
  * Settings must not accept anything outside them.
  */
 export const codingDelegationRanges = {

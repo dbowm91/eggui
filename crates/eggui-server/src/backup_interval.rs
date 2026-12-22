@@ -1,4 +1,4 @@
-//! H016: the per-account backup interval.
+//! The per-account backup interval.
 //!
 //! ADR-0049 accepted 24 hours as the interval a hosted account is backed up
 //! on, with a shorter interval allowed per account and no longer one. This

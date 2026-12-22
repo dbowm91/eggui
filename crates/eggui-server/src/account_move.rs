@@ -1,4 +1,4 @@
-//! H012: the quiesced, verified account move.
+//! The quiesced, verified account move.
 //!
 //! ADR-0045 decides that a move stops accepting the account, waits for its
 //! runs to settle, closes the runtime, verifies the directory against a
@@ -55,7 +55,7 @@ pub struct Manifest {
 
 /// One attachment object recorded in the bundle manifest.
 ///
-/// H020: an S3 account's bytes stay in the bucket, so the bundle carries the
+/// An S3 account's bytes stay in the bucket, so the bundle carries the
 /// hashes and lengths that restore must verify before it trusts the tree.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ManifestAttachmentObject {
@@ -74,14 +74,14 @@ pub struct AttachmentSummary {
     pub object_count: i64,
     /// The total bytes represented by those objects.
     pub total_bytes: i64,
-    /// H020: the object hashes and lengths for an S3 account. Older bundles
+    /// The object hashes and lengths for an S3 account. Older bundles
     /// omit this field and deserialize to an empty list; an S3 import refuses
     /// such a bundle rather than claiming the bucket was verified.
     #[serde(default)]
     pub objects: Vec<ManifestAttachmentObject>,
 }
 
-/// H020: where import gets the bucket store that holds an S3 account's bytes.
+/// Where import gets the bucket store that holds an S3 account's bytes.
 // The Store and Unavailable variants are constructed by tests and callers that
 // do not resolve the process's configured bucket; the shipped CLI uses
 // Configured.
@@ -160,7 +160,7 @@ pub enum MoveError {
     Io(String),
     /// The control plane refused the write.
     Control(ControlError),
-    /// H020: an S3 bundle does not carry the object hashes import must verify.
+    /// An S3 bundle does not carry the object hashes import must verify.
     AttachmentHashesMissing {
         /// The account whose summary lacks the hashes.
         account_id: String,
@@ -169,21 +169,21 @@ pub enum MoveError {
         /// How many object entries the summary carried.
         found: i64,
     },
-    /// H020: an object the S3 bundle names is absent from the bucket.
+    /// An object the S3 bundle names is absent from the bucket.
     AttachmentObjectMissing {
         /// The account the object belongs to.
         account_id: String,
         /// The missing object's SHA-256.
         sha256: String,
     },
-    /// H020: an object in the bucket is corrupt or has an unexpected length.
+    /// An object in the bucket is corrupt or has an unexpected length.
     AttachmentObjectMismatch {
         /// The account the object belongs to.
         account_id: String,
         /// The object's SHA-256.
         sha256: String,
     },
-    /// H020: the S3 bucket could not be reached to verify the bundle.
+    /// The S3 bucket could not be reached to verify the bundle.
     AttachmentBackendUnavailable {
         /// The account whose objects could not be verified.
         account_id: String,
@@ -368,7 +368,7 @@ pub async fn export_account(
             )
         })?;
     let s3_backend = attachment_summary.backend == "s3";
-    // H020: an S3 account's bytes stay in the bucket; the manifest carries
+    // An S3 account's bytes stay in the bucket; the manifest carries
     // the object hashes and lengths so import can verify them before writing.
     let attachment_objects = if s3_backend {
         let mut objects = control
@@ -761,7 +761,7 @@ pub async fn import_account(
         });
     }
 
-    // H020: an S3 account's bytes live in the bucket. Verify every recorded
+    // An S3 account's bytes live in the bucket. Verify every recorded
     // hash and length before any account file is written to the target.
     if let Some(summary) = manifest.attachment_summaries.get(expected_account)
         && summary.backend == "s3"
@@ -782,7 +782,7 @@ pub async fn import_account(
     })
 }
 
-/// H020: verify an S3 account's recorded objects against its bucket.
+/// Verify an S3 account's recorded objects against its bucket.
 ///
 /// An old S3 bundle without hashes is refused with a named error, a missing
 /// or mismatched object is refused before the target is written, and a

@@ -132,13 +132,13 @@ pub enum GenerationEventKind {
     AttachmentGrounding {
         items: Vec<AttachmentGroundingItem>,
     },
-    /// Non-terminal: progress during model-invoked tool execution (Integration M002).
+    /// Non-terminal: progress during model-invoked tool execution.
     ToolActivity {
         phase: String,
         label: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         evidence_id: Option<String>,
-        /// M011: groups parallel per-aspect worker progress. Additive; old rows
+        /// Groups parallel per-aspect worker progress. Additive; old rows
         /// parse with `None`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         aspect_id: Option<String>,
@@ -149,7 +149,7 @@ pub enum GenerationEventKind {
         source_message_id: Option<String>,
     },
     /// Non-terminal: one validated coding deliverable captured after a
-    /// completed `build_software` call (Coding M004). Additive over event
+    /// completed `build_software` call. Additive over event
     /// version 1; a client that does not know the kind ignores it. The event
     /// carries display metadata only: no workspace path, no artifact path and
     /// no file bytes. The persisted `coding_artifact` message part is the
@@ -165,7 +165,7 @@ pub enum GenerationEventKind {
         previewable: bool,
     },
     /// Non-terminal: the run asked the owner one or more structured questions
-    /// and is waiting for the answers (Questions M001). The questions travel
+    /// and is waiting for the answers. The questions travel
     /// with the event so a client can render the card without a second
     /// request, and the question id is the handle the answer route takes.
     /// Additive over event version 1; a client that does not know the kind
@@ -216,7 +216,7 @@ pub struct ToolCallReady {
     pub arguments: String,
 }
 
-/// One structured question the run is waiting on (Questions M001).
+/// One structured question the run is waiting on.
 ///
 /// The prompt is the question the agent asked. The options are the choices
 /// the agent offered; the owner may pick one, type their own answer, or skip
@@ -302,12 +302,12 @@ pub struct ResearchPaperArtifact {
     pub source_count: u32,
     #[serde(default)]
     pub verification: ResearchPaperVerification,
-    /// Deterministic citation-audit result (M008). Optional so old artifacts
+    /// Deterministic citation-audit result. Optional so old artifacts
     /// parse unchanged; `verified` now means the verifier returned and this
     /// audit passed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit: Option<ResearchAudit>,
-    /// Additional rendered formats beyond the primary PDF (M012). Optional so
+    /// Additional rendered formats beyond the primary PDF. Optional so
     /// old artifacts and old export bundles parse unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exports: Vec<ResearchPaperExport>,
@@ -382,7 +382,7 @@ impl RunStatus {
     }
 }
 
-/// Evidence bundle produced by the M010 search subagent.
+/// Evidence bundle produced by the search subagent.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct ResearchBundle {
     pub id: String,
@@ -854,7 +854,7 @@ pub struct MessageRecord {
     pub created_at_ms: i64,
 }
 
-/// Bots M016: one message of a closed prefix. The archived timestamp is the
+/// One message of a closed prefix. The archived timestamp is the
 /// only difference from a live `MessageRecord`, and it is returned only by the
 /// archived-transcript view.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
@@ -932,7 +932,7 @@ pub struct RunRecord {
     pub project_instructions_snapshot: Option<String>,
     #[serde(default)]
     pub memory_snapshot: Option<String>,
-    /// Provider M004: the canonical thinking level sent as `reasoning_effort`.
+    /// The canonical thinking level sent as `reasoning_effort`.
     /// `None` means the request omitted the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<String>,

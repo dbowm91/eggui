@@ -13,7 +13,7 @@
   const projectFolder = $derived(app.currentFolder);
   const effectiveContext = $derived(app.effectiveContext);
 
-  // Bots M008: the Context toggle exists only for a bot's conversation, and the
+  // The Context toggle exists only for a bot's conversation, and the
   // preview belongs to that bot. It is read-only and never becomes a message.
   const bot = $derived(app.botForConversation(app.selectedConversationId));
   const botId = $derived(bot?.id ?? '');
@@ -26,7 +26,7 @@
     botBinding ? botConnectionLabel(botBinding.connectionId, app.connections) : ''
   );
 
-  // Memory M024: one label per contract section name. The map is a total
+  // One label per contract section name. The map is a total
   // Record, so a section the contract can name cannot render an empty heading.
   const sectionLabels: Record<BotContextSectionName, string> = {
     summary: 'Summary',
@@ -41,7 +41,7 @@
     tail: 'Recent tail'
   };
 
-  // Bots M012: a wake composes a different shape than an owner turn — it
+  // A wake composes a different shape than an owner turn — it
   // retrieves against its trigger and reason, and it carries the outcomes
   // section. The panel defaults to the owner turn, which is the next run the
   // owner will actually send.
@@ -64,7 +64,7 @@
     });
   });
 
-  // Integration M015: the MCP consent belongs to the open conversation. It is
+  // The MCP consent belongs to the open conversation. It is
   // read when the panel opens or the conversation changes, not on every run.
   $effect(() => {
     const id = app.selectedConversationId;
@@ -496,7 +496,7 @@
 </aside>
 
 <style>
-  /* Bots M008: the inspector is a read-only list of bounded sections. */
+  /* The inspector is a read-only list of bounded sections. */
   .bot-context-sections {
     display: grid;
     gap: 8px;

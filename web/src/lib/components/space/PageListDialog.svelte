@@ -5,7 +5,7 @@
   import PageTree from './PageTree.svelte';
   import { withoutStyle } from '../ui/props';
 
-  // M027: on a phone the page tree is a full-screen sheet. The inline tree
+  // On a phone the page tree is a full-screen sheet. The inline tree
   // is a strip too short to reach most pages, so the phone opens a list that
   // holds every page and keeps the tree's own keyboard handling.
   let {

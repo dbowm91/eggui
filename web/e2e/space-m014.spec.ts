@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 
-// Space M014 browser gate: the page is a document, not a split editor.
+// The browser gate checks that the page is a document, not a split editor.
 //
 // The owner asked for an editor for people who do not know Markdown: no source
 // pane, no Markdown on screen, one centred document column, and the page

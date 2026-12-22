@@ -1,4 +1,4 @@
-//! Bounded retrieval worker for the M010 `research` provider tool.
+//! Bounded retrieval worker for the `research` provider tool.
 //!
 //! One worker handles one question or aspect. It plans a query portfolio,
 //! resolves deterministic targets, searches and filters, reads a bounded set
@@ -172,7 +172,7 @@ pub struct WorkerRequest<'a> {
     /// The same setting the main web-search handler reads: the labelled weak
     /// fallback is reachable only while it is on.
     pub degraded_fallback_enabled: bool,
-    /// Bots M007: the ledger handle for the bot run that owns this worker. It
+    /// The ledger handle for the bot run that owns this worker. It
     /// is a no-op whenever the run is not a bot's.
     pub bot_sink: crate::bots::budget::BotUsageSink,
 }
@@ -248,7 +248,7 @@ struct Worker {
     output_tokens: u64,
     aborted: bool,
     started: Instant,
-    /// Bots M007: one ledger handle for the run that owns this worker.
+    /// One ledger handle for the run that owns this worker.
     bot_sink: crate::bots::budget::BotUsageSink,
 }
 
@@ -1540,7 +1540,7 @@ impl Worker {
         .await
         {
             Ok(text) => {
-                // Bots M007: every provider request this worker actually made
+                // Every provider request this worker actually made
                 // appends one Usage event and is charged once by its sequence.
                 self.bot_sink
                     .record(&self.state, text.input_tokens, text.output_tokens)
@@ -1729,7 +1729,7 @@ impl Worker {
     }
 }
 
-/// M010's tool-facing worker deadline cap. The `research` handler takes the
+/// The tool-facing worker deadline cap. The `research` handler takes the
 /// smaller of the run's remaining deadline and this cap.
 pub fn worker_deadline_cap(tier: SearchTier) -> Duration {
     match tier {

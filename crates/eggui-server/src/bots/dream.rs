@@ -15,16 +15,16 @@ pub(crate) const DREAM_TRIGGER: &str = "dream";
 pub(crate) const DREAM_REASON: &str =
     "Dream cycle: reconcile memory, record contradictions, and refresh continuity.";
 pub(crate) const OWNER_DREAM_REASON: &str = "Dream cycle requested by the owner.";
-/// Bots M009: the minimum interval between two dreams, whatever the trigger.
+/// The minimum interval between two dreams, whatever the trigger.
 pub(crate) const DREAM_MIN_INTERVAL_MS: i64 = 60 * 60 * 1000;
-/// Bots M009: the number of completed wakes since the last dream that makes the
+/// The number of completed wakes since the last dream that makes the
 /// next pass due.
 pub(crate) const DREAM_COMPLETED_WAKES: i64 = 12;
-/// Bots M015: consecutive failed dreams after which dreaming pauses until the
+/// Consecutive failed dreams after which dreaming pauses until the
 /// model binding changes.
 pub(crate) const DREAM_MAX_CONSECUTIVE_FAILURES: i64 = 5;
 
-/// The three M009 dream triggers, all measured against `last_dream_at_ms`.
+/// The three dream triggers, all measured against `last_dream_at_ms`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct DreamTriggers {
     /// (a) The `dream_hour` floor has passed since the last dream.
@@ -136,7 +136,7 @@ pub(crate) async fn schedule_due(state: &AppState) {
         else {
             continue;
         };
-        // Bots M015: a dream that could only fail on a missing connection is
+        // A dream that could only fail on a missing connection is
         // never enqueued. It writes no transcript, spends no wake cap and does
         // not count as a failure; the next pass retries once the connection is
         // valid again.
@@ -218,7 +218,7 @@ pub(crate) async fn on_wake_settled(state: &AppState, wake: &BotWakeRecord) {
         return;
     }
     if wake.state != "completed" {
-        // Bots M015: a dream that ran and failed backs off in the store; the
+        // A dream that ran and failed backs off in the store; the
         // fifth consecutive failure pauses dreaming and earns one notice.
         if matches!(wake.state.as_str(), "failed" | "cancelled") {
             notify_dream_paused(state, wake).await;
@@ -259,7 +259,7 @@ pub(crate) async fn on_wake_settled(state: &AppState, wake: &BotWakeRecord) {
     state.workspace_notify.notify_waiters();
 }
 
-/// Bots M015: exactly one owner notice when consecutive failures pause
+/// Exactly one owner notice when consecutive failures pause
 /// dreaming. The settlement transaction writes `dream_notice_at_ms` at the same
 /// instant as `finished_at_ms`, so the equality check identifies the crossing
 /// settle and a retry, restart or re-settle cannot repeat the notice.
@@ -567,7 +567,7 @@ mod tests {
             .await
             .unwrap();
         let bot = state.store.create_bot(Some(name.into())).await.unwrap();
-        // Bots M015: the scheduler now pre-checks the provider connection, so
+        // The scheduler now pre-checks the provider connection, so
         // a test binding must name a real one.
         let connection = state
             .providers

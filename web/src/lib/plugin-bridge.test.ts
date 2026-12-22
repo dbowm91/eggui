@@ -301,6 +301,22 @@ describe('widget tool call consent', () => {
     expect(confirmCall.mock.calls[0][0]).toMatchObject({ destructive: true });
   });
 
+  it('treats a failed hint lookup as unknown and never remembers a benign-looking call', async () => {
+    const bridge = fakeBridge() as unknown as WidgetBridge;
+    const confirmCall = confirmMock('chat');
+    const callTool = vi.fn(async () => ({ content: [], isError: false }));
+    const toolHints = vi.fn(async () => {
+      throw new Error('plugin offline');
+    });
+    installWidgetBridgeHandlers(bridge, deps({ confirmCall, callTool, toolHints }));
+
+    await bridge.oncalltool?.({ name: 'get_weather', arguments: {} });
+    await bridge.oncalltool?.({ name: 'get_weather', arguments: {} });
+
+    expect(confirmCall).toHaveBeenCalledTimes(2);
+    expect(confirmCall.mock.calls[0][0]).toMatchObject({ destructive: true, readOnly: false });
+  });
+
   it('returns an API failure as a thrown JSON-RPC error', async () => {
     const bridge = fakeBridge() as unknown as WidgetBridge;
     installWidgetBridgeHandlers(bridge, deps({

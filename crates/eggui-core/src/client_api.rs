@@ -448,7 +448,7 @@ mod tests {
 
     #[test]
     fn a_context_section_name_wire_string_matches_its_serde_name() {
-        // Memory M024: the section enum carries its wire name twice, once as
+        // The section enum carries its wire name twice, once as
         // the serde rename and once as the accessor. A drift between the two
         // would put a section on the wire under a name the contract cannot
         // type, so the two lists are checked against each other.
@@ -528,7 +528,7 @@ mod tests {
             .map(|name| name.trim_end_matches(','))
             .filter(|name| !name.is_empty())
             .collect();
-        // Memory M024: this count is the inventory of wire DTOs the client
+        // This count is the inventory of wire DTOs the client
         // consumes. It is a deliberate tripwire: growing the list means the
         // client contract changed and the schema and the generated types have
         // to be regenerated with it.

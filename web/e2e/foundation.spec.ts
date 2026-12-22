@@ -1226,8 +1226,8 @@ test('model web search runs through the framed MCP contract and keeps one clean 
   await page.goto('/');
   const conversationId = await newChat(page);
   await chooseModel(page, connection.name, 'tool-loop-model');
-  // Chat M017: the composer carries no web-search control. The per-chat
-  // switch lives in the Instructions panel and the global switch in Settings.
+  // The composer carries no web-search control. The per-chat switch lives in
+  // the Instructions panel and the global switch in Settings.
   await expect(page.getByRole('button', { name: /web search for this conversation/ })).toHaveCount(0);
   await page.getByRole('button', { name: 'Instructions' }).click();
   const webToggle = page.getByRole('checkbox', { name: /Let the model search the web/ });
@@ -1253,8 +1253,8 @@ test('model web search runs through the framed MCP contract and keeps one clean 
   const advertisedTools = (lastRequest.tools ?? [])
     .map(tool => tool.function.name)
     .filter(name => !name.startsWith('plugin__'));
-  // Tools M007: a chat round carries the core set plus what this run loaded, so
-  // the search tools arrive through `tool_search` and the rest stay out of it.
+  // A chat round carries the core set plus what this run loaded, so the search
+  // tools arrive through `tool_search` and the rest stay out of it.
   expect(advertisedTools).toContain('tool_search');
   expect(advertisedTools).toContain('web_search');
   expect(advertisedTools).toContain('fetch');
@@ -1492,8 +1492,8 @@ test('web search is on for new chats and can be disabled globally in Settings', 
     const toolNames = lastRequest.tools?.map(tool => tool.function.name) ?? [];
     expect(toolNames).not.toContain('web_search');
     expect(toolNames).not.toContain('fetch');
-    // Tools M007: a chat round carries only the core set, and the discovery tool
-    // is part of it, so turning web search off leaves the run able to load tools.
+    // A chat round carries only the core set, including the discovery tool, so
+    // turning web search off leaves the run able to load tools.
     expect(toolNames).toContain('tool_search');
   } finally {
     await request.patch('/api/v1/settings', { headers, data: { web_search_enabled: true } });

@@ -122,12 +122,12 @@ pub(crate) async fn reap_stale(profile: &Path) {
     };
     if pid != std::process::id() {
         let command = std::process::Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "command="])
+            .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
             .output()
             .ok()
             .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
             .unwrap_or_default();
-        if command.contains(&profile.display().to_string()) {
+        if command_line_names_profile(&command, profile) {
             // SAFETY: a single pid from our own profile record, verified above.
             unsafe {
                 libc::kill(pid as i32, libc::SIGKILL);
@@ -136,6 +136,42 @@ pub(crate) async fn reap_stale(profile: &Path) {
         }
     }
     let _ = tokio::fs::remove_file(&path).await;
+}
+
+/// True only when the flattened command line passes this exact profile as its
+/// `--user-data-dir` value. A substring test would let `profile-a` kill a
+/// `profile-a2` process after pid reuse.
+fn command_line_names_profile(command: &str, profile: &Path) -> bool {
+    const FLAG: &str = "--user-data-dir=";
+    let profile = profile.display().to_string();
+    command.match_indices(FLAG).any(|(index, _)| {
+        let before = &command[..index];
+        if before
+            .chars()
+            .next_back()
+            .is_some_and(|character| !character.is_whitespace())
+        {
+            return false;
+        }
+        let rest = &command[index + FLAG.len()..];
+        let (rest, quote) = match rest.strip_prefix('"') {
+            Some(stripped) => (stripped, Some('"')),
+            None => match rest.strip_prefix('\'') {
+                Some(stripped) => (stripped, Some('\'')),
+                None => (rest, None),
+            },
+        };
+        let Some(after) = rest.strip_prefix(&profile) else {
+            return false;
+        };
+        match quote {
+            Some(quote) => after.starts_with(quote),
+            None => after
+                .chars()
+                .next()
+                .is_none_or(|character| character.is_whitespace()),
+        }
+    })
 }
 
 /// One running browser process and the facts needed to talk to it.
@@ -352,6 +388,31 @@ mod tests {
         assert_eq!(parse_active_port("0\n/devtools/browser/x"), None);
         assert_eq!(parse_active_port("51234\n/json/version"), None);
         assert_eq!(parse_active_port("not-a-port\n/devtools/browser/x"), None);
+    }
+
+    #[test]
+    fn stale_browser_matching_requires_the_exact_profile_argument() {
+        let profile = Path::new("/tmp/eggui/profile-a");
+        assert!(command_line_names_profile(
+            "/Applications/Google Chrome --headless --user-data-dir=/tmp/eggui/profile-a --remote-debugging-port=0",
+            profile
+        ));
+        assert!(command_line_names_profile(
+            "chrome --user-data-dir=\"/tmp/eggui/profile-a\" --headless",
+            profile
+        ));
+        assert!(!command_line_names_profile(
+            "chrome --user-data-dir=/tmp/eggui/profile-a2 --headless",
+            profile
+        ));
+        assert!(!command_line_names_profile(
+            "chrome --other-user-data-dir=/tmp/eggui/profile-a",
+            profile
+        ));
+        assert!(!command_line_names_profile(
+            "chrome --profile-directory=/tmp/eggui/profile-a",
+            profile
+        ));
     }
 
     #[tokio::test]

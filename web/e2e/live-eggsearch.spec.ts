@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { mockProviderOrigin, mockProviderUrl, toolResults } from './test-config';
 
-// The live gate for Integration M016/M017. It is opt-in: it needs a real
+// The live gate is opt-in: it needs a real
 // Eggsearch 0.4.5 server, so it only runs when EGGUI_LIVE_EGGSEARCH_URL names
 // one. The hermetic fixture gate lives in eggsearch-surface.spec.ts.
 //

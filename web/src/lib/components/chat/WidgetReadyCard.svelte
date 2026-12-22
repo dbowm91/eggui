@@ -4,7 +4,7 @@
   import { pluginLabel } from '../../plugins';
 
   /**
-   * M006: a `widget_ready` part seen while the run is still streaming. The
+   * A `widget_ready` part seen while the run is still streaming. The
    * interactive iframe mounts only once the widget is in its final container,
    * so this card must stay cheap: no sandbox session and no controls.
    */

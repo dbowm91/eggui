@@ -6,7 +6,7 @@ const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
 const headers = { Origin: origin, 'Content-Type': 'application/json' };
 
-// Coding M003: settings round-trip plus a fixture-rendered activity stream and result card.
+// Settings round-trip, a fixture-rendered activity stream and a result card.
 test.describe.configure({ timeout: 120_000 });
 
 const codingSection = 'section[aria-labelledby="coding-title"]';

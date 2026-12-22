@@ -6,13 +6,12 @@ const origin = `http://127.0.0.1:${port}`;
 const mockRoot = mockProviderUrl.replace(/\/v1$/, '');
 const headers = { Origin: origin, 'Content-Type': 'application/json' };
 
-// Coding M009: the workspace tools are available only for a conversation that
-// owns a workspace, and their activity rows carry the `workspace` phase. The six
-// catalog entries share one provider-facing `workspace` wire, so that is the name
-// a round advertises and a discovery loads. The browser gate covers
+// Workspace tools are available only for a conversation that owns a
+// workspace, and their activity rows carry the `workspace` phase. The six
+// catalog entries share one provider-facing `workspace` wire, so that is the
+// name a round advertises and a discovery loads. The browser gate covers
 // list/write/read/search. `exec` needs a real VM, so it is covered by the
-// supervisor's fixture tests and the live latency measurement rather than by this
-// gate.
+// supervisor's fixture tests and the live latency measurement rather than here.
 test.describe.configure({ timeout: 150_000 });
 
 async function waitForShell(page: Page) {
@@ -122,7 +121,7 @@ test('workspace tools run inside a workspace and render the workspace phase', as
       messages: Array<{ role: string; content?: unknown }>;
     };
     const names = (body.tools ?? []).map(tool => String(tool.function?.name ?? ''));
-    // Tools M007: the merged wire is what the round carries, by discovery.
+    // The merged wire is what the round carries, by discovery.
     expect(names).toContain('workspace');
     const results = toolResults(body.messages)
       .map(message => JSON.parse(String(message.content)) as Record<string, unknown>);

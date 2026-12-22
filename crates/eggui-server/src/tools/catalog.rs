@@ -1,4 +1,4 @@
-//! Tools M001: the code-defined catalog of provider-facing tools.
+//! The code-defined catalog of provider-facing tools.
 //!
 //! Every tool that can appear in a provider request registers exactly one
 //! [`ToolSpec`] here. The catalog is the single source of truth for per-tool
@@ -101,7 +101,7 @@ pub enum Requirement {
     SearchReady,
     /// The bounded `research` worker is enabled.
     ResearchSubagent,
-    /// The Eggsearch server advertised `knowledge_brief` (Integration M017).
+    /// The Eggsearch server advertised `knowledge_brief`.
     /// A 0.4.4 server and a preset that hides the tool both fail here.
     KnowledgeBriefReady,
     /// The run's memory policy allows memory operations.
@@ -111,7 +111,7 @@ pub enum Requirement {
     /// A direct owner chat or bot wake, but not an agent or scheduled run.
     OwnerChatOrBot,
     /// This run may propose a revision: a scheduled page refresh, or a direct
-    /// owner chat whose conversation carries a page id (Space M007).
+    /// owner chat whose conversation carries a page id.
     PageProposalScope,
     /// An ordinary or bot chat may create a scheduled task.
     ScheduleCreation,
@@ -131,11 +131,11 @@ pub enum Requirement {
     BotIdentity,
     /// The conversation opted into plugin tools.
     PluginsConsented,
-    /// At least one MCP tool is approved and the client is present
-    /// (Integration M015). A settings change is applied to the next run.
+    /// At least one MCP tool is approved and the client is present.
+    /// A settings change is applied to the next run.
     McpApproved,
-    /// The browser master switch is on and an installed browser is present
-    /// (Integration M014). Computed by the server; the catalog is the only
+    /// The browser master switch is on and an installed browser is present.
+    /// Computed by the server; the catalog is the only
     /// consumer, so there is no second exposure decision outside it.
     BrowserReady,
     DelegationAllowed,
@@ -243,7 +243,7 @@ impl Requirement {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ToolAvailability {
     pub eggsearch_ready: bool,
-    /// Integration M017: the Eggsearch client is present, web search is on
+    /// The Eggsearch client is present, web search is on
     /// and the last probe advertised `knowledge_brief`. It is a hard fact,
     /// never an owner toggle.
     pub knowledge_brief_ready: bool,
@@ -262,15 +262,15 @@ pub struct ToolAvailability {
     pub scheduled: bool,
     /// The scheduled task belongs to a page refresh.
     pub page_refresh: bool,
-    /// Space M007: this run is a direct owner chat whose conversation carries
+    /// This run is a direct owner chat whose conversation carries
     /// a page id, so it may propose a revision of that page.
     pub page_chat: bool,
     pub plugins_allowed: bool,
-    /// Integration M015: the MCP host is attached, the kill switch is on and at
+    /// The MCP host is attached, the kill switch is on and at
     /// least one tool is approved. Per-conversation consent and bot grants are
     /// enforced at dispatch, not here, so a refusal can name the exact reason.
     pub mcp_allowed: bool,
-    /// Integration M014: the `browser_enabled` master switch is on and one of
+    /// The `browser_enabled` master switch is on and one of
     /// the supported browsers is installed. It is a hard fact, never a per-run
     /// owner toggle; the nine catalog entries stay individually disableable.
     pub browser_ready: bool,
@@ -322,7 +322,7 @@ impl ToolAvailability {
     }
 }
 
-/// Whether the milestone that builds a tool has landed. A pending tool is
+/// Whether a tool has been built yet. A pending tool is
 /// listed with its reason and can never be enabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildState {
@@ -363,7 +363,7 @@ pub enum ToolBudgetClass {
     None,
 }
 
-/// Tools M007: whether a run is given this entry in its first round.
+/// Whether a run is given this entry in its first round.
 ///
 /// The tier is not a popularity or cost ranking. ADR-0038 decision 2 defines it
 /// structurally: an entry is `Core` only when the run's own loop would dead-end
@@ -388,7 +388,7 @@ pub enum CoreReason {
     RunProtocol,
     /// It is how the run talks to the owner.
     TalkToOwner,
-    /// It is the memory-write path Memory M023 selected for this run.
+    /// It is the memory-write path selected for this run.
     MemoryWritePath,
     /// It is the surface's own mechanism: a deep-research run's worker.
     SurfaceMechanism,
@@ -402,7 +402,7 @@ pub enum CoreReason {
 #[derive(Debug)]
 pub struct ToolSpec {
     pub id: &'static str,
-    /// Tools M006: the provider-facing tool this entry is an action of. Equal
+    /// The provider-facing tool this entry is an action of. Equal
     /// to `id` when the entry is its own tool.
     pub wire: &'static str,
     /// The action name inside `wire`, or `None` when the entry is its own
@@ -423,7 +423,7 @@ pub struct ToolSpec {
     pub execution: ToolExecution,
     /// The per-run counter reserved before concurrent dispatch.
     pub budget: ToolBudgetClass,
-    /// Tools M007: round-1 advertisement on an owner-steered chat, which is
+    /// Round-1 advertisement on an owner-steered chat, which is
     /// what the Settings page reports (ADR-0038 decision 2).
     pub tier: ToolTier,
     /// Surfaces other than an owner-steered chat where this entry is core
@@ -453,13 +453,13 @@ impl ToolSpec {
         self.action.is_some()
     }
 
-    /// Tools M007: true when this entry is advertised in the first round on
+    /// True when this entry is advertised in the first round on
     /// every surface it can reach.
     pub const fn is_core(&self) -> bool {
         matches!(self.tier, ToolTier::Core)
     }
 
-    /// Tools M007: true when this entry is core on a run whose mask is
+    /// True when this entry is core on a run whose mask is
     /// `surfaces`. A core entry is core everywhere it is available; a
     /// surface-core entry adds the surfaces named in `core_on`.
     pub const fn is_core_on(&self, surfaces: SurfaceMask) -> bool {
@@ -1159,7 +1159,7 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "bot_check",
-        // M006: its `name` parameter is a check name, not a bot name, and the
+        // Its `name` parameter is a check name, not a bot name, and the
         // two schemas are incompatible, so the wire cannot carry both without
         // oneOf. It stays its own tool.
         wire: "bot_check",
@@ -1428,9 +1428,9 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "manage_agent",
-        // M006: it already takes an `action` of its own (pause, archive, ...),
+        // It already takes an `action` of its own (pause, archive, ...),
         // which cannot share a wire with the discriminator. It stays its own
-        // tool; see the closure record's split list.
+        // tool; it stays separate.
         wire: "manage_agent",
         action: None,
         name: "Manage an agent",
@@ -1450,7 +1450,7 @@ pub const CATALOG: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "manage_subagent",
-        // M006: same `action` collision as manage_agent.
+        // Same `action` collision as manage_agent.
         wire: "manage_subagent",
         action: None,
         name: "Manage a subagent",
@@ -1811,7 +1811,7 @@ mod tests {
         }
     }
 
-    /// Tools M007: the rule is data, and the data agrees with itself.
+    /// The rule is data, and the data agrees with itself.
     ///
     /// The biconditional is the contract: an entry is core exactly when it
     /// names the clause of ADR-0038 decision 2 that it satisfies. A new entry
@@ -1918,7 +1918,7 @@ mod tests {
         }
     }
 
-    /// Tools M007: the rule, applied to every surface, rather than a frozen list.
+    /// The rule, applied to every surface, rather than a frozen list.
     #[test]
     fn the_core_set_covers_every_surface_and_stays_smaller_than_the_whole_set() {
         for deep in [false, true] {
@@ -1995,7 +1995,7 @@ mod tests {
         }
     }
 
-    /// Tools M006: the mapping is the invariant, not the spelling.
+    /// The mapping is the invariant, not the spelling.
     ///
     /// Every entry names exactly one wire and one action; an entry that is its
     /// own tool is its own wire; a merged wire has at least two actions; and the
@@ -2051,7 +2051,7 @@ mod tests {
             const SURFACE_EXCEPTIONS: &[(&str, &str)] = &[
                 ("agent_lifecycle", "manage_subagent"),
                 ("agent_messages", "answer_agent"),
-                // Space M009: the `page` wire spans owner, scheduled, and bot surfaces.
+                // The `page` wire spans owner, scheduled, and bot surfaces.
                 // read actions are widened to CHAT | SCHEDULED | BOT so a
                 // refresh run can read the page it refreshes. The write
                 // writes allow CHAT | BOT and the proposal action is
@@ -2076,17 +2076,17 @@ mod tests {
             }
         }
 
-        // The plan's claim, as a measurement rather than a name list: of the 33
+        // The count claim, as a measurement rather than a name list: of the 33
         // entries it counted, 30 merge into 7 wire tools; `manage_agent`,
         // `manage_subagent` and `bot_check` stay their own tools for the
-        // conflicts the closure record lists. A name list here would be the M001
+        // conflicts the split list records. A name list here would be the earlier
         // snapshot over again; the counts are what a merge has to preserve.
         let merged_entries = CATALOG.iter().filter(|spec| spec.is_merged()).count();
         let merged_wires = wires
             .values()
             .filter(|entries| entries.iter().any(|entry| entry.is_merged()))
             .count();
-        // Space M008 added `page_check_item`, the eighth action of the page
+        // Added `page_check_item`, the eighth action of the page
         // wire, so the merged count is one higher than the snapshot above.
         assert_eq!(merged_entries, 38);
         assert_eq!(merged_wires, 8);

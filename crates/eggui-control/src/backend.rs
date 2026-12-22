@@ -890,6 +890,26 @@ impl ControlStore {
             }
         }
     }
+    pub async fn set_server_settings_audited(
+        &self,
+        settings: &[(String, String)],
+        actor: Option<&str>,
+        source: Option<&str>,
+        now: i64,
+    ) -> Result<(), ControlError> {
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .set_server_settings_audited(settings, actor, source, now)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .set_server_settings_audited(settings, actor, source, now)
+                    .await
+            }
+        }
+    }
     pub async fn insert_session_audited(
         &self,
         session: &Session,

@@ -13,7 +13,7 @@
     errors?: Partial<Record<SettingsTabId, string>>;
   } = $props();
 
-  // Chat M019: the strip is a 766-pixel row of seven tabs in a 358-pixel
+  // The strip is a 766-pixel row of seven tabs in a 358-pixel
   // window, so the selected tab can sit outside the viewport on a deep link.
   // Bring it into the strip's visible range without moving the page itself:
   // 'nearest' on the block axis keeps the page where the owner left it.

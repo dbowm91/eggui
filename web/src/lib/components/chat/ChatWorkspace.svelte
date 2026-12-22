@@ -10,7 +10,7 @@
   import MessageList from './MessageList.svelte';
   import DocumentViewer from './DocumentViewer.svelte';
 
-  // Bots M008: the Context inspector exists only for a bot's one conversation.
+  // The Context inspector exists only for a bot's one conversation.
   const botConversation = $derived(app.botForConversation(app.selectedConversationId));
 
   const liveStatus = $derived(

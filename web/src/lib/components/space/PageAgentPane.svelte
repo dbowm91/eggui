@@ -11,7 +11,7 @@
   import PageComposer from './PageComposer.svelte';
 
   /**
-   * Space M007: the agent beside the page.
+   * The agent beside the page.
    *
    * The pane owns a conversation selection for as long as it is open, and it
    * gives the selection back when it closes. The page stays the primary

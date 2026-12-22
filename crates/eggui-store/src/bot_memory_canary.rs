@@ -1,4 +1,4 @@
-//! Bounded, read-only metadata samples for M022 memory canary decisions.
+//! Bounded, read-only metadata samples for memory canary decisions.
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 

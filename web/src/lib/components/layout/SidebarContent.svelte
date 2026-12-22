@@ -48,7 +48,7 @@
 
   let { scope = 'sidebar' }: { scope?: string } = $props();
 
-  // H001: the owner menu names the signed-in account.
+  // The owner menu names the signed-in account.
   const accountName = $derived(app.session?.account.display_name ?? 'You');
   const accountUsername = $derived(app.session?.account.username ?? '');
   const accountInitial = $derived(accountName.slice(0, 1).toUpperCase() || 'Y');
@@ -459,7 +459,7 @@
       >
         <ClipboardList class="icon-sm" aria-hidden="true" /> Work items
       </button>
-      <!-- H003: show administration only when the session has a console read capability. -->
+      <!-- Show administration only when the session has a console read capability. -->
       {#if app.session?.account.permissions.some(permission => permission === 'accounts.read' || permission === 'server.read')}
         <button
           class="nav-row"

@@ -1,4 +1,4 @@
-//! H016: the scheduled per-account backup, against a real control plane.
+//! The scheduled per-account backup, against a real control plane.
 
 use std::{fs, path::PathBuf, sync::Arc, time::Instant};
 
@@ -749,7 +749,7 @@ async fn backup_projection_2000_and_10000_multinode_fixture_observations() {
 
 #[tokio::test]
 async fn a_worker_without_the_backup_kind_queues_no_backup() {
-    // H016: a worker that does not claim the backup kind enqueues nothing.
+    // A worker that does not claim the backup kind enqueues nothing.
     // A queued backup nobody claims is a stalled queue to readiness, so it
     // would turn the node's readiness red with nothing wrong with the
     // account.

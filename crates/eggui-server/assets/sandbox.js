@@ -1,4 +1,4 @@
-// EggUI MCP Apps sandbox proxy (In-chat UI M004).
+// EggUI MCP Apps sandbox proxy.
 //
 // Served only by the loopback sandbox origin. The proxy is trusted relative to
 // the widget: the widget runs in an inner iframe with an opaque origin and

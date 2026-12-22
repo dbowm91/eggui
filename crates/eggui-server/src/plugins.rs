@@ -1,10 +1,10 @@
-//! Loopback MCP Apps plugin host (In-chat UI M004).
+//! Loopback MCP Apps plugin host (In-chat UI).
 //!
 //! This module owns four things:
 //!
 //! 1. `plugins.toml` — a private (0600) list of explicitly enabled loopback MCP
 //!    servers, separate from `providers.toml`.
-//! 2. A thin MCP Streamable HTTP client. **Transport decision:** the milestone
+//! 2. A thin MCP Streamable HTTP client. **Transport decision:** the design
 //!    permits `rmcp` only if its transport accepts the hardened `reqwest`
 //!    builder. It does not guarantee redirect refusal, decompression refusal,
 //!    response caps, or the MCP Apps extension capability, so this module
@@ -1402,7 +1402,7 @@ pub struct PluginHostInner {
     resources: RwLock<ResourceCache>,
     sandbox: RwLock<Option<SandboxRuntime>>,
     sessions: crate::sandbox::SandboxSessions,
-    /// Coding M004: the shared preview grant table. The sandbox listener gets a
+    /// The shared preview grant table. The sandbox listener gets a
     /// clone; the API mints and revokes grants on the same table.
     previews: RwLock<crate::coding::PreviewRegistry>,
 }
@@ -3017,7 +3017,7 @@ mod tests {
         assert!(plugins_only.contains("frame-ancestors 'none'"));
         assert!(!plugins_only.contains("unsafe-inline"));
 
-        // Preview only. This is the case the M004 plan calls out: the app
+        // Preview only. The app
         // shell must allow the preview origin even with no plugin configured.
         let preview_only = app_csp(None, Some("http://127.0.0.1:4175"));
         assert!(preview_only.contains("frame-src 'self' http://127.0.0.1:4175;"));

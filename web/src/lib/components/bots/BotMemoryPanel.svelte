@@ -28,7 +28,7 @@
     | 'cold_episode_days'
   >;
 
-  // Bots M004: the Settings memory panel. Continuity, the dream schedule and the
+  // The Settings memory panel. Continuity, the dream schedule and the
   // rolling-summary diagnostics are internal context for the bot's runs; none of
   // it is chat content and none of it is rendered in the transcript.
   let { bot }: { bot: BotRecord } = $props();
@@ -69,8 +69,8 @@
     continuity ? continuity.last_dream_at_ms : (bot.last_dream_at_ms ?? null)
   );
   const note = $derived(continuity?.continuity ?? null);
-  // Bots M012: the note the current one replaced, and how many rewrites the
-  // shrink guard refused. Both are optional on a pre-M012 server.
+  // The note the current one replaced, and how many rewrites the
+  // shrink guard refused. Both are optional on an earlier server.
   const previousNote = $derived(continuity?.previous_continuity ?? null);
   const previousNoteAt = $derived(continuity?.previous_continuity_at_ms ?? null);
   const refusals = $derived(
@@ -116,9 +116,9 @@
     if (!open) return;
     // Opening is the only moment a panel starts a fetch; the signal keeps it fresh.
     void app.loadBotContinuity(bot.id);
-    // Bots M013: the review queue loads beside the note.
+    // The review queue loads beside the note.
     void app.loadMemoryProposals(bot.id, app.memoryProposalStatus(bot.id));
-    // Memory M016: episodes and retention load with the panel.
+    // Episodes and retention load with the panel.
     void loadRetention();
   }
 
@@ -484,7 +484,7 @@
       <BotMemoryHarness {bot} />
       <BotMemoryProposals {bot} />
 
-      <!-- Bots M030: turn the bot's last completed run into a playbook draft. -->
+      <!-- Turn the bot's last completed run into a playbook draft. -->
       <BotDemonstrationCapture {bot} />
     </div>
   {/if}

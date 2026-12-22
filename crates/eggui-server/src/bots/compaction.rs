@@ -22,10 +22,10 @@ use crate::{AppState, message_text};
 pub(crate) const COMPACTION_MESSAGE_THRESHOLD: usize = 200;
 /// The byte count since the installed summary that triggers compaction.
 pub(crate) const COMPACTION_BYTE_THRESHOLD: usize = 96 * 1024;
-/// Bots M018: keep the newest visible owner/assistant turns live. Wake briefs
+/// Keep the newest visible owner/assistant turns live. Wake briefs
 /// do not consume this count.
 pub(crate) const COMPACTION_KEEP_VISIBLE_MESSAGES: usize = 8;
-/// Bots M018: bound the visible text retained after the summary watermark.
+/// Bound the visible text retained after the summary watermark.
 pub(crate) const COMPACTION_KEEP_TAIL_BYTES: usize = 64 * 1024;
 /// The store's summary writer refuses more than this.
 const SUMMARY_MAX_BYTES: usize = 4_096;
@@ -71,11 +71,11 @@ pub(crate) async fn run(state: &AppState) {
         return;
     };
     for bot in bots.into_iter().filter(|bot| bot.state == "active") {
-        // A006: annotate stale proposal targets on the pass without resolving
+        // Annotate stale proposal targets on the pass without resolving
         // them, so the owner can still review or reject the proposal.
         let _ = state.store.expire_memory_proposals(bot.id.clone()).await;
         let _ = compact_bot(state, &bot).await;
-        // Bots M015: the background transcript is never sent to a provider, but
+        // The background transcript is never sent to a provider, but
         // it must not grow without bound either. It is compacted with the same
         // rule, so the oversight surface keeps a recent window and a summary.
         if let Ok(Some(branch)) = state
@@ -86,7 +86,7 @@ pub(crate) async fn run(state: &AppState) {
             let _ = compact_branch(state, &bot.conversation_id, &branch).await;
         }
     }
-    // Chat M010: ordinary, lead and subagent conversations compact on the same
+    // Ordinary, lead and subagent conversations compact on the same
     // cadence. The query is bounded to branches that actually crossed the
     // threshold, so the pass never loads every transcript.
     let candidates = state
@@ -101,7 +101,7 @@ pub(crate) async fn run(state: &AppState) {
     for (conversation_id, branch_id) in candidates {
         let _ = compact_branch(state, &conversation_id, &branch_id).await;
     }
-    // Bots M020: a watermark that claims messages the store never archived is
+    // A watermark that claims messages the store never archived is
     // closed on this pass, independently of the tail threshold. The query is
     // bounded to the branches that carry such a claim, so the pass still
     // never loads every transcript.
@@ -131,7 +131,7 @@ pub(crate) async fn compact_bot(
     compact_branch_inner(state, &bot.conversation_id, &branch_id, Some(bot)).await
 }
 
-/// Bots M017 / Chat M010: compact a conversation's selected branch. Agent
+/// Compact a conversation's selected branch. Agent
 /// wakes and ordinary chats use it at their own boundaries.
 pub(crate) async fn compact_conversation(
     state: &AppState,
@@ -157,7 +157,7 @@ pub(crate) async fn compact_branch(
     compact_branch_inner(state, conversation_id, branch_id, None).await
 }
 
-/// Bots M020: close a prefix the installed watermark claims but the store
+/// Close a prefix the installed watermark claims but the store
 /// never archived.
 ///
 /// The keep-tail policy is the compaction's own: the newest visible turns stay
@@ -359,7 +359,7 @@ async fn compact_branch_inner(
 ) -> Option<SummaryUpdate<ConversationSummaryRecord>> {
     let key = format!("{conversation_id}:{branch_id}");
     let _lock = try_lock(&key)?;
-    // Bots M020: a claimed prefix is closed here, before the threshold is
+    // A claimed prefix is closed here, before the threshold is
     // measured, so a branch whose prefix was never archived is repaired even
     // when its tail is small.
     let (detail, summary) = close_claimed_prefix(state, conversation_id, branch_id).await?;
@@ -406,24 +406,24 @@ async fn compact_branch_inner(
     // excluded from new memory writes. Its compaction still archives the
     // summary, but does not install a new memory span for the retired owner.
     let bot_path = match bot {
-        Some(bot) => state
-            .store
-            .get_bot(bot.id.clone())
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|current| current.state != "retired"),
+        Some(bot) => match state.store.get_bot(bot.id.clone()).await {
+            Ok(current) => current.is_some_and(|current| current.state != "retired"),
+            Err(error) => {
+                tracing::warn!(
+                    conversation_id,
+                    branch_id,
+                    error = %error,
+                    "compaction could not read the bot; retrying later"
+                );
+                return None;
+            }
+        },
         None => false,
     };
+    let mut extraction_error = false;
     let extraction_job = if bot_path && let Some(bot) = bot {
-        let binding = state
-            .store
-            .bot_model_binding(bot.id.clone())
-            .await
-            .ok()
-            .flatten();
-        match binding {
-            Some(binding) => state
+        match state.store.bot_model_binding(bot.id.clone()).await {
+            Ok(Some(binding)) => match state
                 .store
                 .ensure_compaction_extraction(eggui_store::NewMemoryJob {
                     conversation_id: conversation_id.to_owned(),
@@ -434,9 +434,30 @@ async fn compact_branch_inner(
                     model_id: binding.model_id,
                 })
                 .await
-                .ok()
-                .flatten(),
-            None => None,
+            {
+                Ok(job) => job,
+                Err(error) => {
+                    tracing::warn!(
+                        conversation_id,
+                        branch_id,
+                        error = %error,
+                        "compaction could not queue extraction; the span will be retried"
+                    );
+                    extraction_error = true;
+                    None
+                }
+            },
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(
+                    conversation_id,
+                    branch_id,
+                    error = %error,
+                    "compaction could not read the bot model binding; the span will be retried"
+                );
+                extraction_error = true;
+                None
+            }
         }
     } else {
         None
@@ -444,6 +465,7 @@ async fn compact_branch_inner(
     let (extraction_job_id, extraction_state) = match extraction_job {
         Some(job) if job.state == "done" => (Some(job.id), "done"),
         Some(job) => (Some(job.id), "queued"),
+        None if extraction_error => (None, "failed"),
         None => (None, "unextractable"),
     };
     let first_update = apply_summary_candidate(
@@ -1393,7 +1415,7 @@ mod tests {
         assert!(second.is_none(), "the watermark leaves nothing to compact");
     }
 
-    /// Bots M020: a watermark that claims messages the store never archived is
+    /// A watermark that claims messages the store never archived is
     /// closed on the next pass, even when the tail is below both thresholds.
     /// The keep-tail stays live, the summary text is not rewritten, and a
     /// second pass archives nothing.
@@ -1477,7 +1499,7 @@ mod tests {
         assert_eq!(archived_again as usize, expected_closed);
     }
 
-    /// Bots M020: when the claimed prefix is inside the keep-tail there is
+    /// When the claimed prefix is inside the keep-tail there is
     /// nothing to close, so the boundary is realigned to the end of the
     /// archived prefix. The turns a stolen boundary had hidden return to the
     /// context and the claim is honest again.
@@ -1539,7 +1561,7 @@ mod tests {
         );
     }
 
-    /// Bots M020 / M021: after any sequence of writers the boundary the row
+    /// After any sequence of writers the boundary the row
     /// advertises is the boundary the store holds. A seed never claims one, a
     /// compaction archives what it claims, and an extraction on a claimed
     /// branch changes nothing.
@@ -1634,7 +1656,7 @@ mod tests {
         );
     }
 
-    /// Bots M021: the seeded prose is carried into the compaction's first
+    /// The seeded prose is carried into the compaction's first
     /// digest, so seeding a branch the compaction has never claimed is not a
     /// dead end.
     #[tokio::test]

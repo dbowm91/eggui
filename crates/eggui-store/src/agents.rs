@@ -1,4 +1,4 @@
-//! Agent hierarchy, slot budgets, task groups, work items and events (A002).
+//! Agent hierarchy, slot budgets, task groups, work items and events.
 use super::*;
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -4082,7 +4082,7 @@ mod tests {
             )
             .await
             .unwrap();
-        // H007: a journal-mode change needs sole ownership of the file, so
+        // A journal-mode change needs sole ownership of the file, so
         // this drains the pool instead of running beside a live connection.
         store
             .call_exclusive(|connection| {

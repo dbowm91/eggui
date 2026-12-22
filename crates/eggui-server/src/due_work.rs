@@ -1,4 +1,4 @@
-//! H009: due-work leases for the worker loops.
+//! Due-work leases for the worker loops.
 //!
 //! Each loop used to enumerate every serviceable account on every tick, which
 //! paid a runtime open per account per tick: the store and its migrations, the
@@ -7,7 +7,7 @@
 //! lease, and the loop writes the row's next instant when it is done.
 //!
 //! The lease is what makes the same index safe for one process today and for a
-//! worker fleet in H013: a second claim waits for the lease to expire, and the
+//! worker fleet: a second claim waits for the lease to expire, and the
 //! owner is recorded even in a single-process build. Advancing a row is the last
 //! step of a successful visit, so a crash after the work but before the advance
 //! repeats the visit, which the existing transactional task claim absorbs.
@@ -21,8 +21,8 @@ use eggui_control::{DueSchedule, SCHEDULE_KINDS};
 use crate::{AppState, now_ms};
 
 /// The schedule kind the scheduled-task loop consumes. The migration stores
-/// six; this server consumes one today and H013 adopts the rest, so the seeding
-/// pass writes all six rather than one.
+/// six; this server consumes one today, but the seeding pass writes all six
+/// rather than one so the remaining kinds stay available.
 pub(crate) const KIND_TASKS: &str = "tasks";
 /// The library maintenance loop.
 pub(crate) const KIND_LIBRARY: &str = "library";
@@ -33,7 +33,7 @@ pub(crate) const KIND_MAINTENANCE: &str = "maintenance";
 /// The coding workspace maintenance loop.
 pub(crate) const KIND_CODING: &str = "coding";
 
-/// The loop a kind is recorded under, so a due tick keeps the H006 metrics.
+/// The loop a kind is recorded under, so a due tick keeps the metrics.
 fn loop_label(kind: &str) -> eggui_core::metrics::ScheduleLoop {
     use eggui_core::metrics::ScheduleLoop;
     match kind {
@@ -118,7 +118,7 @@ impl AppState {
     pub(crate) async fn due_visits(&self, kind: &str) -> Vec<DueVisit> {
         let started = std::time::Instant::now();
         let (due, visits) = self.due_visits_inner(kind).await;
-        // H006 keeps its numbers: a due tick records how many rows were due and
+        // The metrics keep their numbers: a due tick records how many rows were due and
         // how many accounts it opened, under the same loop label as before.
         let metrics = eggui_core::metrics::global();
         let label = loop_label(kind);

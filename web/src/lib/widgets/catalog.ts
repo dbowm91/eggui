@@ -481,7 +481,7 @@ export function normalizeComponent(component: string, rawProps: JsonObject): Nor
   return { props, children, error, unsupported: false, warnings };
 }
 
-/** Build a chart spec object for M001 `ChartView`. */
+/** Build a chart spec object for `ChartView`. */
 export function chartSpecFromProps(props: JsonObject): string | null {
   const source = isObject(props.spec) ? { ...props.spec } : {};
   for (const key of ['version', 'type', 'title', 'subtitle', 'x', 'y', 'series', 'data', 'options']) {

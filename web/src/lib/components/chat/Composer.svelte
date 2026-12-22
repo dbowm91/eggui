@@ -72,7 +72,7 @@
     if (extraction.state === 'ready') {
       const pages = extraction.page_count;
       let title = `${extraction.char_count.toLocaleString()} characters in ${extraction.chunk_count} chunk${extraction.chunk_count === 1 ? '' : 's'}.`;
-      if (extraction.truncated) title += ' Extraction was truncated at the milestone limit.';
+      if (extraction.truncated) title += ' Extraction was truncated.';
       if (pages > 0 && extraction.char_count < pages * 40) {
         title += ' Very little text was found; this PDF may be scanned.';
       }
@@ -85,7 +85,7 @@
     if (extraction.state === 'text_unavailable') {
       return {
         label: 'No text layer',
-        title: 'This file has no extractable text. OCR is not available in this milestone.',
+        title: 'This file has no extractable text. OCR is not available.',
         retry: false
       };
     }
@@ -98,7 +98,7 @@
     }
     return {
       label: 'Not extractable',
-      title: 'This format is stored as an opaque download in this milestone.',
+      title: 'This format is stored as an opaque download.',
       retry: false
     };
   }

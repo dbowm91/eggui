@@ -103,6 +103,11 @@ describe('plugin safety helpers', () => {
     expect(isDestructiveTool('get_weather', '', { readOnlyHint: false })).toBe(false);
   });
 
+  it('treats unknown discovery hints as consequential rather than safe', () => {
+    expect(isDestructiveTool('get_weather', '', undefined, false)).toBe(true);
+    expect(isDestructiveTool('get_weather', '', undefined, true)).toBe(false);
+  });
+
   it('lets destructiveHint win when both hints are declared', () => {
     expect(isDestructiveTool('get_weather', '', {
       readOnlyHint: true,

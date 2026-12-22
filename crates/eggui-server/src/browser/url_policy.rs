@@ -8,7 +8,7 @@
 //!
 //! This is not a network sandbox: it is a navigation gate on one browser.
 //! A page that loads from a permitted host can still fetch whatever its own
-//! origin policy allows. The closure record states that limit.
+//! origin policy allows; that limit is deliberate.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -176,8 +176,8 @@ fn parse_entry(entry: &str) -> Option<AllowedHost> {
 
 /// Whether an address may load without an allowlist entry. Loopback, RFC1918,
 /// link-local, unique-local, unspecified, multicast and the documentation
-/// ranges are all refused; this is deliberately broader than the plan's four
-/// classes so an unroutable answer can never be mistaken for a public site.
+/// ranges are all refused; this is deliberately broader than the four
+/// required classes so an unroutable answer can never be mistaken for a public site.
 pub(crate) fn is_public_address(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => is_public_v4(address),

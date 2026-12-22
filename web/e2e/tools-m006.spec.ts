@@ -10,7 +10,7 @@ test.beforeAll(() => {
 });
 
 /**
- * Tools M006's browser gate: one row per catalog entry, grouped under the wire
+ * The browser gate checks one row per catalog entry, grouped under the wire
  * tool the provider actually sees, with the measured surface beside the goal.
  */
 test('the tools page groups actions under one wire at 1280 and 390', async ({ page }) => {

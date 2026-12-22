@@ -4,7 +4,7 @@
   import ModelPicker from '../chat/ModelPicker.svelte';
 
   /**
-   * Space M007: the composer beside the page.
+   * The composer beside the page.
    *
    * It keeps its own text, so a message typed here never becomes the chat
    * composer's draft, and it sends through the ordinary run path.

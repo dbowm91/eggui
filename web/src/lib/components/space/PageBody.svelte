@@ -163,7 +163,7 @@
   .page-prompt-card-text :global(p:last-child) { margin-bottom: 0; }
   .page-ui-explanation { margin: .45rem 0 0; color: var(--text-muted, #888); font-size: var(--fs-base); }
   .page-chart { min-width: 0; }
-  /* Space M015: the checklist target keeps the house sizes in the shared
+  /* The checklist target keeps the house sizes in the shared
      .page-task rules: the 24 px WCAG 2.5.8 minimum on the desktop and the
      44 px phone target, with the mark painted small inside it. */
   :global(.page-body-text .page-task) { margin-right: .35rem; }

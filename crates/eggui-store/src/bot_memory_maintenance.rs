@@ -1,4 +1,4 @@
-//! Memory M016: bounded episode rollup and quota demotion for bots.
+//! Bounded episode rollup and quota demotion for bots.
 //!
 //! The pass never deletes a row. It writes one idempotent daily rollup node per
 //! over-threshold day and demotes the oldest unprotected episodes and nodes to
@@ -16,7 +16,7 @@ use crate::{Store, StoreError};
 pub const EPISODE_ROLLUP_THRESHOLD: i64 = 24;
 const DEMOTE_BATCH: i64 = 100;
 
-/// Memory M016: one episode row for the owner's episode list, including the
+/// One episode row for the owner's episode list, including the
 /// retention class that ordinary context filters on.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BotMemoryEpisodeRecord {
@@ -43,7 +43,7 @@ pub struct BotMemoryMaintenanceOutcome {
     pub quota_exceeded: bool,
 }
 
-/// Memory M016: bytes of the hot/warm episodes and nodes ordinary context can
+/// Bytes of the hot/warm episodes and nodes ordinary context can
 /// read. Cold and archived rows remain for the owner and export, so they are
 /// outside the quota the demotion pass can satisfy.
 fn eligible_memory_bytes(
@@ -66,7 +66,7 @@ fn eligible_memory_bytes(
     Ok(episodes.saturating_add(nodes))
 }
 
-/// Memory M016: an episode an active playbook cites as evidence is protected
+/// An episode an active playbook cites as evidence is protected
 /// from quota demotion.
 fn protected_episode_ids(
     tx: &rusqlite::Transaction<'_>,
@@ -360,7 +360,7 @@ impl Store {
         .await
     }
 
-    /// Memory M016: the owner's episode list, optionally filtered by class.
+    /// The owner's episode list, optionally filtered by class.
     pub async fn bot_memory_episodes(
         &self,
         bot_id: String,
@@ -395,7 +395,7 @@ impl Store {
         .await
     }
 
-    /// Memory M016: episode and summary-node counts by retention class.
+    /// Episode and summary-node counts by retention class.
     pub async fn bot_memory_retention_counts(
         &self,
         bot_id: String,

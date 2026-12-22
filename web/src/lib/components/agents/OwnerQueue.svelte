@@ -174,7 +174,7 @@
     {/if}
     {#if decisions.length}
       <section aria-labelledby="queue-decisions-heading"><h2 id="queue-decisions-heading">Work and access reviews</h2>
-        <p class="queue-hint">A014: the full work queue, with every item in the tree, is on the <button class="btn btn--link" type="button" onclick={() => { window.location.hash = '/tasks'; }}>Work items</button> page.</p>
+        <p class="queue-hint">The full work queue, with every item in the tree, is on the <button class="btn btn--link" type="button" onclick={() => { window.location.hash = '/tasks'; }}>Work items</button> page.</p>
         {#each decisions as row (row.rootAgentId + ':' + row.item.kind + ':' + row.item.id)}
           <article class="queue-card"><div class="queue-card-heading"><span class="queue-kind">{row.item.kind}</span><strong>{row.item.title ?? row.item.group_title ?? row.item.reason}</strong></div><p>{row.item.reason}</p>
             {#if (row.item.kind === 'work_review' || row.item.kind === 'work_blocked') && row.item.item_id}

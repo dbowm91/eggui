@@ -1,4 +1,4 @@
-//! H004 metadata, grants and account quota storage. Provider keys are not stored here.
+//! Metadata, grants and account quota storage. Provider keys are not stored here.
 use super::{AuditEntry, ControlError, SqliteControl};
 use rusqlite::OptionalExtension;
 use uuid::Uuid;

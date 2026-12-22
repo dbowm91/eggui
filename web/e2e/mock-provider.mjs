@@ -3,9 +3,9 @@ import { createServer } from 'node:http';
 let cancellations = 0;
 let retryAttempts = 0;
 let pageRefreshProposals = 0;
-// Bots M012: successive dream cycles write different continuity notes so the
-// previous-note rotation and the shrink guard are observable. Notes 1 and 2 are
-// both over the 512-byte floor; note 3 collapses and must be refused.
+// Successive dream cycles write different continuity notes so the previous-note
+// rotation and the shrink guard are observable. Notes 1 and 2 are both over the
+// 512-byte floor; note 3 collapses and must be refused.
 let dreamNotes = 0;
 const DREAM_NOTES = [
   'The owner works on compilers and prefers short status updates.\nOpen loop: the fixture build is waiting on a decision.\n' +
@@ -27,19 +27,19 @@ let seenToolNames = [];
 let lastAttachmentRequest = null;
 let batchFetchCalls = [];
 let webFetchUrls = [];
-// Integration M018: every query the Eggsearch fixture receives, so a test can
-// assert that a search never re-issued the owner's own question.
+// Every query the Eggsearch fixture receives, so a test can assert that a
+// search never re-issued the owner's own question.
 let searchQueries = [];
-// Integration M019: every research_search query the deep fanout issued, so a
-// test can wait for the fanout to start before it stops the run.
+// Every research_search query the deep fanout issues, so a test can wait for
+// the fanout to start before it stops the run.
 let researchQueries = [];
-// Integration M019: the marker that holds a research_search answer open, so a
-// browser test can stop a deep run while its perspectives are in flight.
+// The marker holds a research_search answer open, so a browser test can stop
+// a deep run while its perspectives are in flight.
 const DEEP_HOLD_MARKER = 'm019 deep fanout hold fixture';
 let fileToolsAdvertised = 0;
-// Integration M016: the Eggsearch fixture can present either release's
-// advertised surface. The default is 0.4.5 (the canonical names); the 0.4.4
-// mode keeps the legacy names so both resolution paths stay covered.
+// The Eggsearch fixture can present either release's advertised surface. The
+// default is 0.4.5 (the canonical names); the 0.4.4 mode keeps the legacy names
+// so both resolution paths stay covered.
 const EGGSEARCH_SURFACES = {
   '0.4.5': {
     version: '0.4.5',
@@ -85,10 +85,10 @@ function fetchItems(args) {
   return [];
 }
 
-// Tools M007: a round advertises only the tools that are core on the run's
-// surface (ADR-0038), so everything else reaches a model through `tool_search`.
-// A fixture that needs a discoverable tool therefore asks for it first, exactly
-// as a real model does, instead of assuming the pre-M007 up-front surface.
+// A round advertises only the tools that are core on the run's surface
+// (ADR-0038), so everything else reaches a model through `tool_search`.
+// A fixture that needs a discoverable tool asks for it first, exactly as a real
+// model does, instead of assuming every tool is advertised up front.
 const DISCOVERY_TOOL = 'tool_search';
 
 // The tools each fixture calls, and how it asks for what round one withheld.
@@ -111,8 +111,8 @@ const FIXTURE_DISCOVERY = {
   'knowledge-brief-live-model': { ids: ['knowledge_brief'] },
   'multi-search-model': { ids: ['web_search'] },
   'search-degraded-model': { ids: ['web_search', 'fetch'] },
-  // Integration M018: the worker fixtures load the research tool the main
-  // loop calls; the prior-evidence fixture also loads the ordinary search.
+  // The worker fixtures load the research tool the main loop calls; the
+  // prior-evidence fixture also loads the ordinary search.
   'research-worker-weak-model': { ids: ['research'] },
   'research-worker-failed-model': { ids: ['research'] },
   'research-worker-prior-evidence-model': { ids: ['web_search', 'research'] },
@@ -122,7 +122,7 @@ const FIXTURE_DISCOVERY = {
   'page-create-model': { query: 'page', family: 'page' },
   'page-tool-model': { query: 'page', family: 'page' },
   'page-tool-flow-model': { query: 'page', family: 'page' },
-  // Space M007: the page agent beside the page shares the page wire.
+  // The page agent beside the page shares the page wire.
   'page-agent-model': { query: 'page', family: 'page' },
   'page-refresh-model': { query: 'page', family: 'page' },
   // `schedule_task` is a chat tool; the scheduled run that follows calls
@@ -237,9 +237,8 @@ async function requestDiscovery(response, request, sequence) {
   response.end('data: [DONE]\n\n');
 }
 
-// Integration M017: the knowledge brief fixture. A topic that asks for
-// deltas returns one dated development; anything else returns the typed
-// no-cutoff outcome.
+// The knowledge brief fixture returns one dated development for a topic that
+// asks for deltas; anything else returns the typed no-cutoff outcome.
 function knowledgeBriefFixture(topic) {
   const dated = /deltas fixture/i.test(topic);
   if (!dated) {
@@ -309,10 +308,9 @@ function framed(field, id, body) {
 }
 
 
-// Integration M018: the search fixture records every query it receives and
-// answers with the card set that query asks for. The M018 markers let a test
-// drive the research worker, whose own queries are rewritten into keyword
-// shape before they reach the provider.
+// The search fixture records every query it receives and answers with the card
+// set that query asks for. Its markers let a test drive the research worker,
+// whose own queries are rewritten into keyword shape before reaching the provider.
 function searchFixturePayload(query) {
   const text = String(query ?? '');
   searchQueries.push(text);
@@ -359,10 +357,10 @@ function searchFixturePayload(query) {
   };
 }
 
-// Integration M019: the deep fanout's research_search answer. A query that
-// carries the hold marker is kept open for eight seconds, so the browser
-// stop test can stop the run while the perspective searches are in flight. A
-// client that leaves before the answer arrives is a cancellation.
+// The deep fanout's research_search answer. A query that carries the hold
+// marker is kept open for eight seconds, so the browser stop test can stop the
+// run while the perspective searches are in flight. A client that leaves
+// before the answer arrives is a cancellation.
 async function researchSearchResult(query, response) {
   const text = String(query ?? '');
   researchQueries.push(text);
@@ -392,8 +390,8 @@ function queryHash(value) {
 
 function plannerQueries(model) {
   const allFail = model === 'deep-all-fail-model';
-  // Integration M019: the hold model asks for a marked query, so the fixture
-  // can hold the deep fanout's perspective search open for the stop test.
+  // The hold model asks for a marked query, so the fixture can hold the deep
+  // fanout's perspective search open for the stop test.
   const hold = model === 'deep-hold-fanout-model';
   const fail = query => allFail ? `${query} fail` : query;
   const marked = query => hold ? `${query} ${DEEP_HOLD_MARKER}` : query;
@@ -543,9 +541,9 @@ const BROWSER_FIXTURE_PAGE = `<!doctype html>
 </body></html>`;
 
 const server = createServer(async (request, response) => {
-  // Integration M014: the browser gate's fixture site. It is served from the
-  // mock provider's origin so the gate needs no fifth port; the allowlist in
-  // the spec names 127.0.0.1 with this port.
+  // The browser fixture site is served from the mock provider's origin, so
+  // the gate needs no fifth port; the allowlist in the spec names 127.0.0.1
+  // with this port.
   if (request.url === '/browser-fixture/') {
     response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
     response.end(BROWSER_FIXTURE_PAGE);
@@ -581,8 +579,8 @@ const server = createServer(async (request, response) => {
     }
     const surface = EGGSEARCH_SURFACES[eggsearchSurface] ?? EGGSEARCH_SURFACES['0.4.5'];
     if (rpc.method === 'tools/call' && rpc.params.name === 'research_search') {
-      // Integration M019: a marked query is held open, so the browser stop test
-      // can stop the deep run while its perspective fanout is in flight.
+      // A marked query is held open, so the browser stop test can stop the
+      // deep run while its perspective fanout is in flight.
       const held = await researchSearchResult(rpc.params.arguments?.query ?? '', response);
       if (held === null) return;
       response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Mcp-Session-Id': 'fixture-session' });
@@ -800,9 +798,9 @@ const server = createServer(async (request, response) => {
   if (body.messages?.some(message => String(message.content ?? '').includes('Attachments in this branch'))) {
     lastAttachmentRequest = body;
   }
-  // Tools M007: load what this fixture needs before its branch runs. A discovery
-  // is a turn of its own, so the fixture stops here and the next request carries
-  // the tool the way a real model's next turn does.
+  // Load what this fixture needs before its branch runs. A discovery is a turn
+  // of its own, so the fixture stops here and the next request carries the tool
+  // the way a real model's next turn does.
   const discovery = FIXTURE_DISCOVERY[body.model];
   if (discovery
     && (!discovery.when || discovery.when(body))
@@ -819,10 +817,10 @@ const server = createServer(async (request, response) => {
       return;
     }
   }
-  // Integration M018: the research worker runs its own provider rounds with
-  // the run's model, so the fixture answers them by their system prompt. The
-  // planner is handed the owner's question and repeats it - the defect the
-  // worker must repair before the query reaches the provider.
+  // The research worker runs its own provider rounds with the run's model, so
+  // the fixture answers them by their system prompt. The planner is handed the
+  // owner's question and repeats it - the defect the worker must repair before
+  // the query reaches the provider.
   const workerStage = !body.tools
     ? [
         'You plan bounded web retrieval for one question or aspect.',
@@ -1306,8 +1304,8 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     response.writeHead(429).end();
     return;
   }
-  // Integration M017: the model calls the knowledge brief itself, the way
-  // the owner uses Acumen. The fixture answers with the returned evidence.
+  // The model calls the knowledge brief itself, the way the owner uses Acumen.
+  // The fixture answers with the returned evidence.
   if (body.model === 'knowledge-brief-model' || body.model === 'knowledge-brief-empty-model' || body.model === 'knowledge-brief-live-model') {
     const toolNames = Array.isArray(body.tools)
       ? body.tools.map(tool => tool.function?.name ?? tool.name)
@@ -1362,11 +1360,10 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     response.end('data: [DONE]\n\n');
     return;
   }
-  // Integration M018: the ordinary chat drives the research worker. Three
-  // fixtures cover the three worker outcomes the milestone owns: a worker
-  // that returns the weak-card fallback the filter already produced, a worker
-  // that returns nothing to a run that already holds evidence, and a worker
-  // that returns nothing to a run that holds nothing at all.
+  // Ordinary chat drives the research worker. Three fixtures cover three worker
+  // outcomes: a worker that returns the weak-card fallback the filter already
+  // produced, a worker that returns nothing to a run that already holds evidence,
+  // and a worker that returns nothing to a run that holds nothing at all.
   if (['research-worker-weak-model', 'research-worker-failed-model', 'research-worker-prior-evidence-model'].includes(body.model)) {
     const toolMessages = toolResults(body);
     const wantsPriorEvidence = body.model === 'research-worker-prior-evidence-model';
@@ -1468,7 +1465,7 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     return;
   }
   if (body.model === 'browser-model') {
-    // Integration M014: a deterministic nine-tool flow over the fixture site.
+    // A deterministic nine-tool flow over the fixture site.
     // Refs are stable for the fixture: e1 the text field, e2 the submit
     // button, e3 the download link.
     const toolMessages = toolResults(body);
@@ -1516,7 +1513,7 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     return;
   }
   if (body.model === 'browser-credential-model') {
-    // Integration M014: a password field is refused before any input event.
+    // A password field is refused before any input event.
     const toolMessages = toolResults(body);
     response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
     response.flushHeaders();
@@ -1548,8 +1545,8 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     return;
   }
   if (body.model === 'browser-private-model') {
-    // Integration M014: the URL policy refuses a link-local address before it
-    // loads. The model reports what the tool result said.
+    // The URL policy refuses a link-local address before it loads. The model
+    // reports what the tool result said.
     const toolMessages = toolResults(body);
     response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
     response.flushHeaders();
@@ -1644,7 +1641,7 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     return;
   }
   if (body.model === 'question-model') {
-    // Questions M001: ask two structured questions, then use the answers.
+    // Ask two structured questions, then use the answers.
     const toolMessages = toolResults(body);
     response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
     response.flushHeaders();
@@ -1679,9 +1676,9 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     return;
   }
   if (body.model === 'freeform-question-model') {
-    // Chat M022: ask one question with no choices. The server omits an empty
-    // options list from the payload, so the card must cope with the key
-    // being absent — on the live event and after a reload.
+    // Ask one question with no choices. The server omits an empty options list
+    // from the payload, so the card must cope with the key being absent — on
+    // the live event and after a reload.
     const toolMessages = toolResults(body);
     response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
     response.flushHeaders();
@@ -1861,9 +1858,8 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     return;
   }
   if (body.model === 'page-create-model') {
-    // Space M004: create a page through the merged page wire, then read the
-    // result back so the gate can assert the payload carries a path and a URL
-    // that open the page.
+    // Create a page through the merged page wire, then read the result back so
+    // the gate can assert the payload carries a path and a URL that open the page.
     const toolMessages = toolResults(body);
     const pageTool = Array.isArray(body.tools)
       ? body.tools.find(tool => (tool.function?.name ?? tool.name) === 'page')
@@ -2055,9 +2051,9 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     return;
   }
   if (body.model === 'page-agent-model') {
-    // Space M007: the agent beside the page. The fixture acts on the page it
-    // was given, so the gate can drive the three shapes a page-side write can
-    // take: an append, a section replacement and a proposal.
+    // The agent beside the page acts on the page it was given, so the fixture
+    // can drive the three shapes a page-side write can take: an append, a
+    // section replacement and a proposal.
     const toolMessages = toolResults(body);
     const pageTool = Array.isArray(body.tools)
       ? body.tools.find(tool => (tool.function?.name ?? tool.name) === 'page')
@@ -2492,8 +2488,8 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     return;
   }
   if (body.model === 'agent-delegation-cycle-model') {
-    // Agents A008: this opt-in model scripts one complete delegation, parent
-    // answer, child report, and independent verification/retry sequence.
+    // This opt-in model scripts one complete delegation, parent answer, child
+    // report, and independent verification/retry sequence.
     const messageText = message => typeof message?.content === 'string'
       ? message.content
       : Array.isArray(message?.content)
@@ -2681,8 +2677,8 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     const lastUser = [...body.messages].reverse().find(message => message.role === 'user');
     const userText = lastUser ? textOf(lastUser) : '';
     const toolMessages = toolResults(body);
-    // Bots M007: this model never reports usage, so the bot's call is recorded
-    // as an unmetered call instead of vanishing from the ledger.
+    // This model never reports usage, so the bot's call is recorded as an
+    // unmetered call instead of vanishing from the ledger.
     const unmetered = body.model === 'bot-unmetered-model';
     const usage = body.model === 'bot-heavy-model'
       ? { prompt_tokens: 50000, completion_tokens: 1000 }
@@ -2718,9 +2714,9 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
         await toolCall('set_bot_continuity', { text });
         return;
       }
-      // Bots M013: when the owner's last message names a target memory, the
-      // dream proposes a supersession for it. The quote is copied from that
-      // message, so the proposal is grounded in the conversation.
+      // When the owner's last message names a target memory, the dream proposes
+      // a supersession for it. The quote is copied from that message, so the
+      // proposal is grounded in the conversation.
       if (toolMessages.length === 1) {
         const target = userText.match(/\[target=([0-9a-f-]{36})\]/)?.[1];
         if (target) {

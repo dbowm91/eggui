@@ -30,7 +30,7 @@ export const STATE_PATH = process.env.EGGUI_E2E_STATE_PATH
 /**
  * The origin the e2e server answers on.
  *
- * H005: `EGGUI_E2E_BASE_URL` points the gate at a server that is already
+ * `EGGUI_E2E_BASE_URL` points the gate at a server that is already
  * running somewhere else, such as a deployment behind a TLS-terminating
  * proxy. The harness then talks to that origin instead of the loopback
  * server it starts itself, and every same-origin header carries the public

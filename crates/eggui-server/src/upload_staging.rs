@@ -106,7 +106,7 @@ pub(crate) struct StagedUpload {
 }
 
 impl StagedUpload {
-    /// H033 test seam: wrap an existing staged file and hold a staging slot.
+    /// Test seam: wrap an existing staged file and hold a staging slot.
     #[cfg(test)]
     pub(crate) fn for_test(
         path: PathBuf,

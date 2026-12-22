@@ -116,8 +116,8 @@ function toolbarAgent(page: Page) {
 }
 
 function phoneAgent(page: Page) {
-  // Space M013: the toolbar carries the Agent control at every width, so the
-  // phone no longer repeats it in the Pages bar.
+  // The toolbar carries the Agent control at every width, so the phone no
+  // longer repeats it in the Pages bar.
   return toolbarAgent(page);
 }
 
@@ -203,8 +203,8 @@ test('Space M007 merges an append-only agent write into a dirty draft', async ({
   const mergePage = await seedPage(request, 'M007 merge page ' + run, initialBody);
 
   await openPage(page, mergePage, 1440, 900);
-  // Space M014: the owner writes in the document, so the draft is written
-  // there and the place the owner leaves is the caret in the document.
+  // The owner writes in the document, so the draft is written there and the
+  // place the owner leaves is the caret in the document.
   const paragraph = page.getByRole('textbox', { name: 'The owner writes here.' });
   await paragraph.click();
   await page.keyboard.press('End');
@@ -281,8 +281,8 @@ test('Space M007 asks for a change on a section and lands the proposal in the in
   await expect.poll(async () => (await storedPage(request, pageId)).revision).toBe(1);
 
   // The proposal is in the inbox and applies through the existing flow.
-  // Space M015: the inbox lives in the details drawer, so the drawer is
-  // what the owner opens to reach it.
+  // The inbox lives in the details drawer, so the drawer is what the owner
+  // opens to reach it.
   await page.getByRole('button', { name: 'Details', exact: true }).click();
   await expect(page.locator('.space-details')).toBeVisible();
   const inbox = page.getByRole('region', { name: 'Proposals' });

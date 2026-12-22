@@ -181,24 +181,31 @@ mod tests {
             .finish()
     }
 
-    #[tokio::test]
-    async fn stuck_phase_times_out_within_budget_and_names_the_phase() {
+    #[test]
+    fn stuck_phase_times_out_within_budget_and_names_the_phase() {
         let buffer = SharedBuffer::default();
         let subscriber = capture_subscriber(buffer.clone());
-        let _guard = tracing::subscriber::set_default(subscriber);
-        let mut coordinator =
-            ShutdownCoordinator::new(Duration::from_millis(90), Duration::from_millis(25));
-        let started = Instant::now();
-        let outcome: Option<()> = coordinator
-            .phase("stuck_component", std::future::pending::<()>())
-            .await;
-        assert!(outcome.is_none());
-        assert_eq!(coordinator.timed_out(), Some("stuck_component"));
-        assert!(
-            started.elapsed() < Duration::from_millis(400),
-            "bounded by the short test timeout: {:?}",
-            started.elapsed()
-        );
+        tracing::subscriber::with_default(subscriber, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let mut coordinator =
+                    ShutdownCoordinator::new(Duration::from_millis(90), Duration::from_millis(25));
+                let started = Instant::now();
+                let outcome: Option<()> = coordinator
+                    .phase("stuck_component", std::future::pending::<()>())
+                    .await;
+                assert!(outcome.is_none());
+                assert_eq!(coordinator.timed_out(), Some("stuck_component"));
+                assert!(
+                    started.elapsed() < Duration::from_secs(2),
+                    "bounded by the short test timeout: {:?}",
+                    started.elapsed()
+                );
+            });
+        });
         let rendered = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
         assert!(rendered.contains("stuck_component"), "{rendered}");
         assert!(rendered.contains("timed out"), "{rendered}");

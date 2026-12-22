@@ -1,4 +1,4 @@
-//! M019: deterministic, provider-free daily harness experiments.
+//! Deterministic, provider-free daily harness experiments.
 use std::collections::HashSet;
 
 use axum::{
@@ -224,7 +224,7 @@ async fn ensure_group(state: &AppState, bot: &BotRecord) -> Result<(String, Stri
         let _ = state.store.create_task_item(group.id.clone(), NewTaskItem {
             id: Some(format!("memory-harness-observe-{}", bot.id)), parent_item_id: None,
             title: "Observe harness failures".into(),
-            goal: "Record a bounded held-out ranking observation and propose only validated M018 configuration deltas.".into(),
+            goal: "Record a bounded held-out ranking observation and propose only validated configuration deltas.".into(),
             acceptance: "Every experiment has a model key, held-out report, hard metrics and zero leakage.".into(),
             assignee_agent_id: Some(lead.clone()), budget_tokens: 0, deadline_ms: None,
         }).await.map_err(|_| ())?;
@@ -783,7 +783,7 @@ async fn run_experiment(
         bot.id.clone(), base_id.into(), config_json, model_key.into(), Some(group_id.into()),
         "paraphrase_miss".into(),
         "The deterministic held-out ranking set has a paraphrase-style top-rank miss.".into(),
-        "Increase relevance weight within the validated M018 range; require improved mrr@10, non-regressing recall@5 and zero leakage.".into(),
+        "Increase relevance weight within the validated range; require improved mrr@10, non-regressing recall@5 and zero leakage.".into(),
         now, now.saturating_add(PROFILE_TTL_MS),
     ).await { Ok(candidate) => candidate, Err(_) => return };
     let item_id = format!("memory-harness-experiment-{}", candidate.id);
@@ -1070,7 +1070,7 @@ fn compact_canary_evidence(raw: &str) -> String {
 
 /// A test-only fixture that drives the real canary path for a bot.
 ///
-/// Memory M022: the browser gate has to show a passed, a reverted and an
+/// The browser gate has to show a passed, a reverted and an
 /// `unmeasured` canary row. The production window is 24 hours, so a test
 /// cannot wait for it and no public route can shorten it. This fixture
 /// applies a candidate over a short window, seeds the bounded production

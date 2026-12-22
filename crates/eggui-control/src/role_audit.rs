@@ -251,6 +251,43 @@ impl SqliteControl {
         self.call(move|c|{let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;tx.execute("INSERT INTO server_settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",rusqlite::params![key,value])?;audit(&tx,&AuditEntry{id:Uuid::new_v4().to_string(),actor_account_id:actor,action:"server.settings.write".into(),target:Some(key),result:"success".into(),detail_json:Some("{}".into()),source_addr:source,created_at_ms:now})?;tx.commit()?;Ok(())}).await
     }
 
+    pub async fn set_server_settings_audited(
+        &self,
+        settings: &[(String, String)],
+        actor: Option<&str>,
+        source: Option<&str>,
+        now: i64,
+    ) -> Result<(), ControlError> {
+        let settings = settings.to_vec();
+        let actor = actor.map(str::to_owned);
+        let source = source.map(str::to_owned);
+        self.call(move |c| {
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            for (key, value) in &settings {
+                tx.execute(
+                    "INSERT INTO server_settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    rusqlite::params![key, value],
+                )?;
+                audit(
+                    &tx,
+                    &AuditEntry {
+                        id: Uuid::new_v4().to_string(),
+                        actor_account_id: actor.clone(),
+                        action: "server.settings.write".into(),
+                        target: Some(key.clone()),
+                        result: "success".into(),
+                        detail_json: Some("{}".into()),
+                        source_addr: source.clone(),
+                        created_at_ms: now,
+                    },
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn insert_session_audited(
         &self,
         session: &Session,

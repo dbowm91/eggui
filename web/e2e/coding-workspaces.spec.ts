@@ -5,7 +5,7 @@ const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = `http://127.0.0.1:${port}`;
 const headers = { Origin: origin, 'Content-Type': 'application/json' };
 
-// Coding M002: the manager is a multi-step owner path: create, start, stop, delete.
+// The manager supports the multi-step owner path: create, start, stop and delete.
 test.describe.configure({ timeout: 150_000 });
 
 async function clearWorkspaces(request: APIRequestContext) {

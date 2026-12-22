@@ -84,7 +84,7 @@ async function rootAgent(request: APIRequestContext, botId: string): Promise<Age
   return root!;
 }
 
-// M027: a stored task result that admission can resolve is `done` and
+// A stored task result that admission can resolve is `done` and
 // `verified`. The owner waiver is the public path that marks one, so the
 // browser gate can build the evidence a playbook needs without a fixture.
 async function verifiedTaskResult(

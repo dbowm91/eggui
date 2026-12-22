@@ -1,4 +1,4 @@
-//! H013: the administrator's view of the durable work queue.
+//! The administrator's view of the durable work queue.
 //!
 //! The queue is the control plane's record of what the background workers
 //! have to do. An administrator needs to see its depth, the items that

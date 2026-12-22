@@ -26,7 +26,7 @@
   } from './page-insert-content';
 
   /**
-   * Space M014: the page is a document.
+   * The page is a document.
    *
    * The owner reads the page and writes into the same surface. The Markdown
    * stays the stored format, but it lives behind the scenes in a mirror that
@@ -90,9 +90,9 @@
     onCreateAssetReference?: (reference: PageAssetReference) => boolean | Promise<boolean>;
     /** Check or uncheck one checklist item of the saved page. */
     onToggleChecklist?: (line: number, checked: boolean, expectText: string) => boolean | Promise<boolean>;
-    /** Space M007: ask the agent for a change to one section. */
+    /** Ask the agent for a change to one section. */
     onAskForChange?: (heading: string, trigger?: HTMLElement | null) => void;
-    /** Space M014: open or close the page details drawer. */
+    /** Open or close the page details drawer. */
     onToggleDetails?: () => void;
   } = $props();
 
@@ -215,7 +215,7 @@
   }
 
   /**
-   * Space M014: the mirror is the storage, not a surface.
+   * The mirror is the storage, not a surface.
    *
    * It holds the body the page saves, exports and sends, so the body stays
    * one string with one writer. The owner's caret lives in the document,
@@ -713,7 +713,7 @@
             aria-expanded={detailsOpen}
             onclick={() => onToggleDetails()}
           >
-            <!-- Space M015: on a phone the control is a glyph, so the head
+            <!-- On a phone the control is a glyph, so the head
                  stays one row and the words stay for the desktop. -->
             <PanelRight size={14} aria-hidden="true" class="space-editor-details-icon" />
             <span class="space-editor-details-text">{detailsOpen ? 'Hide details' : 'Details'}</span>
@@ -724,7 +724,7 @@
       </div>
     </header>
     {#if pendingProposalCount > 0}
-      <!-- Space M015: the page says that a proposal is waiting and opens the
+      <!-- The page says that a proposal is waiting and opens the
            drawer that holds it, so the inbox is reachable without hunting. -->
       <div class="space-proposal-notice">
         <p role="status">{pendingProposalCount} pending {pendingProposalCount === 1 ? 'proposal needs' : 'proposals need'} review. Your editor has not been reloaded.</p>
@@ -788,7 +788,7 @@
       onChoose={applyInsertChoice}
       onCreateImageReference={reference => (onCreateAssetReference ? onCreateAssetReference(reference) : false)}
     />
-    <!-- Space M014: the Markdown stays the stored format, but the owner never
+    <!-- The Markdown stays the stored format, but the owner never
          sees it. The mirror keeps the body one string with one writer, and the
          gates that address the editor still find it. -->
     <textarea
@@ -911,7 +911,7 @@
      title is the first line of the document. */
   .space-editor-head { display: flex; align-items: center; gap: .6rem; padding: .4rem .9rem .1rem; }
   .space-editor-save { display: flex; align-items: center; gap: .5rem; margin-left: auto; }
-  /* Space M015: the details control is words on the desktop and a glyph on a
+  /* The details control is words on the desktop and a glyph on a
      phone, so the head of the editor stays one row on a narrow screen. */
   .space-editor-details { display: inline-flex; align-items: center; gap: .3rem; }
   :global(.space-editor-details-icon) { display: none; }
@@ -943,7 +943,7 @@
   .page-section-heading-row { display: flex; align-items: flex-start; gap: .3rem; min-width: 0; }
   .page-section-heading-copy { flex: 1; min-width: 0; overflow-wrap: anywhere; }
   .space-document :global(.page-section-heading) { margin: 1.4rem 0 .3rem; }
-  /* Space M015: the reference scale — the title is the page, a section
+  /* The reference scale — the title is the page, a section
      heading is a step below it, and the body is one step below that. */
   .space-document :global(h1.page-section-heading) { font-size: var(--fs-3xl); font-weight: 700; letter-spacing: -.018em; line-height: 1.25; }
   .space-document :global(h2.page-section-heading) { font-size: var(--fs-2xl); font-weight: 650; letter-spacing: -.01em; line-height: 1.3; }
@@ -989,7 +989,7 @@
     .space-conflict { align-items: flex-start; flex-direction: column; }
   }
   @media (max-width: 639px) {
-    /* Space M015: the gutter on the left is where the block controls live on
+    /* The gutter on the left is where the block controls live on
        a phone, so a block no longer carries an empty row for them. */
     .space-document { padding: .2rem 1rem 3rem 2.7rem; }
     /* The type ramp steps down on a phone, so the document's own sizes

@@ -1,4 +1,4 @@
-//! Bots M005 MCP controls. A bot grant is scoped to one owner-approved tool
+//! MCP controls. A bot grant is scoped to one owner-approved tool
 //! hash. Every invocation creates an exact-parameter, expiring approval; the
 //! owner approval route consumes it atomically before the transport is called.
 
@@ -615,7 +615,7 @@ pub(crate) async fn request_invocation_approval(
             eggui_store::BOT_MCP_GLOBAL_DISABLED.into(),
         ));
     }
-    // Bots M029: the policy runs before an approval row exists, so a blocked
+    // The policy runs before an approval row exists, so a blocked
     // capability refuses without writing one.
     super::policy::enforce_capability_policy(state, bot_id, run_id, tool, arguments).await?;
     let (arguments_json, arguments_hash) = mcp::canonical_arguments(arguments);

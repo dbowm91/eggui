@@ -1,4 +1,4 @@
-//! Deterministic policy, file protocol and broker adapter for Bots M028
+//! Deterministic policy, file protocol and broker adapter for
 //! program calls.
 //!
 //! The harness owns every file here: the prelude, the driver, the round file

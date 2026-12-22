@@ -2,10 +2,10 @@ import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 
-// Chat M025 browser gate: the Space page must be read in the order it is
-// drawn, and everything on it must be reachable.
+// The Space page must be read in the order it is drawn, and everything on it
+// must be reachable.
 //
-// Chat M024 put the tree and the editor before the per-page panels on a
+// The tree and the editor were visually placed before the per-page panels on a
 // phone with a CSS `order` rule. `order` moves a flex child visually and
 // leaves the DOM alone, so a keyboard or screen-reader user still reached
 // the panels before the page they had just opened: the DOM order and the
@@ -15,7 +15,7 @@ import { expect, test, type Page } from '@playwright/test';
 // scroller of its own and its parent clips, so the panels below the fold
 // could not be reached at all.
 //
-// Space M015 moved the per-page panels into the details drawer, so the page
+// The per-page panels moved into the details drawer, so the page
 // the owner opened is the first thing on the screen and the panels are read
 // in the drawer that holds them.
 
@@ -41,7 +41,7 @@ test('the Space page is read in the order it is drawn', async ({ page }) => {
     await page.setViewportSize({ width, height: width === 390 ? 844 : 1000 });
     await page.goto('/#/space');
     if (width === 390) {
-      // M027: on a phone the tree lives in the page list, not in the column.
+      // On a phone the tree lives in the page list, not in the column.
       await expect(page.locator('.space-inline-pages')).toBeVisible();
     } else {
       await expect(page.getByRole('region', { name: 'Page tree' })).toBeVisible();
@@ -101,7 +101,7 @@ test('the details drawer scrolls, so the panels below its fold are reachable', a
   await mkdir(evidence, { recursive: true });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/#/space');
-  // M027: on a phone the tree lives in the page list, not in the column.
+  // On a phone the tree lives in the page list, not in the column.
   await expect(page.locator('.space-inline-pages')).toBeVisible();
   await createPage(page);
   await openDetails(page);

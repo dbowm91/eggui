@@ -1,4 +1,4 @@
-//! H007: a small bounded pool of SQLite connections per open account.
+//! A small bounded pool of SQLite connections per open account.
 //!
 //! Every store operation used to open a connection, apply its pragmas and
 //! register a scalar function before running one statement. The pool pays that
@@ -189,10 +189,12 @@ impl ConnectionPool {
             return Err(StoreError("The store pool has no connection.".into()));
         };
         let result = operation(connection);
-        // A failed operation or a leaked transaction is not reused. A file
-        // connection is dropped and reopened on its next use; an in-memory
-        // connection is kept only when its transaction was rolled back and it
-        // can still read the schema, because reopening would lose the data.
+        // Only a connection that is still autocommit and can read the schema
+        // is reused. A failed SQL statement alone does not make a file
+        // connection unusable, but an operation that leaked an open transaction
+        // discards it after the rollback. An in-memory connection is kept when
+        // the rollback succeeds and the schema is readable, because reopening
+        // would lose the data.
         let transaction_was_open = !connection.is_autocommit();
         let rollback_ok = if transaction_was_open {
             connection.execute_batch("ROLLBACK").is_ok()
@@ -204,7 +206,7 @@ impl ConnectionPool {
             if !healthy {
                 *guard = None;
             }
-        } else if result.is_err() || transaction_was_open || !healthy {
+        } else if transaction_was_open || !healthy {
             *guard = None;
         }
         metrics.store_pool_inflight.dec();
@@ -319,6 +321,30 @@ mod tests {
             pool.opens(),
             opens_before,
             "the pool must not open a connection per operation"
+        );
+    }
+
+    #[test]
+    fn a_failed_operation_keeps_a_healthy_file_connection() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = open_pool(directory.path(), 2);
+        let opens_before = pool.opens();
+        let failed: Result<(), StoreError> = pool.with(|connection| {
+            connection.execute_batch("SELECT 1")?;
+            Err(StoreError("expected operation failure".into()))
+        });
+        assert!(failed.is_err());
+        for _ in 0..8 {
+            pool.with(|connection| {
+                connection.execute_batch("SELECT 1")?;
+                Ok(())
+            })
+            .expect("the next operation runs");
+        }
+        assert_eq!(
+            pool.opens(),
+            opens_before,
+            "a healthy connection must survive a failed operation"
         );
     }
 

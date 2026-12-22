@@ -1,8 +1,8 @@
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { mockProviderUrl, toolResults } from './test-config';
 
-// Integration M016/M017: Eggsearch 0.4.5 advertises nine canonical tools and
-// 0.4.4 advertises ten legacy ones. The client resolves a capability set, so
+// Eggsearch 0.4.5 advertises nine canonical tools and 0.4.4 advertises ten
+// legacy ones. The client resolves a capability set, so
 // both surfaces stay usable, and the knowledge brief is a model tool that
 // returns dated candidate developments as citable evidence.
 
@@ -121,7 +121,7 @@ test('the 0.4.5 surface is ready and search and fetch work through the canonical
   await expect(page.locator('.message-list')).toContainText('Tool loop complete.');
   await expect(page.locator('.message-list .citation[href="https://example.com/fixture"]').last()).toContainText('Fixture source');
 
-  // Tools M007: the round carries the core set, so the tools this run used
+  // The round carries the core set, so the tools this run used
   // reached the provider through `tool_search`.
   const advertised = await (await request.get(`${mockRoot}/__test/advertised-tools`)).json() as string[];
   expect(advertised).toContain('tool_search');

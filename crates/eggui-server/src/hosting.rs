@@ -359,7 +359,7 @@ pub enum MigrationState {
     Failed,
 }
 
-/// H009: how many accounts are known to be on this binary's content schema, on
+/// How many accounts are known to be on this binary's content schema, on
 /// an older one, or not yet checked. Counts only, never identifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ContentSchemaReadiness {
@@ -380,19 +380,19 @@ pub struct ReadinessPayload {
     /// The last control round trip in milliseconds, or `None` when the
     /// control plane did not answer.
     pub control_round_trip_ms: Option<u64>,
-    /// H012: this node's place in the cluster. It is absent on a router,
+    /// This node's place in the cluster. It is absent on a router,
     /// which owns no account and holds no node row.
     pub node: Option<NodeReadiness>,
-    /// H013: the durable work queue's state. It is absent when the control
+    /// The durable work queue's state. It is absent when the control
     /// plane cannot answer, so an unreadable queue never fails readiness on
     /// its own.
     pub workers: Option<WorkerReadiness>,
-    /// H016: how many accounts do not meet their own backup interval,
+    /// How many accounts do not meet their own backup interval,
     /// including the accounts that have never been backed up.
     pub stale_backup_accounts: usize,
 }
 
-/// H013: what the durable work queue reports at readiness.
+/// What the durable work queue reports at readiness.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WorkerReadiness {
     /// How many items are queued, leased and failed, per kind.
@@ -405,7 +405,7 @@ pub struct WorkerReadiness {
     pub heartbeat: Option<WorkerHeartbeatReadiness>,
 }
 
-/// H013: one kind's queue depth.
+/// One kind's queue depth.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct QueueDepthReadiness {
     pub kind: String,
@@ -415,7 +415,7 @@ pub struct QueueDepthReadiness {
     pub oldest_due_at_ms: Option<i64>,
 }
 
-/// H013: the liveness of the worker that serves this node.
+/// The liveness of the worker that serves this node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WorkerHeartbeatReadiness {
     pub node_id: String,
@@ -424,7 +424,7 @@ pub struct WorkerHeartbeatReadiness {
     pub in_flight_count: usize,
 }
 
-/// H012: what a content node reports about itself at readiness.
+/// What a content node reports about itself at readiness.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct NodeReadiness {
     /// This node's id.
@@ -712,21 +712,21 @@ mod tests {
         );
         assert_eq!(body["account_count"], 3);
         assert_eq!(body["migration_state"], "current");
-        // H009: the content-schema field is three counts over the accounts
+        // The content-schema field is three counts over the accounts
         // table. It must not carry an account identifier or any content.
         assert_eq!(body["content_schema"]["current"], 2);
         assert_eq!(body["content_schema"]["lagging"], 1);
         assert_eq!(body["content_schema"]["unknown"], 0);
-        // H011: readiness names the backend and its last round trip, so an
+        // Readiness names the backend and its last round trip, so an
         // operator can tell which store answered without opening a shell.
         assert_eq!(body["control_backend"], "postgres");
         assert_eq!(body["control_round_trip_ms"], 4);
-        // H016: readiness carries the count of accounts that do not meet
+        // Readiness carries the count of accounts that do not meet
         // their own backup interval.
         assert_eq!(body["stale_backup_accounts"], 2);
-        // H012: readiness names the node this process is, when it is one.
+        // Readiness names the node this process is, when it is one.
         assert!(body["node"].is_null());
-        // H013: readiness names the work queue, when the control plane could
+        // Readiness names the work queue, when the control plane could
         // answer it.
         assert!(body["workers"].is_null());
         assert_eq!(body.as_object().unwrap().len(), 9);

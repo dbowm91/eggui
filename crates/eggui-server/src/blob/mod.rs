@@ -1,4 +1,4 @@
-//! H014: the blob store seam.
+//! The blob store seam.
 //!
 //! ADR-0047 decides that attachment bytes leave the node's data disk and
 //! live in object storage, while the metadata stays in the account's content

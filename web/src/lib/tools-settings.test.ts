@@ -79,7 +79,7 @@ const mcp = tool({
   enabled: false,
   available: false,
   effective: false,
-  unavailable_reason: 'Waiting for Integration M015 (ADR-0023).'
+  unavailable_reason: 'No MCP tool is approved.'
 });
 
 describe('tool catalog groups', () => {
@@ -122,7 +122,7 @@ describe('tool row presentation', () => {
   });
 
   it('says whether a new chat is given the tool or has to ask for it', () => {
-    // Tools M007: the tier is what the row reports, and the two words are the
+    // The tier is what the row reports, and the two words are the
     // page's own — a run's first round carries every core tool and nothing else.
     expect(tierLabel('core')).toBe('core');
     expect(tierLabel('discoverable')).toBe('on request');
@@ -147,7 +147,7 @@ describe('tool row presentation', () => {
 
   it('explains a pending or inactive row and stays quiet otherwise', () => {
     expect(toolNote(mcp)).toContain('Unavailable:');
-    expect(toolNote(mcp)).toContain('M015');
+    expect(toolNote(mcp)).toContain('No MCP tool is approved.');
     expect(toolNote(workspaceExec)).toContain('Not active in a new chat:');
     expect(toolNote(webSearch)).toBe('');
     expect(toolNote(tool())).toBe('');

@@ -1,4 +1,4 @@
-//! H003 administration API. Responses are restricted to control-plane metadata.
+//! Administration API. Responses are restricted to control-plane metadata.
 use std::collections::HashMap;
 
 use axum::{
@@ -179,11 +179,11 @@ pub async fn update_account(
         return r;
     }
     let control = &state.auth.control;
-    let existing = match control.account_by_id(&account_id).await {
-        Ok(Some(a)) => a,
+    match control.account_by_id(&account_id).await {
+        Ok(Some(_)) => {}
         Ok(None) => return not_found("account_not_found", "That account does not exist."),
         Err(e) => return control_failure(&e),
-    };
+    }
     if let Some(ref role) = payload.role {
         let roles = match control.list_roles().await {
             Ok(v) => v,
@@ -269,7 +269,6 @@ pub async fn update_account(
         Ok(None) => return not_found("account_not_found", "That account does not exist."),
         Err(e) => return control_failure(&e),
     };
-    let _ = existing;
     Json(client_dto::AdminAccountResponse {
         account: account_dto(&account, state.account_runtime_open(&account.id)),
     })
@@ -664,7 +663,7 @@ pub async fn patch_server(
     }
     let source = peer.map(|p| p.ip().to_string());
     let now = eggui_control::now_ms();
-    for (key, value) in [
+    let updates: Vec<(String, String)> = [
         ("public_url", q.public_url),
         ("registration_policy", q.registration_policy),
         (
@@ -681,23 +680,17 @@ pub async fn patch_server(
             "max_sse_streams_per_account",
             q.max_sse_streams_per_account.map(|v| v.to_string()),
         ),
-    ] {
-        if let Some(value) = value {
-            let outcome = state
-                .auth
-                .control
-                .set_server_setting_audited(
-                    key,
-                    &value,
-                    Some(&context.account_id),
-                    source.as_deref(),
-                    now,
-                )
-                .await;
-            if let Err(e) = outcome {
-                return control_failure(&e);
-            }
-        }
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value)))
+    .collect();
+    let outcome = state
+        .auth
+        .control
+        .set_server_settings_audited(&updates, Some(&context.account_id), source.as_deref(), now)
+        .await;
+    if let Err(e) = outcome {
+        return control_failure(&e);
     }
     state.auth.rate_limiter.set_limits(new_limits);
     (
@@ -827,7 +820,7 @@ pub(crate) fn control_failure(error: &eggui_control::ControlError) -> Response {
     api_error(status, code, message)
 }
 
-/// H006: the process-local metric scrape in Prometheus text format.
+/// The process-local metric scrape in Prometheus text format.
 ///
 /// Every family has a closed label set, so this reads atomics only: it opens
 /// no database, reads no account content and names no tenant. A viewer needs

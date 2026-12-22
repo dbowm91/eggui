@@ -169,7 +169,7 @@ impl SqliteControl {
         self.call(move |connection| {
             let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             for item in items {
-                transaction.execute("INSERT INTO work_items(id,kind,account_id,node_id,due_at_ms,state,attempts,lease_owner,lease_until_ms,payload_json,last_error,updated_at_ms) VALUES(?1,?2,?3,?4,?5,'queued',?6,NULL,NULL,?7,NULL,?8) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,account_id=excluded.account_id,node_id=excluded.node_id,due_at_ms=excluded.due_at_ms,state='queued',lease_owner=NULL,lease_until_ms=NULL,payload_json=excluded.payload_json,last_error=NULL,updated_at_ms=excluded.updated_at_ms WHERE work_items.state IN ('failed','done','cancelled')",
+                transaction.execute("INSERT INTO work_items(id,kind,account_id,node_id,due_at_ms,state,attempts,lease_owner,lease_until_ms,payload_json,last_error,updated_at_ms) VALUES(?1,?2,?3,?4,?5,'queued',?6,NULL,NULL,?7,NULL,?8) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,account_id=excluded.account_id,node_id=excluded.node_id,due_at_ms=excluded.due_at_ms,state='queued',attempts=excluded.attempts,lease_owner=NULL,lease_until_ms=NULL,payload_json=excluded.payload_json,last_error=NULL,updated_at_ms=excluded.updated_at_ms WHERE work_items.state IN ('failed','done','cancelled')",
                     rusqlite::params![item.id,item.kind,item.account_id,item.node_id,item.due_at_ms,item.attempts,item.payload_json,item.updated_at_ms])?;
             }
             transaction.commit()?;
@@ -430,7 +430,7 @@ impl SqliteControl {
         .await
     }
 
-    /// Node-scoped readiness depth; expired leased rows remain due under H019.
+    /// Node-scoped readiness depth; expired leased rows remain due.
     pub async fn queue_depth_for_node(
         &self,
         node_id: &str,

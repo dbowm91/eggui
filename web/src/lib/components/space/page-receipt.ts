@@ -1,7 +1,7 @@
 import { pageLineDiff, type PageDiffLine } from '../../space-api';
 
 /**
- * Space M007: the receipt.
+ * The receipt.
  *
  * A receipt is the review moment. It names the author, the revision and the
  * bounded line diff of the write a run made, and it carries the undo.

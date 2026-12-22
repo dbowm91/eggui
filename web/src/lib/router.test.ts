@@ -11,7 +11,7 @@ describe('hash router', () => {
   });
 
   it('keeps a section fragment out of the route and reads the page id', () => {
-    // Space M005: a copied section link is `#/space/pages/<id>#sec-<slug>`.
+    // A copied section link is `#/space/pages/<id>#sec-<slug>`.
     expect(parseHash('#/space/pages/page-42#sec-alpha-1')).toEqual({
       name: 'space', view: 'pages', pageId: 'page-42', assetId: null, conversationId: null
     });

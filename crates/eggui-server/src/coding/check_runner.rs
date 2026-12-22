@@ -11,6 +11,7 @@ use eggui_store::CodingWorkspace;
 use sha2::{Digest as _, Sha256};
 
 use super::runtime_manager::NetworkMode;
+use super::workspace::WorkspacePaths;
 
 use crate::AppState;
 
@@ -211,10 +212,9 @@ pub(crate) fn read_check_output(
     helper_status: Option<i32>,
     timed_out: bool,
 ) -> CheckRunOutput {
-    let directory = root.join(CHECK_MARKER_DIR);
-    let stdout = read_bounded(&directory.join(CHECK_STDOUT_FILE), MAX_STDOUT_BYTES);
-    let stderr = read_bounded(&directory.join(CHECK_STDERR_FILE), MAX_STDERR_BYTES);
-    let exit = read_bounded(&directory.join(CHECK_EXIT_FILE), MAX_EXIT_BYTES);
+    let stdout = read_marker(root, CHECK_STDOUT_FILE, MAX_STDOUT_BYTES);
+    let stderr = read_marker(root, CHECK_STDERR_FILE, MAX_STDERR_BYTES);
+    let exit = read_marker(root, CHECK_EXIT_FILE, MAX_EXIT_BYTES);
     CheckRunOutput {
         exit_code: parse_exit_code(&exit).or(helper_status).unwrap_or(-1),
         stdout: sanitize(&stdout, MAX_STDOUT_BYTES),
@@ -252,12 +252,32 @@ fn invalid_script_path() -> CheckRunError {
     CheckRunError::Failed("The check script path is invalid.".to_owned())
 }
 
-fn read_bounded(path: &Path, limit: usize) -> Vec<u8> {
-    let Ok(file) = std::fs::File::open(path) else {
+fn read_marker(root: &Path, name: &str, limit: usize) -> Vec<u8> {
+    read_workspace_file(root, &format!("{CHECK_MARKER_DIR}/{name}"), limit)
+}
+
+#[cfg(unix)]
+fn read_workspace_file(root: &Path, relative: &str, limit: usize) -> Vec<u8> {
+    let Ok(paths) = WorkspacePaths::new(root.to_path_buf()) else {
+        return Vec::new();
+    };
+    let Ok(file) = paths.open_file(relative) else {
         return Vec::new();
     };
     let mut bytes = Vec::new();
-    let _ = file.take(limit as u64).read_to_end(&mut bytes);
+    let mut reader = file.take(limit as u64);
+    let _ = reader.read_to_end(&mut bytes);
+    bytes
+}
+
+#[cfg(not(unix))]
+fn read_workspace_file(root: &Path, relative: &str, limit: usize) -> Vec<u8> {
+    let Ok(file) = std::fs::File::open(root.join(relative)) else {
+        return Vec::new();
+    };
+    let mut bytes = Vec::new();
+    let mut reader = file.take(limit as u64);
+    let _ = reader.read_to_end(&mut bytes);
     bytes
 }
 
@@ -315,12 +335,12 @@ pub(crate) fn fixture_script_text(root: &Path, script_relative: &str) -> String 
     // driver beside the owner's script. The fixture stands in for the script the
     // owner wrote, never for the harness.
     if let Some(owner) = owner_script_of_driver(script_relative) {
-        let owner_script = read_bounded(&root.join(&owner), MAX_FIXTURE_SCRIPT_BYTES);
+        let owner_script = read_workspace_file(root, &owner, MAX_FIXTURE_SCRIPT_BYTES);
         if !owner_script.is_empty() {
             return String::from_utf8_lossy(&owner_script).into_owned();
         }
     }
-    let script = read_bounded(&root.join(script_relative), MAX_FIXTURE_SCRIPT_BYTES);
+    let script = read_workspace_file(root, script_relative, MAX_FIXTURE_SCRIPT_BYTES);
     if script.is_empty() {
         return script_relative.to_owned();
     }

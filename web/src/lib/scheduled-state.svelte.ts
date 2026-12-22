@@ -78,6 +78,11 @@ class ScheduledState {
    * chat is open raises a toast, so the banner never becomes a toast spam.
    */
   private seenTaskIds = new Map<string, Set<string>>();
+  private tasksRequestToken = 0;
+  private conversationRequestToken = 0;
+  private selectTaskToken = 0;
+  private refreshRunsToken = 0;
+  private notificationsRequestToken = 0;
 
   get selectedTask(): ScheduledTask | null {
     return this.tasks.find(task => task.id === this.selectedTaskId) ?? null;
@@ -92,33 +97,42 @@ class ScheduledState {
   }
 
   async load(): Promise<void> {
+    const token = ++this.tasksRequestToken;
     this.loading = true;
     this.error = '';
     try {
-      this.tasks = await scheduledTasks();
+      const tasks = await scheduledTasks();
+      if (token !== this.tasksRequestToken) return;
+      this.tasks = tasks;
       if (this.selectedTaskId && !this.tasks.some(task => task.id === this.selectedTaskId)) {
         this.selectedTaskId = null;
         this.runs = [];
       }
     } catch (cause) {
-      this.error = cause instanceof Error ? cause.message : 'Scheduled tasks could not be loaded.';
+      if (token === this.tasksRequestToken) {
+        this.error = cause instanceof Error ? cause.message : 'Scheduled tasks could not be loaded.';
+      }
     } finally {
-      this.loading = false;
+      if (token === this.tasksRequestToken) this.loading = false;
     }
   }
 
   async loadForConversation(conversationId: string | null): Promise<void> {
     this.lastConversationId = conversationId;
+    const token = ++this.conversationRequestToken;
     if (!conversationId) {
       this.conversationTask = null;
       return;
     }
     try {
       const tasks = await scheduledTasks(conversationId);
+      if (token !== this.conversationRequestToken || this.lastConversationId !== conversationId) return;
       this.conversationTask = tasks[0] ?? null;
       this.announceNewTasks(conversationId, tasks);
     } catch {
-      this.conversationTask = null;
+      if (token === this.conversationRequestToken && this.lastConversationId === conversationId) {
+        this.conversationTask = null;
+      }
     }
   }
 
@@ -143,29 +157,40 @@ class ScheduledState {
   async selectTask(taskId: string | null): Promise<void> {
     this.selectedTaskId = taskId;
     this.runs = [];
+    this.runsLoading = false;
+    const token = ++this.selectTaskToken;
+    const refreshToken = ++this.refreshRunsToken;
     if (!taskId) return;
     this.runsLoading = true;
     try {
-      this.runs = await scheduledTaskRuns(taskId);
+      const runs = await scheduledTaskRuns(taskId);
+      if (token !== this.selectTaskToken || this.selectedTaskId !== taskId || this.refreshRunsToken !== refreshToken) return;
+      this.runs = runs;
     } catch (cause) {
+      if (token !== this.selectTaskToken || this.selectedTaskId !== taskId || this.refreshRunsToken !== refreshToken) return;
       toasts.error(messageOf(cause, 'Run history could not be loaded.'));
     } finally {
-      this.runsLoading = false;
+      if (token === this.selectTaskToken) this.runsLoading = false;
     }
   }
 
   async refreshRuns(): Promise<void> {
-    if (!this.selectedTaskId) return;
+    const taskId = this.selectedTaskId;
+    if (!taskId) return;
+    const token = ++this.refreshRunsToken;
     try {
-      this.runs = await scheduledTaskRuns(this.selectedTaskId);
+      const runs = await scheduledTaskRuns(taskId);
+      if (token === this.refreshRunsToken && this.selectedTaskId === taskId) this.runs = runs;
     } catch {
       /* The durable list is retried on the next change signal. */
     }
   }
 
   async loadNotifications(): Promise<void> {
+    const token = ++this.notificationsRequestToken;
     try {
       const [records, unread] = await Promise.all([fetchNotifications(20), unreadNotificationCount()]);
+      if (token !== this.notificationsRequestToken) return;
       const newest = records.reduce((max, record) => Math.max(max, record.seq), 0);
       if (this.seeded && newest > this.lastSeenSeq) {
         const fresh = records.filter(record => record.seq > this.lastSeenSeq);
@@ -183,6 +208,31 @@ class ScheduledState {
     } catch {
       /* The bell keeps its last state; the SSE reconnect retries. */
     }
+  }
+
+  /** Drop workspace state on sign-out; in-flight responses are ignored. */
+  reset(): void {
+    this.tasksRequestToken += 1;
+    this.conversationRequestToken += 1;
+    this.selectTaskToken += 1;
+    this.refreshRunsToken += 1;
+    this.notificationsRequestToken += 1;
+    this.tasks = [];
+    this.runs = [];
+    this.notifications = [];
+    this.unread = 0;
+    this.loading = false;
+    this.runsLoading = false;
+    this.saving = false;
+    this.error = '';
+    this.actionBusy = '';
+    this.selectedTaskId = null;
+    this.conversationTask = null;
+    this.notificationPanelOpen = false;
+    this.lastSeenSeq = 0;
+    this.seeded = false;
+    this.lastConversationId = null;
+    this.seenTaskIds.clear();
   }
 
   onWorkspaceChanged(scope: string): void {

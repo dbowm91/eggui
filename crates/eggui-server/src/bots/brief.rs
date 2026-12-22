@@ -25,7 +25,7 @@ pub(crate) const WAKE_BRIEF_MARKER: &str = "[bot-wake-brief]";
 /// an owner turn.
 ///
 /// The brief is written by EggUI and stored as a `user` message, so every
-/// reader that assigns a role must ask this first. Memory M009: the context
+/// reader that assigns a role must ask this first. The context
 /// tail, compaction and the extraction worker all use this one predicate, so a
 /// brief can never be read as owner evidence, a quote target, a contradiction
 /// window row or a supersession.
@@ -88,7 +88,7 @@ const DREAM_INSTRUCTIONS: &str = "This is a dream cycle: reconcile your own memo
 - A note of 512 bytes or more may not be replaced by one smaller than half its size. That refusal protects against losing your goals in one bad rewrite. Set allow_shrink=true only when you are deliberately pruning loops that are genuinely done.
 - This cycle may run again with the same inputs. Do not duplicate a memory, a supersession or a continuity change.";
 
-/// The context a brief is rendered from. M004 fills `context` with the composed
+/// The context a brief is rendered from. `context` holds the composed
 /// summary + tail + continuity + memory block; the renderer never reads another
 /// bot.
 #[derive(Debug, Clone)]
@@ -100,7 +100,7 @@ pub(crate) struct BriefContext {
     pub open_loops: Vec<String>,
     /// The bounded memory/context composition from `bots::context`.
     pub context: String,
-    /// Memory M009: the snapshot of exactly the memory block inside `context`.
+    /// The snapshot of exactly the memory block inside `context`.
     /// The caller persists it as the wake run's authoritative record.
     pub memory_snapshot: MemorySnapshot,
     /// The memory-write mode dispatch resolved for this run. `None` means the
@@ -123,7 +123,7 @@ pub(crate) async fn build_bot_brief(
     (render_brief(&context, wake, remaining_today), snapshot)
 }
 
-/// The M004 seam. Reads the bot row, its recent wakes and the composed context;
+/// Reads the bot row, its recent wakes and the composed context;
 /// the composition is bounded independently, so a huge conversation cannot
 /// produce an unbounded prompt.
 pub(crate) async fn brief_context(
@@ -146,7 +146,7 @@ pub(crate) async fn brief_context(
         })
         .collect();
     let recent_outcomes = outcome_lines(state, recent_wakes).await;
-    // Bots M012: the wake's own trigger and reason are a retrieval signal. The
+    // The wake's own trigger and reason are a retrieval signal. The
     // owner's pending message is absent here, so without this a wake would fall
     // back to the bot's name.
     let recall = WakeRecall {
@@ -183,7 +183,7 @@ pub(crate) async fn brief_context(
     }
 }
 
-/// Bots M012: one line per terminal wake, newest first.
+/// One line per terminal wake, newest first.
 ///
 /// Only states the bot already settled appear, so an open wake is never
 /// reported as an outcome. Tool labels come from `run_events` in one batch

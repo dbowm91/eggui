@@ -87,7 +87,7 @@
   :global(.page-block-control:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
   :global(.page-block-control:disabled) { cursor: not-allowed; opacity: .55; }
   @media (max-width: 639px) {
-    /* Space M015: the phone gutter holds the block controls, so they are a
+    /* The phone gutter holds the block controls, so they are a
        thumb-sized glyph rather than a desktop-sized one. */
     :global(.page-block-control) { width: 32px; height: 32px; }
   }

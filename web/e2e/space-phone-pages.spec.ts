@@ -2,7 +2,7 @@ import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext } from '@playwright/test';
 
-// Chat M027 browser gate: a phone must be able to reach every page.
+// A phone must be able to reach every page.
 //
 // The Space page put the tree in a 122-pixel strip above the editor, so a
 // phone showed two or three rows out of seventeen and the row below them
@@ -10,8 +10,8 @@ import { expect, test, type APIRequestContext } from '@playwright/test';
 // sheet that holds every page, and the editor takes the room the strip
 // used to take.
 
-// M028: with no page open the phone shows the page list in the page itself,
-// so the control that opens the sheet appears once a page is open.
+// With no page open, the phone shows the page list in the page itself, so
+// the control that opens the sheet appears once a page is open.
 
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = 'http://127.0.0.1:' + port;
@@ -28,8 +28,8 @@ async function seedPages(request: APIRequestContext) {
 }
 
 async function openAPage(page: import('@playwright/test').Page) {
-  // M028: the phone shows the page list in the page itself until a page is
-  // open, so a page is opened from there.
+  // The phone shows the page list in the page itself until a page is open,
+  // so a page is opened from there.
   await page.locator('.space-inline-pages .space-tree-item').first().click();
   await expect(page.locator('.space-editor')).toBeVisible();
 }
@@ -136,7 +136,7 @@ test('the editor takes the room the page strip used to take', async ({ page, req
 
   const editor = await page.locator('.space-editor').boundingBox();
   expect(editor, 'the page editor must be laid out').not.toBeNull();
-  // Space M015: the per-page panels live in the details drawer, so the editor
+  // The per-page panels live in the details drawer, so the editor
   // takes the room the panels used to take and nothing stands between the
   // owner and the page they just opened.
   expect(editor!.y + editor!.height, 'the editor must start within the first viewport on a phone').toBeLessThanOrEqual(844);

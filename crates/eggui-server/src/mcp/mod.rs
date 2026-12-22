@@ -1,4 +1,4 @@
-//! Integration M015: the owner-configured MCP client.
+//! The owner-configured MCP client.
 //!
 //! This module is deliberately separate from the widget plugin host
 //! (`plugins.rs`). Widgets need a loopback-only sandbox, a `ui://` resource
@@ -53,7 +53,7 @@ pub const MAX_MCP_CALLS_PER_RUN: u32 = 12;
 /// Per-run wall clock measured from the first accepted MCP call.
 pub const MCP_RUN_WALL_CLOCK_MS: i64 = 10 * 60 * 1000;
 
-/// Compact JSON serialization used for parameter-bound bot approvals. serde_json
+/// Compact JSON serialization used for parameter-bound bot approvals. Serde_json
 /// Values serialize with deterministic object-key ordering in this build.
 pub fn canonical_arguments(arguments: &Value) -> (String, String) {
     let serialized = serde_json::to_string(arguments).unwrap_or_else(|_| "{}".to_owned());

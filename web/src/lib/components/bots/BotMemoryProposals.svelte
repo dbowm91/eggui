@@ -6,7 +6,7 @@
   import { formatAbsoluteTimestamp } from '../../format';
   import Button from '../ui/Button.svelte';
 
-  // Bots M013: the owner's review queue. A dream or a wake proposes; only this
+  // The owner's review queue. A dream or a wake proposes; only this
   // panel applies. Nothing here writes memory by itself.
   let { bot }: { bot: BotRecord } = $props();
 

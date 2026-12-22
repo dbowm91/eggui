@@ -1,4 +1,4 @@
-// Pets M001: where the panels sit around the pet.
+// Where the panels sit around the pet.
 //
 // The pet is a fixed point the owner drags anywhere on the screen, so the
 // panels around it have to fit wherever it lands. The rules are in this

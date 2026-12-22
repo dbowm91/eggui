@@ -16,9 +16,9 @@ const themes = [
   { id: 'magenta', label: 'Magenta Ink', color: '#160719', bg: '#160719', accent: '#d95fd0' },
   { id: 'lime', label: 'Lime Ink', color: '#0b1104', bg: '#0b1104', accent: '#a8e05f' }
 ] as const;
-// The catalog now spans ten palettes, so evidence no longer belongs to the M009
-// milestone folder; M009's committed screenshots stay untouched. Override with
-// EGGUI_THEME_EVIDENCE_DIR to collect a run elsewhere.
+// The catalog now spans ten palettes, so new evidence is collected separately;
+// committed screenshots stay untouched. Override with EGGUI_THEME_EVIDENCE_DIR
+// to collect a run elsewhere.
 const evidence = process.env.EGGUI_THEME_EVIDENCE_DIR
   ?? resolve(process.cwd(), '../plans/closure/chat/020/screenshots');
 

@@ -1,4 +1,4 @@
-//! H014 server-side attachment-object integration gate.
+//! Server-side attachment-object integration gate.
 
 use std::{collections::HashMap, path::Path, sync::Arc};
 
@@ -541,7 +541,7 @@ fn live_bucket_store() -> Option<Arc<crate::blob::s3::S3BlobStore>> {
     ))
 }
 
-/// H014: an account on the bucket backend keeps its bytes out of the node's
+/// An account on the bucket backend keeps its bytes out of the node's
 /// attachment directory, and a deleted attachment leaves the bucket.
 #[tokio::test]
 async fn blob_ops_bucket_account_keeps_its_bytes_out_of_the_node_directory() {
@@ -639,7 +639,7 @@ async fn blob_ops_bucket_account_keeps_its_bytes_out_of_the_node_directory() {
     assert_eq!(object.bytes, record.bytes as i64);
 
     // The delete removes the object and the row once the content row is
-    // unregistered (H020: the metadata is captured before the row is gone).
+    // unregistered (the metadata is captured before the row is gone).
     let meta = content
         .unregister_attachment_returning_meta(record.id.clone())
         .await
@@ -661,7 +661,7 @@ async fn blob_ops_bucket_account_keeps_its_bytes_out_of_the_node_directory() {
     );
 }
 
-/// H014: a corrupted object is refused with its own code and is never
+/// A corrupted object is refused with its own code and is never
 /// served.
 #[tokio::test]
 async fn blob_ops_backend_refuses_a_corrupted_object() {
@@ -728,7 +728,7 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
-/// H014: the control plane keeps the backend mode and never a credential.
+/// The control plane keeps the backend mode and never a credential.
 ///
 /// Bucket credentials come from the environment or a private file. The
 /// control plane stores only which backend an account uses, so the durable
@@ -771,7 +771,7 @@ async fn blob_ops_control_plane_keeps_no_bucket_credential() {
         );
     }
 }
-/// H014: an attachment written before the account moved to the bucket is
+/// An attachment written before the account moved to the bucket is
 /// still readable from the node's directory.
 #[tokio::test]
 async fn blob_ops_backend_reads_a_pre_migration_attachment_from_the_node() {
@@ -822,7 +822,7 @@ async fn blob_ops_backend_reads_a_pre_migration_attachment_from_the_node() {
 }
 
 // ---------------------------------------------------------------------------
-// H020 negative-proof and corrective gates.
+// Negative-proof and corrective gates.
 // ---------------------------------------------------------------------------
 
 async fn h020_bucket_state_with_cache(
@@ -1837,7 +1837,7 @@ async fn blob_ops_attachment_cache_never_stores_hash_mismatch() {
 }
 
 // ---------------------------------------------------------------------------
-// H033 corrective gates: canonical barrier root, staged sync, guard, cache.
+// Corrective gates: canonical barrier root, staged sync, guard, cache.
 // ---------------------------------------------------------------------------
 
 async fn h033_hosted_state(
@@ -2227,7 +2227,7 @@ async fn h033_cancelled_upload_cleans_unregistered_object_and_control_row() {
     assert_eq!(state.store.attachment_count_by_sha(hash).await.unwrap(), 0);
 }
 
-/// H033 live gate: a cancelled upload against the local MinIO endpoint removes
+/// Live gate: a cancelled upload against the local MinIO endpoint removes
 /// the object and its control row through the drop-spawned publication cleanup.
 #[tokio::test]
 async fn h033_live_minio_cancelled_upload_cleans_unregistered_object() {

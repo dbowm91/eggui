@@ -417,7 +417,7 @@ impl SqliteControl {
         }).await
     }
 
-    /// H009: the content schema recorded for one account, if it was checked.
+    /// The content schema recorded for one account, if it was checked.
     pub async fn content_schema_of(&self, account_id: &str) -> Result<Option<i64>, ControlError> {
         let account_id = account_id.to_owned();
         self.call(move |connection| {
@@ -517,7 +517,7 @@ impl SqliteControl {
         .await
     }
 
-    /// H009: accounts with no schedule row for one kind.
+    /// Accounts with no schedule row for one kind.
     ///
     /// It drives the first-start seeding pass, so an installation whose accounts
     /// predate the index is visited instead of stranded: a due query can only
@@ -680,7 +680,7 @@ impl SqliteControl {
         .await
     }
 
-    /// H009: the accounts among one claimed batch that may still serve content.
+    /// The accounts among one claimed batch that may still serve content.
     ///
     /// The scheduler has already chosen its batch, so it must not read the whole
     /// account list to learn whether a row's account is still active: that read is
@@ -1410,7 +1410,7 @@ pub(crate) fn insert_account_row(
         "INSERT INTO accounts(id, username, display_name, password_hash, role_id, state, must_change_password, created_at_ms, updated_at_ms, last_login_at_ms, data_root, disabled_at_ms) VALUES(?1,?2,?3,?4,COALESCE((SELECT id FROM roles WHERE id=?5),(SELECT id FROM roles WHERE name=?6)),?7,?8,?9,?10,?11,?12,?13)",
         rusqlite::params![account.id,account.username,account.display_name,account.password_hash,account.role_id,account.role,account.state,i64::from(account.must_change_password),account.created_at_ms,account.updated_at_ms,account.last_login_at_ms,data_root,account.disabled_at_ms],
     )?;
-    // H009: every account that exists has one schedule row per kind, so a new
+    // Every account that exists has one schedule row per kind, so a new
     // account is due on the next tick. Both insert paths go through this row
     // writer, and the audited one is the admin route's, so seeding here is what
     // keeps a newly created account from waiting for a restart.

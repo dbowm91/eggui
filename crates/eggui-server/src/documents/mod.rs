@@ -1,4 +1,4 @@
-//! Attachments M005: local document authoring and editing.
+//! Local document authoring and editing.
 //!
 //! Everything here is pure in-process Rust: no network, no process spawn, no
 //! shell, no LibreOffice and no code execution. A generated document is one
@@ -37,7 +37,7 @@ pub const MAX_DOCUMENT_CPU_MS: u128 = 120_000;
 /// Bound on one tool-argument payload.
 pub const MAX_DOCUMENT_ARGUMENT_BYTES: usize = 256 * 1024;
 
-/// The four document formats this milestone can produce.
+/// The four document formats this module can produce.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocumentFormat {
     Docx,

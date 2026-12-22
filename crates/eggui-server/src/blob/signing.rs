@@ -1,4 +1,4 @@
-//! H014: AWS Signature Version 4 for S3-compatible object storage.
+//! AWS Signature Version 4 for S3-compatible object storage.
 //!
 //! The AWS SDK for Rust currently requires a newer compiler than this
 //! workspace supports, so the S3 backend signs its own requests against the

@@ -287,4 +287,58 @@ describe('Space M007 live head', () => {
     expect(await spaceState.pollHead()).toBe('reloaded');
     expect(spaceState.headNotice).toContain('Scribe');
   });
+
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>(res => { resolve = res; });
+    return { promise, resolve };
+  }
+
+  it('drops a head read that resumes after a newer head was adopted', async () => {
+    spaceState.draftTitle = page.title;
+    spaceState.draftBody = page.body_md;
+    const author = deferred<import('../../space-api').PageRevision[]>();
+    vi.mocked(api.getPage).mockResolvedValue({ ...page, revision: 2, body_md: agentRevision.body_md });
+    vi.mocked(api.listPageRevisions).mockReturnValueOnce(author.promise);
+
+    const polling = spaceState.pollHead();
+    await vi.waitFor(() => expect(api.listPageRevisions).toHaveBeenCalledTimes(1));
+    await spaceState.adoptHead({ ...page, revision: 3, body_md: 'Newest body' });
+    author.resolve([agentRevision]);
+
+    await expect(polling).resolves.toBe('unchanged');
+    expect(spaceState.current?.revision).toBe(3);
+    expect(spaceState.draftBody).toBe('Newest body');
+    expect(spaceState.headNotice).toBe('');
+  });
+
+  it('drops an older poll when a newer poll finishes first', async () => {
+    spaceState.draftTitle = page.title;
+    spaceState.draftBody = page.body_md;
+    const firstHead = deferred<PageDetail>();
+    const secondHead = deferred<PageDetail>();
+    vi.mocked(api.getPage).mockReturnValueOnce(firstHead.promise).mockReturnValueOnce(secondHead.promise);
+    vi.mocked(api.listPageRevisions).mockResolvedValue([agentRevision]);
+
+    const first = spaceState.pollHead();
+    const second = spaceState.pollHead();
+    secondHead.resolve({ ...page, revision: 3, body_md: 'Newer body' });
+    await expect(second).resolves.toBe('reloaded');
+    firstHead.resolve({ ...page, revision: 2, body_md: agentRevision.body_md });
+
+    await expect(first).resolves.toBe('unchanged');
+    expect(spaceState.current?.revision).toBe(3);
+    expect(spaceState.draftBody).toBe('Newer body');
+  });
+
+  it('ignores an adopted head for another page or an older revision', async () => {
+    spaceState.current = { ...page, revision: 3, body_md: 'Current' };
+
+    await spaceState.adoptHead({ ...page, id: 'other', revision: 4, body_md: 'Wrong page' });
+    await spaceState.adoptHead({ ...page, revision: 2, body_md: 'Older' });
+
+    expect(spaceState.current?.id).toBe('p1');
+    expect(spaceState.current?.revision).toBe(3);
+    expect(spaceState.current?.body_md).toBe('Current');
+  });
 });

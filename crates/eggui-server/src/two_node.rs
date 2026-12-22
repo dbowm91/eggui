@@ -1,4 +1,4 @@
-//! H012: the two-node gate.
+//! The two-node gate.
 //!
 //! Two content nodes and one router on loopback ports, against one shared
 //! control plane. The gate is the plan's acceptance test, written as one

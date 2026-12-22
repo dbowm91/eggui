@@ -1,4 +1,4 @@
-//! Library M001: the asset API, the Library page's maintenance loop and the
+//! The asset API, the Library page's maintenance loop and the
 //! reference-safe trash/purge contract.
 //!
 //! Bytes never leave the AttachmentStore. A Library row is an attachment
@@ -27,7 +27,7 @@ use crate::{AppState, api_error, now_ms, store_error};
 /// The maintenance tick is deliberately coarse: trash retention is 30 days and
 /// the repair backfill is cheap when everything is already captured.
 pub(crate) const MAINTENANCE_TICK: Duration = Duration::from_secs(6 * 60 * 60);
-/// H009: how often the loop asks the due index. One indexed read is cheap enough
+/// How often the loop asks the due index. One indexed read is cheap enough
 /// to run far more often than the six-hour purge it schedules.
 const POLL: Duration = Duration::from_secs(60);
 
@@ -249,7 +249,7 @@ pub(crate) async fn purge_asset(state: AppState, AxumPath(id): AxumPath<String>)
                     .previews
                     .revoke_attachments(std::slice::from_ref(attachment_id));
             }
-            // H020: the purge outcome carries the attachment metadata
+            // The purge outcome carries the attachment metadata
             // captured inside the transaction, so the bucket object and its
             // catalogue row are removed by SHA rather than looked up after
             // the content row is already gone.
@@ -311,7 +311,7 @@ async fn delete_blobs(
 ) -> Result<(), crate::AttachmentDeleteError> {
     let mut failure = None;
     for meta in &batch.attachment_metas {
-        // H020: delete by the metadata captured in the purge transaction.
+        // Delete by the metadata captured in the purge transaction.
         // The database reference is already gone; a failed object delete
         // keeps the catalogue row for doctor/GC retry and is reported.
         if let Err(error) = state.attachments.delete_meta(meta).await {
@@ -349,7 +349,7 @@ pub(crate) async fn capture_generated_asset(
     }
 }
 
-/// The returning variant Coding M004 uses: a captured artifact needs the
+/// The returning variant is used when a captured artifact needs the
 /// Library row id for its card and its `coding_artifacts` reference. The
 /// existing best-effort wrapper keeps the research path unchanged.
 pub(crate) async fn capture_generated_asset_with_row(
@@ -414,7 +414,7 @@ pub(crate) async fn capture_generated_asset_with_row_reserved(
 /// drop trashed assets whose 30-day retention already elapsed. Both are
 /// idempotent, so a repeated start is a no-op.
 pub(crate) async fn startup(state: &AppState) {
-    // H002: every account repairs its own library.
+    // Every account repairs its own library.
     for account in state
         .account_states_timed(eggui_core::metrics::ScheduleLoop::Library)
         .await
@@ -457,7 +457,7 @@ async fn purge_expired(state: &AppState) {
     }
 }
 
-/// H013: one account's Library maintenance for one claim.
+/// One account's Library maintenance for one claim.
 ///
 /// The worker fleet claims the account's library item and calls this: the
 /// trash retention purge and the message backfill repair, which are the two
@@ -481,7 +481,7 @@ pub(crate) fn spawn(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            // H009: the index decides which accounts are due, so the purge stays
+            // The index decides which accounts are due, so the purge stays
             // six-hourly per account without opening every account every six
             // hours.
             if sleep_or_shutdown(POLL, &mut shutdown).await {

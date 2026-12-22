@@ -5,7 +5,7 @@ import { expect, test, type APIRequestContext, type Page } from '@playwright/tes
 import AxeBuilder from '@axe-core/playwright';
 import { gotoSettings } from './settings-nav';
 
-// Agents 004 WP4 browser gate: durable bot questions use the existing
+// The browser gate checks durable bot questions using the existing
 // QuestionCard and sidebar marker. A seeded pending question is answered in
 // the card, the answer queues a notification wake, the marker clears, and
 // double-answer and expired errors stay accessible. No provider call is made.

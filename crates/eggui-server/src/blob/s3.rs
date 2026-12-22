@@ -1,4 +1,4 @@
-//! H014: the S3-compatible blob backend.
+//! The S3-compatible blob backend.
 //!
 //! Requests use path-style S3 REST endpoints and the local SigV4 signer.
 

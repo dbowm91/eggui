@@ -1,14 +1,14 @@
-//! H013: durable background-work claiming, account affinity, and web/worker separation.
+//! Durable background-work claiming, account affinity, and web/worker separation.
 //!
-//! The existing loops still own most of their per-account bodies. This module
-//! supplies the queue and a typed handler registry so the owner can attach an
-//! extracted per-account entry point without guessing at the old loop semantics.
+//! The control plane projects due schedule rows and immediate account events into
+//! work items. Each handler opens the claimed account's runtime and runs one
+//! per-account body; a worker process claims only work assigned to its node.
 
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     AppState, due_work,
+    locks::RecoverPoison as _,
     node_agent::{OwnershipRefusal, PlacementGuard},
 };
 
@@ -31,19 +32,22 @@ use crate::{
 pub const KIND_TASKS: &str = due_work::KIND_TASKS;
 /// Bot wake/reconciliation work.
 pub const KIND_BOTS: &str = "bots";
+/// Memory maintenance work.
+pub const KIND_MAINTENANCE: &str = due_work::KIND_MAINTENANCE;
 /// The due-work index's memory kind.
 pub const KIND_MEMORY: &str = due_work::KIND_MEMORY;
 /// The due-work index's Library kind.
 pub const KIND_LIBRARY: &str = due_work::KIND_LIBRARY;
 /// The due-work index's coding kind.
 pub const KIND_CODING: &str = due_work::KIND_CODING;
-/// H016: the scheduled per-account backup kind.
+/// The scheduled per-account backup kind.
 pub const KIND_BACKUP: &str = crate::scheduled_backup::KIND_BACKUP;
 
-/// All kinds understood by the H013 queue projection.
-pub const WORKER_KINDS: [&str; 6] = [
+/// All kinds understood by the queue projection.
+pub const WORKER_KINDS: [&str; 7] = [
     KIND_TASKS,
     KIND_BOTS,
+    KIND_MAINTENANCE,
     KIND_MEMORY,
     KIND_LIBRARY,
     KIND_CODING,
@@ -149,9 +153,9 @@ impl Default for FleetTimings {
 pub enum WorkDisposition {
     /// The occurrence is complete and will not be scheduled again by this item.
     Complete,
-    /// Return the item to the queue and advance the H009 due instant.
+    /// Return the item to the queue and advance the due instant.
     RescheduleAt(i64),
-    /// H016: the work failed. The error is recorded on the item and the
+    /// The work failed. The error is recorded on the item and the
     /// item is armed again for the given instant, rather than retried on
     /// the queue's short backoff.
     Fail {
@@ -165,13 +169,68 @@ pub enum WorkDisposition {
 type WorkFuture = Pin<Box<dyn Future<Output = Result<WorkDisposition, String>> + Send + 'static>>;
 type WorkHandler = Arc<dyn Fn(WorkItem) -> WorkFuture + Send + Sync + 'static>;
 
-/// Handler map keyed by the five stable queue kinds.
+/// Per-account cadence for work that runs less often than every queue visit.
 ///
-/// Registration is explicit because the current loops do not expose five
-/// independent, callable account handlers. In particular, the task tick also
-/// runs bot work, and the Library, memory, and coding maintenance bodies are
-/// inline/private. The registry deliberately does not pretend those loops are
-/// already safe to invoke as independent queue handlers.
+/// The first visit starts the interval unless `run_first` is set, in which case
+/// the first visit is due immediately. Wall-clock jumps backwards cannot make a
+/// cadence run early because the elapsed subtraction saturates at zero.
+struct CadenceGate {
+    interval_ms: i64,
+    run_first: bool,
+    last_run_ms: Mutex<HashMap<String, i64>>,
+}
+
+impl CadenceGate {
+    fn new(interval_ms: i64, run_first: bool) -> Self {
+        Self {
+            interval_ms,
+            run_first,
+            last_run_ms: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn due(&self, account_id: &str, now_ms: i64) -> bool {
+        let mut last_run = self.last_run_ms.lock().recover("maintenance cadence");
+        let entry = last_run.entry(account_id.to_owned()).or_insert_with(|| {
+            if self.run_first {
+                now_ms.saturating_sub(self.interval_ms)
+            } else {
+                now_ms
+            }
+        });
+        if now_ms.saturating_sub(*entry) >= self.interval_ms {
+            *entry = now_ms;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// One-time per-account startup pass inside a worker process.
+struct FirstVisit {
+    accounts: Mutex<HashSet<String>>,
+}
+
+impl FirstVisit {
+    fn new() -> Self {
+        Self {
+            accounts: Mutex::new(HashSet::new()),
+        }
+    }
+
+    fn take(&self, account_id: &str) -> bool {
+        self.accounts
+            .lock()
+            .recover("worker first visit")
+            .insert(account_id.to_owned())
+    }
+}
+
+/// Handler map keyed by the stable queue kinds.
+///
+/// Registration is explicit: each handler owns one account's work and every
+/// enabled kind must have one before a fleet can start.
 #[derive(Clone, Default)]
 pub struct KindRegistry {
     handlers: HashMap<String, WorkHandler>,
@@ -215,12 +274,28 @@ impl KindRegistry {
     ) -> Result<(), String> {
         let base_state = Arc::new(base_state);
         let task_base = base_state.clone();
+        let task_recovery = Arc::new(FirstVisit::new());
+        let task_maintenance = Arc::new(CadenceGate::new(
+            crate::scheduled_tasks::MAINTENANCE_INTERVAL_MS,
+            false,
+        ));
         self.register(KIND_TASKS, move |item| {
             let base_state = task_base.clone();
+            let task_recovery = task_recovery.clone();
+            let task_maintenance = task_maintenance.clone();
             async move {
                 let state = account_app_state(&base_state, &item.account_id).await?;
-                // H013: a manual run arrives as a payload naming the task;
-                // an ordinary occurrence is the account's due work.
+                if task_recovery.take(&item.account_id)
+                    && let Err(error) = crate::scheduled_tasks::recover(&state).await
+                {
+                    tracing::warn!(
+                        account_id = %item.account_id,
+                        error = %error,
+                        "Scheduled task recovery failed"
+                    );
+                }
+                // A manual run arrives as a payload naming the task; an
+                // ordinary occurrence is the account's due work.
                 if let Some(task_id) = run_now_task_id(item.payload_json.as_deref()) {
                     if let Err((status, code, message)) =
                         crate::scheduled_tasks::run_now(&state, &task_id).await
@@ -237,6 +312,9 @@ impl KindRegistry {
                 } else {
                     crate::scheduled_tasks::reconcile_running(&state).await;
                     crate::scheduled_tasks::watchdog(&state).await;
+                    if task_maintenance.due(&item.account_id, crate::now_ms()) {
+                        crate::scheduled_tasks::maintenance(&state).await;
+                    }
                     crate::scheduled_tasks::start_due(&state).await;
                 }
                 Ok(WorkDisposition::RescheduleAt(state.next_tasks_at().await))
@@ -244,12 +322,27 @@ impl KindRegistry {
         })?;
 
         let bot_base = base_state.clone();
+        let bot_recovery = Arc::new(FirstVisit::new());
+        let bot_maintenance = Arc::new(CadenceGate::new(
+            crate::scheduled_tasks::BOT_MAINTENANCE_INTERVAL_MS,
+            false,
+        ));
         self.register(KIND_BOTS, move |item| {
             let base_state = bot_base.clone();
+            let bot_recovery = bot_recovery.clone();
+            let bot_maintenance = bot_maintenance.clone();
             async move {
                 let state = account_app_state(&base_state, &item.account_id).await?;
                 crate::bots::wakes::reconcile(&state).await;
+                if bot_recovery.take(&item.account_id) {
+                    crate::bots::program_run::recover(&state).await;
+                }
+                crate::agents::reconcile(&state).await;
+                if bot_maintenance.due(&item.account_id, crate::now_ms()) {
+                    crate::scheduled_tasks::run_bot_maintenance(&state).await;
+                }
                 crate::bots::wakes::start_due(&state).await;
+                crate::agents::start_due(&state).await;
                 Ok(WorkDisposition::RescheduleAt(state.next_tasks_at().await))
             }
         })?;
@@ -261,6 +354,22 @@ impl KindRegistry {
                 let state = account_app_state(&base_state, &item.account_id).await?;
                 crate::memory_worker::run_account_work(&state).await?;
                 Ok(WorkDisposition::Complete)
+            }
+        })?;
+
+        let maintenance_base = base_state.clone();
+        let memory_sweep = Arc::new(CadenceGate::new(
+            crate::memory_worker::MAINTENANCE_SWEEP_MS,
+            true,
+        ));
+        self.register(KIND_MAINTENANCE, move |item| {
+            let base_state = maintenance_base.clone();
+            let memory_sweep = memory_sweep.clone();
+            async move {
+                let state = account_app_state(&base_state, &item.account_id).await?;
+                let sweep = memory_sweep.due(&item.account_id, crate::now_ms());
+                crate::memory_worker::run_account_maintenance(&state, sweep).await;
+                Ok(WorkDisposition::RescheduleAt(state.next_tasks_at().await))
             }
         })?;
 
@@ -288,7 +397,7 @@ impl KindRegistry {
 
     /// Register the scheduled per-account backup.
     ///
-    /// H016: the handler writes the account's bundle through the same
+    /// The handler writes the account's bundle through the same
     /// export path the operator's backup command uses, so a bundle written
     /// by the scheduler restores exactly like one written by hand.
     pub fn register_backup_handler(
@@ -307,7 +416,7 @@ impl KindRegistry {
     }
 }
 
-/// H013: the task a queued manual run names, when the item carries one.
+/// The task a queued manual run names, when the item carries one.
 fn run_now_task_id(payload_json: Option<&str>) -> Option<String> {
     let payload = serde_json::from_str::<serde_json::Value>(payload_json?).ok()?;
     payload.get("run_now_task_id")?.as_str().map(str::to_owned)
@@ -406,7 +515,7 @@ pub struct WorkerReadiness {
     pub worker_heartbeat: Option<WorkerHeartbeat>,
 }
 
-/// Build readiness fields. stalled becomes true when a kind holds due
+/// Build readiness fields. Stalled becomes true when a kind holds due
 /// work (queued, or a lease that has run out) more than five minutes overdue
 /// and holds no unexpired lease: overdue work that nothing is claiming is a
 /// stalled queue, and the HTTP owner maps that to 503.
@@ -464,7 +573,7 @@ fn queue_depth_view(depth: QueueDepth) -> QueueDepthView {
     }
 }
 
-/// Stable ID for one account's recurring H009 schedule projection.
+/// Stable ID for one account's recurring schedule projection.
 pub fn schedule_work_item_id(account_id: &str, kind: &str) -> String {
     format!("schedule:{account_id}:{kind}")
 }
@@ -480,7 +589,7 @@ async fn project_due_schedules_with_hook<F>(
 where
     F: FnMut(ScheduleProjectionStage) -> Result<(), ControlError>,
 {
-    // H016: the queue carries a backup kind that the H009 schedule index
+    // The queue carries a backup kind that the schedule index
     // does not hold. The index claims only the kinds it keeps, so a kind
     // outside it is never claimed as a schedule row.
     let schedule_kinds: Vec<String> = kinds
@@ -562,7 +671,10 @@ where
         }
         let id = schedule_work_item_id(&row.account_id, &row.kind);
         if existing.get(&id).is_some_and(|item| {
-            !matches!(item.state, WorkItemState::Done | WorkItemState::Cancelled)
+            !matches!(
+                item.state,
+                WorkItemState::Done | WorkItemState::Cancelled | WorkItemState::Failed
+            )
         }) {
             continue;
         }
@@ -699,7 +811,7 @@ pub async fn reconcile_due_schedules(
 }
 
 /// Project an immediate account operation (for example, an explicit run-now)
-/// without opening account data on the producer. false means that no usable
+/// without opening account data on the producer. False means that no usable
 /// placement exists; the caller must not run the work locally as a fallback.
 pub async fn enqueue_for_placed_account(
     control: &ControlStore,
@@ -1225,7 +1337,7 @@ impl WorkerFleet {
                                 .upsert_schedule(&item.account_id, &item.kind, next_due_at_ms, now)
                                 .await
                         {
-                            tracing::warn!(item_id = %item.id, error = %error, "Could not advance H009 schedule after worker run");
+                            tracing::warn!(item_id = %item.id, error = %error, "Could not advance the schedule after a worker run");
                         }
                     }
                     Ok(false) => {
@@ -1241,7 +1353,7 @@ impl WorkerFleet {
                 }
             }
             Ok(WorkDisposition::Fail { error, retry_at_ms }) => {
-                // H016: a failed backup keeps its error on the item and
+                // A failed backup keeps its error on the item and
                 // waits a full interval before the next attempt. The item
                 // is re-armed rather than failed, so a broken account keeps
                 // trying at its own interval and stays visible in the

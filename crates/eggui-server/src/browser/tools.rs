@@ -1,6 +1,6 @@
 //! The nine browser tools: definitions, argument bounds and handlers.
 //!
-//! Every handler is one bounded round trip plus, where the plan asks for it, a
+//! Every handler is one bounded round trip plus, where the action needs it, a
 //! fresh snapshot so the model does not need a second call to observe. Results
 //! are JSON objects under the `untrusted` marker: page text is data, never
 //! instructions.

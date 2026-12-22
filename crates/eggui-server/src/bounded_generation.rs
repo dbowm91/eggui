@@ -1,4 +1,4 @@
-//! One bounded, non-tool provider request for the M010 search worker.
+//! One bounded, non-tool provider request for the search worker.
 //!
 //! The worker's planner, assessor, and synthesizer calls use this helper so
 //! they never append generation events to the main run, never expose a tool
@@ -273,9 +273,9 @@ async fn collect_bounded(
                     output_tokens,
                 ));
             }
-            // Coding M004: not part of a plain bounded provider stream.
+            // Not part of a plain bounded provider stream.
             GenerationEventKind::CodingArtifact { .. } => {}
-            // Questions M001: the server emits this, never the provider.
+            // The server emits this, never the provider.
             GenerationEventKind::QuestionReady { .. } => {}
             GenerationEventKind::Usage {
                 input_tokens: input,

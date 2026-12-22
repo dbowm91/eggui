@@ -1,4 +1,4 @@
-//! H014 server-side attachment-object operations.
+//! Server-side attachment-object operations.
 //!
 //! These helpers keep metadata in the control plane and bytes behind the
 //! backend-neutral blob store. HTTP handlers and CLI surfaces are wired by the

@@ -1,4 +1,4 @@
-// Tools M001: presentation helpers for Settings → Tools. Grouping, filtering
+// Presentation helpers for Settings → Tools. Grouping, filtering
 // and labels live here so they are testable without a browser or a server.
 
 import type { ToolCapabilityName, ToolCategoryName, ToolRow, ToolSurfaceName } from './api';
@@ -79,7 +79,7 @@ export type ToolWire = {
 };
 
 /**
- * Tools M006: split one category's rows into the wire tools the provider is
+ * Split one category's rows into the wire tools the provider is
  * actually told about, preserving row order. One wire with several rows is one
  * definition with several actions; one wire with one row is its own tool.
  */
@@ -115,7 +115,7 @@ export function effectiveCount(tools: ToolRow[]): number {
 }
 
 /**
- * Tools M007: what a run starts with, in the page's own words. `core` is sent
+ * What a run starts with, in the page's own words. `core` is sent
  * with the first round; everything else is loaded on request.
  */
 export function tierLabel(tier: ToolRow['tier']): string {
@@ -123,7 +123,7 @@ export function tierLabel(tier: ToolRow['tier']): string {
 }
 
 /**
- * Tools M007: the rows a new chat is given without asking — core, enabled and
+ * The rows a new chat is given without asking — core, enabled and
  * effective on that surface. The page counts rows; the surface line beside it
  * counts the definitions those rows build, which is smaller when actions share
  * a wire.

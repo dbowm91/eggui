@@ -1,4 +1,4 @@
-//! Integration M014: the accessibility-first browser.
+//! The accessibility-first browser.
 //!
 //! Nine tools, one owner-installed Chrome-family browser, one dedicated profile
 //! under the data directory and a closed action budget. The module is split so

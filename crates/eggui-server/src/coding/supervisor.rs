@@ -1,4 +1,4 @@
-//! The Coding M002 workspace supervisor.
+//! The workspace supervisor.
 //!
 //! It owns the single helper process per workspace, the per-workspace mutex
 //! that serialises start, stop, probe, measure and file work, the active marker
@@ -6,7 +6,7 @@
 //! last-used time is the row's `last_used_at_ms`, updated by every operation, so
 //! LRU order survives a restart.
 //!
-//! All VM work goes through M001's [`RuntimeManager::run`]. This module never
+//! All VM work goes through [`RuntimeManager::run`]. This module never
 //! spawns `eggui-vm` itself, never runs a workspace command as a host process
 //! and never formats a host path into a result.
 
@@ -48,14 +48,14 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Settle before retrying a VM create that Virtualization rejected while it was
 /// still releasing the previous VM's block devices.
 const BOOT_RETRY_SETTLE: Duration = Duration::from_millis(1_500);
-/// Writable rootfs layer for one workspace. Not owner configurable in M002.
+/// Writable rootfs layer for one workspace. Not owner configurable.
 pub const DEFAULT_ROOTFS_MB: u64 = 8_192;
 /// The honest `last_error` when a workspace row outlived its files.
 pub const MISSING_FILES_CODE: &str = "workspace_files_missing";
 /// A single delete request is bounded like the listing.
 pub const MAX_DELETE_PATHS: usize = 500;
 const DEFAULT_TITLE: &str = "Coding workspace";
-/// The bot check workspace title prefix (Bots M011).
+/// The bot check workspace title prefix.
 const CHECK_WORKSPACE_TITLE_PREFIX: &str = "Checks · ";
 /// How often a starting check VM is probed for readiness or an early exit, so a
 /// helper that dies without the marker fails fast instead of consuming the
@@ -515,7 +515,7 @@ impl WorkspaceSupervisor {
             .await
             .map_err(|_| internal())
             .map(|workspaces| {
-                // Bots M011: the bot's check workspace is an ordinary row with
+                // The bot's check workspace is an ordinary row with
                 // `kind='check'`. It is reached only through the bot's checks,
                 // so the owner's coding manager never lists it.
                 workspaces
@@ -786,7 +786,7 @@ impl WorkspaceSupervisor {
             rootfs_size_mb: DEFAULT_ROOTFS_MB,
             network: NetworkMode::Nat,
             user: "root".to_owned(),
-            // M003 populates the guest environment; until then the image
+            // Populates the guest environment; until then the image
             // default is preserved exactly.
             env: Vec::new(),
             command: WORKSPACE_COMMAND
@@ -959,11 +959,11 @@ impl WorkspaceSupervisor {
         self.refresh(id).await
     }
 
-    // ---- coding (M003) ----------------------------------------------------
+    // ---- coding ----------------------------------------------------
 
     /// Start (or restart) one workspace VM as CodeGG's embedding host.
     ///
-    /// This is the only path that boots the pinned coding image. An M002
+    /// This is the only path that boots the pinned coding image. An older
     /// probe/sleep helper is stopped first, because one workspace runs one
     /// guest process. The seed directory is created empty (the helper's
     /// `--seed-dir` mount target) and nothing is written into it: the provider
@@ -988,7 +988,7 @@ impl WorkspaceSupervisor {
             self.record_failure(id, &format!("The coding VM exited with code {code}."))
                 .await;
         }
-        // One guest process per workspace: the M002 sleep helper makes way for
+        // One guest process per workspace: a sleep helper makes way for
         // CodeGG, and a stale coding helper is replaced by a fresh one.
         if self.has_helper(id).await {
             self.stop_helper(id, STOP_GRACE)
@@ -1109,7 +1109,7 @@ impl WorkspaceSupervisor {
         Ok(())
     }
 
-    // ---- bot checks (M011) ------------------------------------------------
+    // ---- bot checks ------------------------------------------------
 
     /// The bot's dedicated check workspace.
     ///
@@ -1618,7 +1618,7 @@ impl WorkspaceSupervisor {
         Ok(report)
     }
 
-    // ---- workspace tools (Coding M009) -----------------------------------
+    // ---- workspace tools -----------------------------------
 
     /// The lifecycle every host-side workspace tool shares: the per-workspace
     /// lock, the busy marker a long CodeGG turn holds, the `deleting` refusal

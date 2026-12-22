@@ -13,8 +13,8 @@ const headers = { Origin: origin, 'Content-Type': 'application/json' };
 const evidence = resolve(process.cwd(), '../plans/closure/ui/004/screenshots');
 
 /**
- * Chat M016: the extension blocks are closed by default, so the plugin
- * settings are one interaction away from their content.
+ * The extension blocks are closed by default, so the plugin settings are one
+ * interaction away from their content.
  */
 async function openExtension(page: Page, id: string) {
   await page.locator('.tools-extension-button[data-extension="' + id + '"]').click();

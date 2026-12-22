@@ -338,7 +338,7 @@ export async function exportBundle(): Promise<PortableBundle> { return request('
 export async function importBundle(bundle: PortableBundle, mode: 'merge' | 'replace', dry_run: boolean): Promise<{ preview: ImportPreviewCounts; imported: boolean }> {
   return request('/api/v1/import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ bundle, mode, dry_run }) });
 }
-/** A008: the human-readable archive of one group. Markdown is for reading and JSON is
+/** The human-readable archive of one group. Markdown is for reading and JSON is
  * for machines; neither is an import source — only the full export bundle is. */
 export async function taskGroupArchive(id: string, format: 'md' | 'json' = 'md'): Promise<string> {
   return request(`/api/v1/task-groups/${encodeURIComponent(id)}/export?format=${encodeURIComponent(format)}`);
@@ -458,7 +458,7 @@ export async function conversationMessages(conversationId: string, limit = 50): 
   return response.messages ?? [];
 }
 
-/** Questions M001: the pending questions of one conversation. */
+/** The pending questions of one conversation. */
 export async function conversationQuestions(conversationId: string): Promise<QuestionSet[]> {
   const response = await request<{ questions: QuestionSet[] }>(
     `/api/v1/conversations/${encodeURIComponent(conversationId)}/questions`
@@ -466,12 +466,12 @@ export async function conversationQuestions(conversationId: string): Promise<Que
   return response.questions ?? [];
 }
 
-/** Questions M001: read one pending question set. */
+/** Read one pending question set. */
 export async function question(questionId: string): Promise<QuestionSet> {
   return request(`/api/v1/questions/${encodeURIComponent(questionId)}`);
 }
 
-/** Questions M001: answer a pending question set and wake the run. */
+/** Answer a pending question set and wake the run. */
 export async function answerQuestion(questionId: string, answers: QuestionAnswer[]): Promise<QuestionAnswerResult> {
   return request(`/api/v1/questions/${encodeURIComponent(questionId)}/answer`, {
     method: 'POST',
@@ -482,7 +482,7 @@ export async function answerQuestion(questionId: string, answers: QuestionAnswer
 
 export async function latestRun(id: string): Promise<Run | null> { return request(`/api/v1/conversations/${encodeURIComponent(id)}/latest-run`); }
 
-// Scheduled tasks M001. All mutations stay JSON; no new raw-body route exists.
+// All mutations stay JSON; no new raw-body route exists.
 export async function scheduledTasks(conversationId?: string): Promise<ScheduledTask[]> {
   const suffix = conversationId ? `?conversation_id=${encodeURIComponent(conversationId)}` : '';
   return request(`/api/v1/scheduled-tasks${suffix}`);
@@ -698,7 +698,7 @@ export async function setBotAutonomy(id: string, autonomous: boolean): Promise<{
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ autonomous })
   });
 }
-/** Bots M002: the extra lasts until the next local midnight, computed by the server. */
+/** The extra lasts until the next local midnight, computed by the server. */
 export async function tempIncreaseBot(id: string, extra: number): Promise<BotRecord> {
   return request(`/api/v1/bots/${encodeURIComponent(id)}/temp-increase`, {
     method: 'POST',
@@ -706,7 +706,7 @@ export async function tempIncreaseBot(id: string, extra: number): Promise<BotRec
     body: JSON.stringify({ extra })
   });
 }
-/** Bots M002: per-day usage history, newest first. */
+/** Per-day usage history, newest first. */
 export async function botUsage(id: string, days?: number): Promise<BotUsageDay[]> {
   const query = days === undefined ? '' : `?days=${encodeURIComponent(String(days))}`;
   return request(`/api/v1/bots/${encodeURIComponent(id)}/usage${query}`);
@@ -718,7 +718,7 @@ export async function pauseBot(id: string): Promise<BotRecord> {
   return request(`/api/v1/bots/${encodeURIComponent(id)}/pause`, { method: 'POST' });
 }
 /**
- * Bots M003: request a manual wake. The server may coalesce it into the one
+ * Request a manual wake. The server may coalesce it into the one
  * open wake and returns the merged record with 202.
  */
 export async function wakeBot(id: string, reason?: string): Promise<BotWakeRecord> {
@@ -729,16 +729,16 @@ export async function wakeBot(id: string, reason?: string): Promise<BotWakeRecor
     body: JSON.stringify(clean ? { reason: clean } : {})
   });
 }
-/** Bots M003: recent wake history, newest first. The server default is 20, max 100. */
+/** Recent wake history, newest first. The server default is 20, max 100. */
 export async function botWakes(id: string, limit?: number): Promise<BotWakeRecord[]> {
   const query = limit === undefined ? '' : `?limit=${encodeURIComponent(String(limit))}`;
   return request(`/api/v1/bots/${encodeURIComponent(id)}/wakes${query}`);
 }
-/** Bots M011: the checks the bot owns, in the server's order. */
+/** The checks the bot owns, in the server's order. */
 export async function botChecks(id: string): Promise<BotCheck[]> {
   return request(`/api/v1/bots/${encodeURIComponent(id)}/checks`);
 }
-/** Bots M011: update a check. The owner manages it; only the bot writes the script. */
+/** Update a check. The owner manages it; only the bot writes the script. */
 export async function patchBotCheck(
   id: string,
   checkId: string,
@@ -753,14 +753,14 @@ export async function patchBotCheck(
     }
   );
 }
-/** Bots M011: delete a check and its runs; the server answers 204. */
+/** Delete a check and its runs; the server answers 204. */
 export async function deleteBotCheck(id: string, checkId: string): Promise<void> {
   await request(`/api/v1/bots/${encodeURIComponent(id)}/checks/${encodeURIComponent(checkId)}`, {
     method: 'DELETE'
   });
 }
 /**
- * Bots M011: ask the server to run a check now. It answers 202 and the
+ * Ask the server to run a check now. It answers 202 and the
  * checklist refresh is the source of truth, so the body is not parsed.
  */
 export async function runBotCheck(id: string, checkId: string): Promise<void> {
@@ -768,7 +768,7 @@ export async function runBotCheck(id: string, checkId: string): Promise<void> {
     `/api/v1/bots/${encodeURIComponent(id)}/checks/${encodeURIComponent(checkId)}/run`
   );
 }
-/** Bots M011: recent runs of a check, newest first. The server default is 20. */
+/** Recent runs of a check, newest first. The server default is 20. */
 export async function botCheckRuns(
   id: string,
   checkId: string,
@@ -845,16 +845,16 @@ export async function patchBotMemoryPolicy(
 }
 
 /**
- * Bots M004: the continuity note, the dream schedule and the rolling-summary
+ * The continuity note, the dream schedule and the rolling-summary
  * diagnostics. The Settings memory panel fetches it on open, never on a timer.
  */
 export async function botContinuity(id: string): Promise<BotContinuity> {
   return request(`/api/v1/bots/${encodeURIComponent(id)}/continuity`);
 }
 /**
- * Bots M008: the composed context the next owner turn or wake will use. The
+ * The composed context the next owner turn or wake will use. The
  * optional branch selects the installed summary, exactly as a send would.
- * Bots M012 adds the wake profile, which carries the outcomes section and
+ * The wake profile carries the outcomes section and
  * retrieves against the reason the owner supplies.
  */
 export async function botContextPreview(
@@ -874,7 +874,7 @@ export async function botContextPreview(
 }
 
 /**
- * Bots M013: the owner's review queue. `expire` runs server-side first, so a
+ * The owner's review queue. `expire` runs server-side first, so a
  * proposal whose target vanished arrives as `expired`.
  */
 export async function botMemoryProposals(
@@ -885,7 +885,7 @@ export async function botMemoryProposals(
     `/api/v1/bots/${encodeURIComponent(id)}/memory-proposals?status=${encodeURIComponent(status)}`
   );
 }
-/** Bots M014: atomically apply selected pending proposals. */
+/** Atomically apply selected pending proposals. */
 export async function bulkApplyMemoryProposals(
   id: string,
   ids: string[],
@@ -898,7 +898,7 @@ export async function bulkApplyMemoryProposals(
     body: JSON.stringify(body)
   });
 }
-/** Bots M014: atomically reject selected pending proposals. */
+/** Atomically reject selected pending proposals. */
 export async function bulkRejectMemoryProposals(id: string, ids: string[]): Promise<{ rejected: number }> {
   return request(`/api/v1/bots/${encodeURIComponent(id)}/memory-proposals/bulk-reject`, {
     method: 'POST',
@@ -906,7 +906,7 @@ export async function bulkRejectMemoryProposals(id: string, ids: string[]): Prom
     body: JSON.stringify({ ids })
   });
 }
-/** Bots M013: apply one pending proposal. A protected target needs confirmation. */
+/** Apply one pending proposal. A protected target needs confirmation. */
 export async function applyMemoryProposal(
   id: string,
   proposalId: string,
@@ -921,7 +921,7 @@ export async function applyMemoryProposal(
     }
   );
 }
-/** Bots M013: reject one pending proposal. No memory is touched. */
+/** Reject one pending proposal. No memory is touched. */
 export async function rejectMemoryProposal(
   id: string,
   proposalId: string,
@@ -937,7 +937,7 @@ export async function rejectMemoryProposal(
   );
 }
 /**
- * Bots M004: enqueue a dream wake now. The server coalesces the request into
+ * Enqueue a dream wake now. The server coalesces the request into
  * the one open wake and returns the merged record with 202.
  */
 export async function dreamBot(id: string): Promise<BotWakeRecord> {
@@ -1102,7 +1102,7 @@ export async function libraryAssets(query: LibraryQuery = {}): Promise<LibraryAs
   const suffix = params.toString();
   return request(`/api/v1/library/assets${suffix ? `?${suffix}` : ''}`);
 }
-/** Coding M004: one Library asset by id, for the `?asset=` focus link. */
+/** One Library asset by id, for the `?asset=` focus link. */
 export async function libraryAsset(id: string): Promise<LibraryAsset> {
   return request(`/api/v1/library/assets/${encodeURIComponent(id)}`);
 }
@@ -1158,7 +1158,7 @@ export async function updateTool(id: string, enabled: boolean): Promise<ToolRow>
   });
 }
 export async function resetTools(): Promise<ToolList> { return request('/api/v1/tools/reset', { method: 'POST' }); }
-/** Bots M005: per-bot grants and exact-parameter MCP approvals. */
+/** Per-bot grants and exact-parameter MCP approvals. */
 export async function botMcpCapabilities(id: string): Promise<BotMcpCapabilities> {
   return request('/api/v1/bots/' + encodeURIComponent(id) + '/mcp-capabilities');
 }
@@ -1183,7 +1183,7 @@ export async function approveBotMcpApproval(id: string, approvalId: string): Pro
 export async function denyBotMcpApproval(id: string, approvalId: string): Promise<{ status: string }> {
   return request('/api/v1/bots/' + encodeURIComponent(id) + '/mcp-approvals/' + encodeURIComponent(approvalId) + '/deny', { method: 'POST' });
 }
-/** Bots M029: the per-bot capability policy (allow / ask / block). */
+/** The per-bot capability policy (allow / ask / block). */
 export async function botCapabilityPolicy(id: string): Promise<CapabilityPolicy> {
   return request('/api/v1/bots/' + encodeURIComponent(id) + '/capability-policy');
 }
@@ -1249,7 +1249,7 @@ export async function setMcpConsent(conversationId: string, allowed: boolean): P
   });
 }
 export async function updateAppSettings(input: Partial<AppSettings>): Promise<AppSettings> { return request('/api/v1/settings', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) }); }
-/** Integration M014: deletes the dedicated browser profile. Refused while a run holds it. */
+/** Deletes the dedicated browser profile. Refused while a run holds it. */
 export async function resetBrowserProfile(): Promise<{ reset: boolean }> { return request('/api/v1/browser/profile/reset', { method: 'POST' }); }
 export async function codingRuntime(): Promise<CodingRuntimeStatus> { return request('/api/v1/coding/runtime'); }
 export async function codingRuntimeSetup(): Promise<CodingRuntimeStatus> { return request('/api/v1/coding/runtime/setup', { method: 'POST' }); }
@@ -1266,13 +1266,13 @@ export async function measureCodingWorkspace(id: string): Promise<CodingWorkspac
 export async function probeCodingWorkspace(id: string): Promise<CodingWorkspaceProbe> { return request(`/api/v1/coding/workspaces/${encodeURIComponent(id)}/probe`, { method: 'POST' }); }
 export async function codingWorkspaceStorage(): Promise<CodingWorkspaceStorage> { return request('/api/v1/coding/workspaces/storage'); }
 /**
- * Coding M004: mint a one-hour preview grant. The returned `url` is relative to
+ * Mint a one-hour preview grant. The returned `url` is relative to
  * the sandbox preview origin advertised by `CodingRuntimeStatus.preview_origin`.
  */
 export async function codingArtifactPreview(id: string): Promise<CodingPreviewGrant> {
   return request(`/api/v1/coding/artifacts/${encodeURIComponent(id)}/preview`, { method: 'POST' });
 }
-/** Coding M004: soft-delete the artifact row from chat and revoke its previews. */
+/** Soft-delete the artifact row from chat and revoke its previews. */
 export async function removeCodingArtifact(id: string): Promise<{ removed: boolean }> {
   return request(`/api/v1/coding/artifacts/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }

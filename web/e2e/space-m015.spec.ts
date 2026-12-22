@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 
-// Space M015 browser gate: the page reads like the reference and the phone
+// The page reads like the reference and the phone
 // reads like a page.
 //
 // The owner asked on 2026-12-11 for the look to be refined against the
@@ -186,7 +186,7 @@ test('Space M015 sets the document in the reference scale', async ({ page, reque
   const title = await page.locator('.space-document-title').evaluate(
     element => parseFloat(getComputedStyle(element).fontSize)
   );
-  // Space M016 owns the reading scale: the title is a title, and the
+  // The reading scale keeps the title prominent, and the
   // relation between the title, the heading and the body still holds.
   expect(title, 'the document title is a title').toBeGreaterThanOrEqual(24);
 

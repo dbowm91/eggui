@@ -112,7 +112,7 @@ impl SetupState {
     }
 }
 
-/// Guest networking for one helper. There is no inbound publishing in M001.
+/// Guest networking for one helper. There is no inbound publishing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetworkMode {
     Nat,
@@ -206,15 +206,15 @@ impl RuntimeStatus {
     }
 }
 
-/// Everything the helper needs for one VM. M002 builds this from a workspace row;
-/// M003 adds `seed_dir` so CodeGG can read its config outside `/workspace` and
+/// Everything the helper needs for one VM. Built from a workspace row, it
+/// carries `seed_dir` so CodeGG can read its config outside `/workspace` and
 /// `env` for the guest environment.
 #[derive(Debug, Clone)]
 pub struct RunSpec {
     pub image: String,
     /// The digest the image must resolve to. The helper verifies it after
     /// resolving the reference and refuses to boot on a mismatch (exit 66).
-    /// `None` for the M002 qualification image.
+    /// `None` for the qualification image.
     pub image_digest: Option<String>,
     pub workspace_root: PathBuf,
     pub home: PathBuf,
@@ -1064,7 +1064,7 @@ impl RunningHelper {
         }
     }
 
-    /// Non-blocking liveness check for the workspace supervisor (M002). A
+    /// Non-blocking liveness check for the workspace supervisor. A
     /// helper that exited on its own is reaped here so the caller can record
     /// the failure instead of leaving a dead child in the registry.
     pub fn try_wait(&mut self) -> Result<Option<std::process::ExitStatus>, RuntimeError> {

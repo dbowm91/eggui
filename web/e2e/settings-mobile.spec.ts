@@ -5,7 +5,7 @@ import { settingsTabs } from '../src/lib/settings-tabs';
 
 const evidence = resolve(process.cwd(), '../plans/closure/chat/019/screenshots');
 
-// Chat M019: Settings on a phone. The strip is a 766-pixel row of seven tabs
+// Settings on a phone. The strip is a 766-pixel row of seven tabs
 // in a 358-pixel window, so the selected tab can sit outside the viewport on
 // a deep link, and a long token such as the coding image's digest can size
 // its grid track past the viewport and be clipped rather than scrollable.

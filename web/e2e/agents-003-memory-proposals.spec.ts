@@ -5,7 +5,7 @@ import { expect, test, type APIRequestContext, type Page } from '@playwright/tes
 import AxeBuilder from '@axe-core/playwright';
 import { gotoSettings } from './settings-nav';
 
-// Agents 003 WP4 browser gate: the owner's memory proposal queue. Pending
+// The browser gate covers the owner's memory proposal queue. Pending
 // proposals are seeded into the local e2e store (like a dream would leave
 // them), then the owner applies a valid batch, sees a stale batch roll back,
 // rejects a batch and reads expiry state. No provider call is made.

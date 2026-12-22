@@ -1,4 +1,4 @@
-// Library M001 page state: server-side search/filter/pagination, storage
+// Page state: server-side search/filter/pagination, storage
 // numbers and direct uploads. No conversation is required to use Library.
 
 import {
@@ -58,7 +58,7 @@ class LibraryState {
   selectedId = $state<string | null>(null);
   busyId = $state('');
   uploads = $state<LibraryUpload[]>([]);
-  /** Coding M004: the `?asset=` deep-link focus; the matched row is highlighted. */
+  /** The `?asset=` deep-link focus; the matched row is highlighted. */
   focusId = $state<string | null>(null);
   /** A focus id the server does not know. Neutral, never an error. */
   focusMissing = $state(false);
@@ -133,7 +133,7 @@ class LibraryState {
   }
 
   /**
-   * Coding M004: focus one saved file from `#/library?asset=<id>`. The id is
+   * Focus one saved file from `#/library?asset=<id>`. The id is
    * resolved by the server first, so filters and pagination cannot hide it and
    * an unknown id becomes the neutral "not found" state instead of a 500.
    */
@@ -274,9 +274,9 @@ class LibraryState {
   }
 
   /**
-   * Upload then save. The attachment row is created by the M002 client; the
+   * Upload then save. The attachment row is created by the attachment client; the
    * Library save references it, so no bytes are copied. A save failure keeps
-   * the error visible and relies on the M002 GC for the orphaned upload.
+   * the error visible and relies on the attachment GC for the orphaned upload.
    */
   private async uploadOne(file: File): Promise<void> {
     const id = uploadId();

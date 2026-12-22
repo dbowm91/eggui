@@ -1,4 +1,4 @@
-//! H004 account-quota enforcement helpers.
+//! Account-quota enforcement helpers.
 //!
 //! Storage reservations are serialized per account across measurement and write.
 //! Global provider claims are per upstream request and remain pending until a

@@ -122,7 +122,7 @@ impl PostgresControl {
         }
         let mut tx = self.pool().begin().await?;
         for item in items {
-            sqlx::query("INSERT INTO work_items(id,kind,account_id,node_id,due_at_ms,state,attempts,lease_owner,lease_until_ms,payload_json,last_error,updated_at_ms) VALUES($1,$2,$3,$4,$5,'queued',$6,NULL,NULL,$7,NULL,$8) ON CONFLICT(id) DO UPDATE SET kind=EXCLUDED.kind,account_id=EXCLUDED.account_id,node_id=EXCLUDED.node_id,due_at_ms=EXCLUDED.due_at_ms,state='queued',lease_owner=NULL,lease_until_ms=NULL,payload_json=EXCLUDED.payload_json,last_error=NULL,updated_at_ms=EXCLUDED.updated_at_ms WHERE work_items.state IN ('failed','done','cancelled')")
+            sqlx::query("INSERT INTO work_items(id,kind,account_id,node_id,due_at_ms,state,attempts,lease_owner,lease_until_ms,payload_json,last_error,updated_at_ms) VALUES($1,$2,$3,$4,$5,'queued',$6,NULL,NULL,$7,NULL,$8) ON CONFLICT(id) DO UPDATE SET kind=EXCLUDED.kind,account_id=EXCLUDED.account_id,node_id=EXCLUDED.node_id,due_at_ms=EXCLUDED.due_at_ms,state='queued',attempts=EXCLUDED.attempts,lease_owner=NULL,lease_until_ms=NULL,payload_json=EXCLUDED.payload_json,last_error=NULL,updated_at_ms=EXCLUDED.updated_at_ms WHERE work_items.state IN ('failed','done','cancelled')")
                 .bind(&item.id).bind(&item.kind).bind(&item.account_id).bind(&item.node_id).bind(item.due_at_ms).bind(item.attempts).bind(item.payload_json.as_deref()).bind(item.updated_at_ms).execute(&mut *tx).await?;
         }
         tx.commit().await?;
@@ -143,7 +143,7 @@ impl PostgresControl {
         rows.iter().map(work_item_from_row).collect()
     }
 
-    /// Node-scoped readiness depth; expired leased rows remain due under H019.
+    /// Node-scoped readiness depth; expired leased rows remain due.
     pub async fn queue_depth_for_node(
         &self,
         node_id: &str,

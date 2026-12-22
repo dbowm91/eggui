@@ -12,7 +12,7 @@
   import { formatAbsoluteTimestamp } from '../../format';
   import Button from '../ui/Button.svelte';
 
-  // Bots M002: one shared editor for the sidebar `...` menu and the Settings
+  // One shared editor for the sidebar `...` menu and the Settings
   // Bots subsection. The menu renders one section at a time; Settings both.
   let {
     bot,
@@ -36,9 +36,9 @@
   const remaining = $derived(bot.remaining_today ?? Math.max(0, allowance - usedToday));
   const tempExtra = $derived(bot.temp_budget_extra ?? 0);
   const tempUntil = $derived(bot.temp_budget_until_ms ?? null);
-  // Bots M007: a call whose provider reported no usage is recorded in the
+  // A call whose provider reported no usage is recorded in the
   // ledger with zero tokens, so it is counted here but never moves usage_today.
-  // Absent on a pre-M007 server, which has nothing to report.
+  // Absent on an earlier server, which has nothing to report.
   const unmeteredCalls = $derived(
     typeof bot.unmetered_today === 'number' && Number.isFinite(bot.unmetered_today)
       ? Math.max(0, Math.trunc(bot.unmetered_today))
@@ -47,9 +47,9 @@
   const unmeteredCopy = $derived(
     `${unmeteredCalls.toLocaleString()} ${unmeteredCalls === 1 ? 'call' : 'calls'} reported no usage today. They are recorded but cannot be charged.`
   );
-  // Memory M009: extraction calls made on the bot's behalf are charged to its
+  // Extraction calls made on the bot's behalf are charged to its
   // own ledger, so the memory share of today's usage is visible. Absent on a
-  // pre-M009 server, which charged nothing for memory work.
+  // earlier server, which charged nothing for memory work.
   const memoryWorkTokens = $derived(
     typeof bot.memory_work_tokens_today === 'number' &&
       Number.isFinite(bot.memory_work_tokens_today)

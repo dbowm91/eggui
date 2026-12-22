@@ -161,11 +161,11 @@ export type BotContextMemoryChannel = "bot" | "owner";
 /**
  * Every section name the bot context composition can emit.
  *
- * Memory M024: this list is the contract, and the server builds its sections
+ * This list is the contract, and the server builds its sections
  * from these variants, so a section the composition can render is always a
  * section a client can name. `team` (the root agent's own tree), `episodes`
- * (Memory M016's hot/warm episode tail) and `harness_development` (the
- * Memory M019 decision log) were emitted before the contract covered them.
+ * (the hot/warm episode tail) and `harness_development` (the decision log)
+ * were emitted before the contract covered them.
  *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "BotContextSectionName".
@@ -346,7 +346,7 @@ export type GenerationEventKind =
     }
   | {
       /**
-       * M011: groups parallel per-aspect worker progress. Additive; old rows
+       * Groups parallel per-aspect worker progress. Additive; old rows
        * parse with `None`.
        */
       aspect_id?: string | null;
@@ -637,7 +637,7 @@ export type WidgetSnapshotCell = string | number | boolean | null;
  */
 export type ResearchPaperVerification2 = "verified" | "draft";
 /**
- * Tools M007: the advertisement tier of one catalog entry.
+ * The advertisement tier of one catalog entry.
  *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "ToolTierName".
@@ -991,7 +991,7 @@ export interface AddPageSourceInput {
   ref: string;
 }
 /**
- * H002: one account as the administrator sees it. It carries control-plane
+ * One account as the administrator sees it. It carries control-plane
  * fields only: no content row, no password hash and no data root.
  *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
@@ -1005,7 +1005,7 @@ export interface AdminAccount {
   last_login_at_ms: number | null;
   must_change_password: boolean;
   /**
-   * H002: whether this account's runtime is open right now.
+   * Whether this account's runtime is open right now.
    */
   open_runtime: boolean;
   role: string;
@@ -1014,7 +1014,7 @@ export interface AdminAccount {
   [k: string]: unknown;
 }
 /**
- * H002: the accounts the administrator may see.
+ * The accounts the administrator may see.
  *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "AdminAccountList".
@@ -1022,21 +1022,21 @@ export interface AdminAccount {
 export interface AdminAccountList {
   accounts: AdminAccount[];
   /**
-   * H026: continue the account keyset when another page exists.
+   * Continue the account keyset when another page exists.
    */
   next_cursor: string | null;
   /**
-   * H002: how many account runtimes are open right now.
+   * How many account runtimes are open right now.
    */
   open_runtime_count: number;
   /**
-   * H002: the bound on open account runtimes.
+   * The bound on open account runtimes.
    */
   open_runtime_limit: number;
   [k: string]: unknown;
 }
 /**
- * H002: one account in a response.
+ * One account in a response.
  *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "AdminAccountResponse".
@@ -1078,7 +1078,7 @@ export interface AdminRevokeResponse {
   [k: string]: unknown;
 }
 /**
- * H003: a control-plane role and its effective membership.
+ * A control-plane role and its effective membership.
  *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "AdminRole".
@@ -1125,7 +1125,7 @@ export interface AdminServerSettings {
   [k: string]: unknown;
 }
 /**
- * H003: safe session metadata; no token or token hash is exposed.
+ * Safe session metadata; no token or token hash is exposed.
  *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "AdminSession".
@@ -1787,7 +1787,7 @@ export interface ArchivedMessage {
   [k: string]: unknown;
 }
 /**
- * Bots M016: the read-only archived transcript of one branch.
+ * The read-only archived transcript of one branch.
  *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "ArchivedTranscript".
@@ -1881,7 +1881,7 @@ export interface AttachmentStorage {
   [k: string]: unknown;
 }
 /**
- * H001: the authenticated account as the client sees it. The password hash
+ * The authenticated account as the client sees it. The password hash
  * and the session token never appear in a response body.
  *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
@@ -1900,7 +1900,7 @@ export interface AuthAccount {
   [k: string]: unknown;
 }
 /**
- * H001: the session that a login, a "me" read or a password change returns.
+ * The session that a login, a "me" read or a password change returns.
  *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "AuthSession".
@@ -2382,7 +2382,7 @@ export interface BotUsageDay {
  */
 export interface BotWakeRecord {
   /**
-   * Bots M004: zero for the original wake; retries are numbered from one.
+   * Zero for the original wake; retries are numbered from one.
    */
   attempt: number;
   bot_id: string;
@@ -2395,7 +2395,7 @@ export interface BotWakeRecord {
   id: string;
   reason: string;
   /**
-   * Bots M004: identifies the wake this bounded retry follows.
+   * Identifies the wake this bounded retry follows.
    */
   retry_of: string | null;
   run_id: string | null;
@@ -2468,7 +2468,7 @@ export interface BundleSource {
   [k: string]: unknown;
 }
 /**
- * M029: the whole policy of one bot.
+ * The whole policy of one bot.
  *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "CapabilityPolicy".
@@ -2479,7 +2479,7 @@ export interface CapabilityPolicy {
   [k: string]: unknown;
 }
 /**
- * M029: one capability row in a bot's policy. "mode" is the owner's
+ * One capability row in a bot's policy. "mode" is the owner's
  * decision for that capability; "allow_available" says whether the owner
  * may choose "allow" for it at all.
  *
@@ -2497,7 +2497,7 @@ export interface CapabilityPolicyEntry {
   [k: string]: unknown;
 }
 /**
- * Bots M030: the deterministic admission outcome for the captured draft.
+ * The deterministic admission outcome for the captured draft.
  * `evaluated` is false when the capture could not run the admission check.
  *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
@@ -2510,7 +2510,7 @@ export interface CaptureAdmissionPreview {
   [k: string]: unknown;
 }
 /**
- * Bots M030: one named class of content the capture could not carry. The
+ * One named class of content the capture could not carry. The
  * draft says what it left out instead of pretending it captured everything.
  *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
@@ -2522,7 +2522,7 @@ export interface CaptureOmission {
   [k: string]: unknown;
 }
 /**
- * Bots M030: the request body that turns one completed run into a playbook
+ * The request body that turns one completed run into a playbook
  * draft. The viewer is the owner root agent that may see the subtree.
  *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
@@ -2533,7 +2533,7 @@ export interface CapturePlaybookDraftRequest {
   [k: string]: unknown;
 }
 /**
- * Bots M030: the captured draft and its admission outcome. The capture never
+ * The captured draft and its admission outcome. The capture never
  * promotes the draft; admission stays the only path that can.
  *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
@@ -2551,7 +2551,7 @@ export interface CapturePlaybookDraftResponse {
   [k: string]: unknown;
 }
 /**
- * Bots M030: what the capture saw before the owner reads the draft.
+ * What the capture saw before the owner reads the draft.
  *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "CapturePreview".
@@ -2802,7 +2802,7 @@ export interface Conversation {
   model_ui?: boolean | null;
   model_web_search?: boolean | null;
   /**
-   * Space M002: the page this chat belongs to. The server always
+   * The page this chat belongs to. The server always
    * serializes it; an ordinary chat carries null.
    */
   page_id: string | null;
@@ -2813,7 +2813,7 @@ export interface Conversation {
   [k: string]: unknown;
 }
 /**
- * Bots M015: what the next run would actually send, never the stored bytes.
+ * What the next run would actually send, never the stored bytes.
  *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "ConversationContext".
@@ -2836,7 +2836,7 @@ export interface ConversationContext {
   [k: string]: unknown;
 }
 /**
- * Bots M015: the durable dream failure state the owner surfaces read.
+ * The durable dream failure state the owner surfaces read.
  *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "ConversationDreamState".
@@ -2941,7 +2941,7 @@ export interface ConversationMessage {
   [k: string]: unknown;
 }
 /**
- * H002: the account creation payload. The password is hashed by the control
+ * The account creation payload. The password is hashed by the control
  * plane and never stored in the clear.
  *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
@@ -3183,7 +3183,7 @@ export interface AttachmentGroundingItem {
   [k: string]: unknown;
 }
 /**
- * One structured question the run is waiting on (Questions M001).
+ * One structured question the run is waiting on.
  *
  * The prompt is the question the agent asked. The options are the choices
  * the agent offered; the owner may pick one, type their own answer, or skip
@@ -3224,7 +3224,7 @@ export interface QuestionOption2 {
 export interface ResearchPaperArtifact {
   attachment_id: string;
   /**
-   * Deterministic citation-audit result (M008). Optional so old artifacts
+   * Deterministic citation-audit result. Optional so old artifacts
    * parse unchanged; `verified` now means the verifier returned and this
    * audit passed.
    */
@@ -3232,7 +3232,7 @@ export interface ResearchPaperArtifact {
   bytes: number;
   cited_sources: number;
   /**
-   * Additional rendered formats beyond the primary PDF (M012). Optional so
+   * Additional rendered formats beyond the primary PDF. Optional so
    * old artifacts and old export bundles parse unchanged.
    */
   exports?: ResearchPaperExport2[];
@@ -3299,7 +3299,7 @@ export interface ImportPreviewCounts {
   agents?: number | null;
   archived_ephemeral?: number | null;
   /**
-   * Local Ops M002: archived-message markers carried by a format 11 bundle.
+   * Local Ops archived-message markers carried by a format 11 bundle.
    */
   archived_messages?: number | null;
   blackboard_entries?: number | null;
@@ -3308,7 +3308,7 @@ export interface ImportPreviewCounts {
   conversations: number;
   existing_id_conflicts: number;
   /**
-   * Local Ops M002: markers left live because no valid summary accompanied
+   * Local Ops markers left live because no valid summary accompanied
    * them. The import still succeeds and the conversation stays whole.
    */
   ignored_archived_messages?: number | null;
@@ -3317,7 +3317,7 @@ export interface ImportPreviewCounts {
   runs: number;
   subagents?: number | null;
   /**
-   * Local Ops M002: conversation summaries carried by a format 11 bundle.
+   * Local Ops conversation summaries carried by a format 11 bundle.
    */
   summaries?: number | null;
   task_groups?: number | null;
@@ -4034,7 +4034,7 @@ export interface ApiUploadErrorPayload {
   [k: string]: unknown;
 }
 /**
- * A014: the owner verifies a work item from the queue. The actor is the owner
+ * The owner verifies a work item from the queue. The actor is the owner
  * root agent; the store keeps the rule that the assignee never verifies its
  * own item and that only the parent tree may verify a child's result.
  *
@@ -4156,7 +4156,7 @@ export interface LibraryTrashResult {
   [k: string]: unknown;
 }
 /**
- * H001: the login form payload.
+ * The login form payload.
  *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "LoginRequest".
@@ -4167,7 +4167,7 @@ export interface LoginRequest {
   [k: string]: unknown;
 }
 /**
- * H001: the logout result. "revoked" is false when the caller had no live
+ * The logout result. "revoked" is false when the caller had no live
  * session to revoke.
  *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
@@ -4880,7 +4880,7 @@ export interface OwnerQueueItem {
   [k: string]: unknown;
 }
 /**
- * A014: one work item in the owner's bounded, subtree-scoped queue. The row
+ * One work item in the owner's bounded, subtree-scoped queue. The row
  * joins the existing task tables; it stores nothing of its own.
  *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
@@ -4914,7 +4914,7 @@ export interface OwnerWorkItem {
   [k: string]: unknown;
 }
 /**
- * A014: one bounded page of the owner's work queue.
+ * One bounded page of the owner's work queue.
  *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "OwnerWorkItemsResponse".
@@ -5121,7 +5121,7 @@ export interface PageSource {
   [k: string]: unknown;
 }
 /**
- * H001: the forced and voluntary password change payload.
+ * The forced and voluntary password change payload.
  *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "PasswordChangeRequest".
@@ -5613,7 +5613,7 @@ export interface SearchResult {
   [k: string]: unknown;
 }
 /**
- * M029: the payload of a policy mode change.
+ * The payload of a policy mode change.
  *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema
  * via the `definition` "SetCapabilityPolicyRequest".
@@ -5688,7 +5688,7 @@ export interface ToolList {
   [k: string]: unknown;
 }
 /**
- * Tools M005: the measured size of the tool surface a new chat would send,
+ * The measured size of the tool surface a new chat would send,
  * beside the budget it is a goal for. Byte counts cross the contract as
  * numbers because that is how the rest of the payload reports counts.
  *
@@ -5719,19 +5719,19 @@ export interface ToolRow {
   name: string;
   surfaces: ToolSurfaceName[];
   /**
-   * Tools M007: `core` is advertised in a new run's first round; everything
+   * `core` is advertised in a new run's first round; everything
    * else is loaded on request through `tool_search`.
    */
   tier: "core" | "discoverable";
   unavailable_reason: string | null;
   /**
-   * Tools M006: the provider-facing tool and the action inside it.
+   * The provider-facing tool and the action inside it.
    */
   wire: string;
   [k: string]: unknown;
 }
 /**
- * H002: the account update payload. Every field is optional; a new password
+ * The account update payload. Every field is optional; a new password
  * forces a change at the next login.
  *
  * This interface was referenced by `EggUIClientAPISharedWireTypes`'s JSON-Schema

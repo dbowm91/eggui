@@ -44,7 +44,7 @@ pub struct AgentMemoryEpisode {
     pub cold_at_ms: Option<i64>,
 }
 
-/// Memory M028: the episode rows a bot or persistent agent may search.
+/// The episode rows a bot or persistent agent may search.
 ///
 /// The folder is the boundary and the agent id is a second fence, so two
 /// agents that share a folder still cannot read each other's episodes.
@@ -349,7 +349,7 @@ impl Store {
         }).await
     }
 
-    /// Memory M016: the bot's own hot/warm episodes for its context tail.
+    /// The bot's own hot/warm episodes for its context tail.
     pub async fn bot_recent_episodes(
         &self,
         bot_id: String,
@@ -374,7 +374,7 @@ impl Store {
         .await
     }
 
-    /// Memory M028: the episode scope a conversation's actor may search.
+    /// The episode scope a conversation's actor may search.
     ///
     /// A bot reads its own folder and the episodes of its main root agent, so
     /// a lead or sibling agent's episodes stay out even when they share the
@@ -427,7 +427,7 @@ impl Store {
         .await
     }
 
-    /// Memory M028: ranked full-text search over one actor's own episodes.
+    /// Ranked full-text search over one actor's own episodes.
     ///
     /// Hot, warm and cold are searchable; archive is out of model retrieval
     /// exactly as it is out of the prompt tail. BM25 supplies the match
@@ -777,7 +777,7 @@ fn render_bot_wake_tool_labels(labels: rusqlite::Result<Vec<String>>) -> String 
     }
 }
 
-/// Memory M016: one deterministic episode for a completed bot wake.
+/// One deterministic episode for a completed bot wake.
 ///
 /// The episode is written in the wake's terminal transaction, so a crash leaves
 /// either the old wake with no episode or the new state with exactly one. The
@@ -1381,14 +1381,13 @@ fn awareness_count_for_scope(
     if agent.is_none() {
         return Ok(0);
     }
-    let (table, timestamp) = match artifact {
-        "episode" => ("memory_episodes", "ended_at_ms"),
-        "summary" => ("memory_summary_nodes", "updated_at_ms"),
+    let table = match artifact {
+        "episode" => "memory_episodes",
+        "summary" => "memory_summary_nodes",
         _ => return Ok(0),
     };
     let folder = scope_key.strip_prefix("project:").unwrap_or("");
     let sql = format!("SELECT count(*) FROM {table} WHERE agent_id=?1 AND folder_id=?2");
-    let _ = (timestamp, status);
     Ok(connection.query_row(&sql, params![agent, folder], |row| row.get(0))?)
 }
 
@@ -3002,7 +3001,7 @@ mod tests {
         );
     }
 
-    /// Bots M021: the conversation summary node mirrors the compaction's
+    /// The conversation summary node mirrors the compaction's
     /// rolling summary. A seed write on a claimed branch is refused, so the
     /// node is not overwritten by the extraction.
     #[tokio::test]

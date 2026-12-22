@@ -1177,7 +1177,7 @@ Reason: {reason}",
                 self.consolidation_superseded += outcome.superseded.len();
             }
             SpecialEvent::QuotaDemotion => {
-                // Memory M016: a tight quota forces the bounded demotion pass;
+                // A tight quota forces the bounded demotion pass;
                 // the harness records what the production pass actually did.
                 let now = at;
                 let policy = BotMemoryPolicyRecord {
@@ -2160,7 +2160,7 @@ async fn run_harness(config: ScenarioConfig) {
     runner.run_scenario(&scenario).await;
     let elapsed = started.elapsed();
     if config == STANDARD {
-        // M017 sets a 60 s CI budget on the development machine. An unoptimized
+        // The test sets a 60 s CI budget on the development machine. An unoptimized
         // debug build is roughly twice as slow and the test binary may share the
         // machine with other work, so debug keeps a looser ceiling; the measured
         // wall clock is recorded in the artifact either way.

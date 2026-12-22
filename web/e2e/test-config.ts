@@ -5,7 +5,7 @@ export const mockProviderOrigin = new URL(mockProviderUrl).origin;
 type ChatMessageLike = { role: string; content?: unknown };
 
 /**
- * Tools M007: a round advertises only a run's core tools, so a fixture that
+ * A round advertises only a run's core tools, so a fixture that
  * needs a discoverable tool asks for it through `tool_search` first. A provider
  * request that used one therefore carries a discovery result beside the results
  * the fixture produced; counting the fixture's own calls means ignoring it.

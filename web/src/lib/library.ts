@@ -1,4 +1,4 @@
-// Library M001: pure view helpers shared by the page, the detail drawer and
+// Pure view helpers shared by the page, the detail drawer and
 // the composer's "Add from library" dialog.
 
 import type {

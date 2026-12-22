@@ -1,4 +1,4 @@
-// Pets M001: the art a pet is drawn from.
+// The art a pet is drawn from.
 //
 // A pet is one kind of thing: a sheet. One PNG in the atlas format, with a
 // row per animation. The format is the one a pet made with ChatGPT arrives

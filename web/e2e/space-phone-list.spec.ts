@@ -2,7 +2,7 @@ import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext } from '@playwright/test';
 
-// Chat M028 browser gate: on a phone the page list is the page.
+// On a phone the page list is the page.
 //
 // With no page open the Space page drew an empty editor canvas that asked
 // the owner to select a page or create one. The list is the Space page's
@@ -13,8 +13,8 @@ import { expect, test, type APIRequestContext } from '@playwright/test';
 const port = process.env.EGGUI_E2E_PORT ?? '4173';
 const origin = 'http://127.0.0.1:' + port;
 const headers = { Origin: origin, 'Content-Type': 'application/json' };
-// M029: the frames belong to the milestone that last changed this gate, so a
-// re-run does not overwrite the M028 record's own evidence.
+// The frames belong to the latest gate change, so a re-run does not
+// overwrite the earlier record's evidence.
 const evidence = resolve(process.cwd(), '../plans/closure/chat/029/screenshots');
 
 const seeded = 17;
@@ -64,7 +64,7 @@ test('the phone shows the page list instead of an empty canvas', async ({ page, 
   await expect(list.locator('.space-inline-pages-head h2')).toHaveText('Pages');
   await expect(list.locator('.space-inline-pages-head > span')).not.toHaveText('0');
 
-  // M029: the list uses the height the toolbar and the Pages control gave
+  // The list uses the height the toolbar and the Pages control gave
   // back. What is under it is the page's own padding and the content's own
   // border, and nothing else.
   const edge = await page.evaluate(() => {
@@ -223,11 +223,11 @@ test('the desktop keeps its column and shows no phone list', async ({ page, requ
     const panel = page.locator('.space-tree-panel');
     await expect(panel, 'the tree must stay in its column at ' + width + 'px').toBeVisible();
     await expect(page.locator('.space-inline-pages'), 'the phone list must stay out of the desktop at ' + width + 'px').toBeHidden();
-    // Space M013: with no page open the row holds the page list alone, so
+    // With no page open the row holds the page list alone, so
     // the empty editor canvas and the empty details column are not drawn.
     await expect(page.locator('.space-editor'), 'the empty editor is not drawn at ' + width + 'px').toBeHidden();
     await expect(page.locator('.space-details'), 'the empty details column is not drawn at ' + width + 'px').toBeHidden();
-    // M029: the tree fills from the store after the page has loaded, so the
+    // The tree fills from the store after the page has loaded, so the
     // column is only evidence once the pages it seeded are in it. The frame
     // the gate takes must show them, not an empty tree.
     await expect(

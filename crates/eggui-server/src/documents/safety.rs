@@ -21,7 +21,7 @@ use zip::ZipArchive;
 
 use super::DocumentError;
 
-/// The input caps match the Attachments M002/M003 extraction guards.
+/// The input caps match the extraction guards.
 pub const MAX_REFERENCE_BYTES: usize = 25 * 1024 * 1024;
 const MAX_ENTRIES: usize = 2_048;
 const MAX_UNCOMPRESSED: u64 = 64 * 1024 * 1024;

@@ -77,7 +77,7 @@
 
 
 
-  // Coding M002: workspace limits. The draft mirrors the server values until the owner edits it.
+  // Workspace limits. The draft mirrors the server values until the owner edits it.
   let workspaceTtlDays = $state<number | undefined>(app.codingWorkspaceTtlDays);
   let workspaceMaxWorkspaces = $state<number | undefined>(app.codingMaxWorkspaces);
   let workspaceMaxRunning = $state<number | undefined>(app.codingMaxRunningWorkspaces);
@@ -99,7 +99,7 @@
   const workspaceErrors = $derived(validateCodingWorkspaceSettings(workspaceDraft));
   const workspaceSaving = $derived(app.codingWorkspaceSettingsBusy !== '');
 
-  // Coding M003: CodeGG delegation. The draft mirrors the server values until the owner edits it.
+  // CodeGG delegation. The draft mirrors the server values until the owner edits it.
   let codingModel = $state(app.codingModel);
   let codingAgent = $state(app.codingAgent);
   let codingNetworkMode = $state<CodingNetworkMode>(app.codingNetworkMode);
@@ -317,7 +317,7 @@
             <span>{app.attachmentToolsEnabled ? 'On' : 'Off'}</span>
           </label>
         </div>
-      <!-- Chat M016: the browser, plugins and MCP blocks move into one
+      <!-- The browser, plugins and MCP blocks move into one
            extensions list, so the tab fits its ceiling. The children are
            moved whole; their headings and regions keep their names. -->
       <ToolsExtensions />

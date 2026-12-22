@@ -12,6 +12,7 @@
     startWidgetBridge,
     waitForSandboxProxyReady,
     WIDGET_PROXY_SANDBOX,
+    WIDGET_TEARDOWN_TIMEOUT_MS,
     type HostDisplayMode,
     type WidgetBridge,
     type WidgetBridgeDeps
@@ -74,7 +75,8 @@
   let sendOpen = $state(false);
   /** Bounded, widget-local `ui/logging` ring; never leaves the browser. */
   let logEntries = $state<WidgetLogEntry[]>([]);
-  let discoveredTools: Promise<PluginTool[]> | null = null;
+  let discoveredTools: PluginTool[] | null = null;
+  let discoveredToolsRequest: Promise<PluginTool[] | null> | null = null;
 
   let iframeElement = $state<HTMLIFrameElement | undefined>();
   let containerElement = $state<HTMLDivElement | undefined>();
@@ -83,6 +85,8 @@
   let transport: { close: () => Promise<void> } | null = null;
   let initialized = false;
   let tornDown = false;
+  let lifecycle = 0;
+  let setupSequence = 0;
   let pendingResolve: ((value: boolean) => void) | null = null;
   let sessionAbort: AbortController | null = null;
   let lastWidth = 0;
@@ -96,15 +100,25 @@
   }
 
   /**
-   * One discovery read per widget mount supplies the consent dialog's
-   * annotation badge and declared domains. A failure is advisory: consent still
-   * asks, using the name heuristic.
+   * Discovery supplies the consent dialog's annotation badge and declared
+   * domains. A success is cached for this mount; a failure is not cached as an
+   * empty list, so the next lookup retries and safety checks stay conservative.
    */
-  function loadPluginTools(): Promise<PluginTool[]> {
-    discoveredTools ??= app.pluginTools(widget.plugin_id)
-      .then(result => result?.tools ?? [])
-      .catch(() => []);
-    return discoveredTools;
+  function loadPluginTools(): Promise<PluginTool[] | null> {
+    if (discoveredTools) return Promise.resolve(discoveredTools);
+    if (!discoveredToolsRequest) {
+      discoveredToolsRequest = app.pluginTools(widget.plugin_id)
+        .then(result => {
+          if (!result) return null;
+          discoveredTools = result.tools ?? [];
+          return discoveredTools;
+        })
+        .catch(() => null)
+        .finally(() => {
+          discoveredToolsRequest = null;
+        });
+    }
+    return discoveredToolsRequest;
   }
 
   function recordLog(level: string, entry: string) {
@@ -171,6 +185,25 @@
     });
   }
 
+  /** Bound one teardown close so a stuck transport cannot block a new session. */
+  function closeWithin(close: () => Promise<unknown>): Promise<void> {
+    return new Promise<void>(resolve => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(finish, WIDGET_TEARDOWN_TIMEOUT_MS);
+      try {
+        Promise.resolve(close()).then(finish, finish);
+      } catch {
+        finish();
+      }
+    });
+  }
+
   /**
    * Create one sandbox session. A typed busy response is retried once after
    * `retry_after_ms`; a second busy response becomes the visible retry state,
@@ -179,8 +212,16 @@
   async function acquireSession(pluginId: string, controller: AbortController): Promise<PluginUiSession | null> {
     let automaticAttempts = 0;
     while (true) {
+      if (controller.signal.aborted) return null;
       try {
-        return await app.pluginWidgetSession(pluginId, widget.resource_uri);
+        const session = await app.pluginWidgetSession(pluginId, widget.resource_uri);
+        if (controller.signal.aborted) {
+          // The widget tore down while the session request was in flight; a
+          // token that arrived after abort must be released, not leaked.
+          void app.releasePluginUiSession(pluginId, session.token);
+          return null;
+        }
+        return session;
       } catch (cause) {
         if (controller.signal.aborted) return null;
         if (!isSandboxBusy(cause)) {
@@ -270,6 +311,7 @@
       callTool: (tool, args) => app.callPluginWidgetTool(widget.plugin_id, tool, args),
       toolHints: async tool => {
         const tools = await loadPluginTools();
+        if (!tools) throw new Error('Plugin tool discovery is unavailable.');
         const found = tools.find(candidate => candidate.name === tool);
         return found ? { description: found.description, annotations: found.annotations ?? undefined } : undefined;
       },
@@ -281,7 +323,7 @@
             pluginName: name,
             tool: info.tool,
             label: toolSafetyLabel(info.destructive, info.readOnly),
-            domains: pluginDomains(tools),
+            domains: pluginDomains(tools ?? []),
             preview: info.preview,
             destructive: info.destructive
           }),
@@ -320,7 +362,11 @@
   }
 
   async function setup() {
+    const request = ++setupSequence;
     await teardown();
+    // A newer setup started while this one waited for the previous close.
+    if (request !== setupSequence) return;
+    const run = ++lifecycle;
     tornDown = false;
     phase = 'loading';
     failure = '';
@@ -351,29 +397,35 @@
     try {
       sdk = await import('@modelcontextprotocol/ext-apps/app-bridge');
     } catch {
-      fallback('The plugin host could not be loaded in this browser.');
+      if (run === lifecycle && !controller.signal.aborted) fallback('The plugin host could not be loaded in this browser.');
       return;
     }
+    if (run !== lifecycle || controller.signal.aborted) return;
 
     const session = await acquireSession(current.id, controller);
-    if (!session || controller.signal.aborted) return;
-    const proxyOrigin = sandboxOrigin(session.proxy_url);
-    if (!proxyOrigin) {
-      fallback('The plugin sandbox address is not a loopback HTTP origin.');
+    if (!session) return;
+    if (run !== lifecycle || controller.signal.aborted) {
+      // A newer setup or teardown owns the widget now; never leak this token.
+      void app.releasePluginUiSession(current.id, session.token);
       return;
     }
     permissions = session.permissions;
     sessionToken = session.token;
     sessionPluginId = current.id;
+    const proxyOrigin = sandboxOrigin(session.proxy_url);
+    if (!proxyOrigin) {
+      fallback('The plugin sandbox address is not a loopback HTTP origin.');
+      return;
+    }
 
     let html: string;
     try {
       html = await cachedHtml(current.id, session.resource_id, controller.signal);
     } catch (cause) {
-      if (!controller.signal.aborted) fallback(message(cause));
+      if (run === lifecycle && !controller.signal.aborted) fallback(message(cause));
       return;
     }
-    if (controller.signal.aborted) return;
+    if (run !== lifecycle || controller.signal.aborted) return;
 
     // Attach the readiness listener before the proxy document starts loading;
     // its one-shot ready notification is otherwise easy to miss.
@@ -384,6 +436,7 @@
     });
     iframeSrc = session.proxy_url;
     await tick();
+    if (run !== lifecycle || controller.signal.aborted) return;
     const frameWindow = iframeElement?.contentWindow;
     if (!frameWindow) {
       fallback('The plugin sandbox could not be embedded.');
@@ -418,18 +471,20 @@
         initialized: handlers.initialized,
         ready
       });
+      if (run !== lifecycle || controller.signal.aborted) return;
       await handlers.sendToolData();
     } catch (cause) {
-      if (!controller.signal.aborted) fallback(message(cause));
+      if (run === lifecycle && !controller.signal.aborted) fallback(message(cause));
       return;
     }
-    if (controller.signal.aborted) return;
+    if (run !== lifecycle || controller.signal.aborted) return;
     initialized = true;
     phase = 'ready';
   }
 
-  async function teardown() {
-    if (tornDown) return;
+  async function teardown(): Promise<number> {
+    const token = ++lifecycle;
+    if (tornDown) return token;
     tornDown = true;
     initialized = false;
     displayMode = 'inline';
@@ -440,12 +495,15 @@
     pendingText = '';
     sessionAbort?.abort();
     sessionAbort = null;
-    const token = sessionToken;
+    const releasedToken = sessionToken;
     const pluginId = sessionPluginId;
     sessionToken = '';
     sessionPluginId = '';
-    if (token && pluginId) void app.releasePluginUiSession(pluginId, token);
-    if (resizeFrame) cancelAnimationFrame(resizeFrame);
+    if (releasedToken && pluginId) void app.releasePluginUiSession(pluginId, releasedToken);
+    if (resizeFrame) {
+      cancelAnimationFrame(resizeFrame);
+      resizeFrame = 0;
+    }
     if (bridge) {
       try {
         void Promise.resolve(bridge.teardownResource({})).catch(() => {});
@@ -457,9 +515,12 @@
     const closingTransport = transport;
     bridge = null;
     transport = null;
-    if (closingTransport) await closingTransport.close().catch(() => {});
-    if (closingBridge) await closingBridge.close().catch(() => {});
+    // Clear synchronously so a newer session can mount immediately; the
+    // bounded close below never touches the next session's iframe.
     iframeSrc = '';
+    if (closingTransport) await closeWithin(() => closingTransport.close());
+    if (closingBridge) await closeWithin(() => closingBridge.close());
+    return token;
   }
 
   function retry() {
@@ -473,8 +534,8 @@
    */
   async function close() {
     failure = '';
-    await teardown();
-    phase = 'closed';
+    const token = await teardown();
+    if (token === lifecycle) phase = 'closed';
   }
 
   /**

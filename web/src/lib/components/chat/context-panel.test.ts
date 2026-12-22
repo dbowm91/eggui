@@ -369,7 +369,7 @@ describe('Bot context panel', () => {
   });
 
   it('names every contract section, so a section never renders an empty heading', async () => {
-    // Memory M024: the label map is a total Record over the contract section
+    // The label map is a total Record over the contract section
     // names. A section the server can render but the contract does not name
     // used to render an empty heading in this panel.
     vi.mocked(api.botContextPreview).mockResolvedValue(

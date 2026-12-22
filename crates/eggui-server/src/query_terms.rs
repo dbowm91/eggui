@@ -1,4 +1,4 @@
-//! Shared retrieval-query normalisation (Integration M018).
+//! Shared retrieval-query normalisation.
 //!
 //! The loop used to build its search queries from the user's own words in three
 //! separate places, and the copies drifted. This module is the single copy:

@@ -4,7 +4,7 @@
   import { confirmDialog } from '../../confirm.svelte';
   import Button from '../ui/Button.svelte';
 
-  // Integration M014: the browser master switch and its launch choices. Every
+  // The browser master switch and its launch choices. Every
   // value is off by default; the dedicated profile is separate from the
   // owner's own browser profile and is the only durable credential here.
   let hostsText = $state('');

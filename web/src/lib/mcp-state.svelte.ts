@@ -1,4 +1,4 @@
-// Integration M015: Settings → Tools → MCP servers state.
+// Settings → Tools → MCP servers state.
 //
 // The server is authoritative. Every write returns the whole list, so a
 // quarantined or changed tool never lingers as "approved" in the page. Review

@@ -280,7 +280,7 @@ export type AttachmentUsage = {
   }>;
 };
 
-/** Attachments M002 upload contract. */
+/** Upload contract. */
 export const maxAttachmentsPerMessage = 8;
 export const maxAttachmentBytes = 25 * 1024 * 1024;
 const maxConcurrentUploads = 3;
@@ -299,7 +299,7 @@ function boundedInteger(value: number, minimum: number, maximum: number, fallbac
   return Number.isInteger(value) && value >= minimum && value <= maximum ? value : fallback;
 }
 
-/** Coding M002 settings may arrive as absent, so the bound accepts an unknown value. */
+/** Settings may arrive as absent, so the bound accepts an unknown value. */
 function boundedSetting(value: unknown, minimum: number, maximum: number, fallback: number): number {
   return typeof value === 'number' && Number.isInteger(value) && value >= minimum && value <= maximum ? value : fallback;
 }
@@ -309,7 +309,7 @@ function boundedMultipleOf256(value: unknown, minimum: number, maximum: number, 
   return value >= minimum && value <= maximum && value % 256 === 0 ? value : fallback;
 }
 
-/** Coding M003 string settings may arrive absent or malformed. */
+/** String settings may arrive absent or malformed. */
 function boundedTextSetting(value: unknown, fallback: string, maximum: number): string {
   if (typeof value !== 'string') return fallback;
   const characters = Array.from(value.trim());
@@ -406,7 +406,7 @@ class AppState {
   online = $state(false);
   booting = $state(true);
   bootError = $state('');
-  /// H001: the account boundary. The session resolves before any content is
+  /// The account boundary. The session resolves before any content is
   /// loaded, so the shell never renders for a signed-out client.
   session = $state<AuthSession | null>(null);
   authResolved = $state(false);
@@ -420,7 +420,7 @@ class AppState {
   checkingId = $state('');
   defaultModel = $state('');
   favoriteModels = $state<string[]>([]);
-  /** Provider M004: remembered thinking level per `connection:model`. */
+  /** Remembered thinking level per `connection:model`. */
   thinkingByModel = $state<Record<string, string>>({});
 
   conversations = $state<Conversation[]>([]);
@@ -444,7 +444,7 @@ class AppState {
 
   selectedConversationId = $state('');
   /**
-   * Space M007: a conversation held by a surface that is not the chat route.
+   * A conversation held by a surface that is not the chat route.
    *
    * The Space page pane opens a page chat beside the page, so the route stays
    * on the page and the route sync would clear the selection the pane owns.
@@ -529,10 +529,10 @@ class AppState {
   webWarnings = $state<string[]>([]);
 
   memoryEnabled = $state(true);
-  // Attachments M004: file tools are a workspace setting, default on.
+  // File tools are a workspace setting, default on.
   attachmentToolsEnabled = $state(true);
   attachmentToolsBusy = $state(false);
-  // Integration M014: the browser master switch is default off. The dedicated
+  // The browser master switch is default off. The dedicated
   // profile is separate from the owner's browser profile.
   browserEnabled = $state(false);
   browserHeaded = $state(false);
@@ -542,21 +542,21 @@ class AppState {
   browserBusy = $state(false);
   browserSettingBusy = $state(false);
   browserResetBusy = $state(false);
-  // Scheduled tasks M001 settings, mirrored from the server.
+  // Settings, mirrored from the server.
   scheduledTasksEnabled = $state(true);
   scheduledTaskModelCreation = $state(true);
   taskNotificationsEnabled = $state(true);
   taskTimezone = $state('');
   scheduledSettingsBusy = $state('');
-  // Space M003: the global switch that gates scheduled page refresh. Manual
+  // The global switch that gates scheduled page refresh. Manual
   // 'Refresh now' on a page is an explicit owner action and is never gated.
   spaceRefreshEnabled = $state(false);
-  // Coding M001: the local VM runtime, mirrored from the server.
+  // The local VM runtime, mirrored from the server.
   codingEnabled = $state(true);
   codingRuntime = $state<CodingRuntimeStatus | null>(null);
   codingBusy = $state('');
   codingError = $state('');
-  // Coding M002: the workspace manager. Loaded when the dialog opens, never at boot.
+  // The workspace manager. Loaded when the dialog opens, never at boot.
   codingWorkspaces = $state<CodingWorkspace[]>([]);
   codingWorkspacesIncludeDeleted = $state(false);
   codingWorkspacesLoading = $state(false);
@@ -577,7 +577,7 @@ class AppState {
   codingWorkspaceCpus = $state(2);
   codingWorkspaceMemoryMb = $state(4096);
   codingWorkspaceHomeMb = $state(2048);
-  /** Coding M003: CodeGG delegation. Mirrored from the server settings block. */
+  /** CodeGG delegation. Mirrored from the server settings block. */
   codingDelegationSettingsBusy = $state('');
   codingModel = $state('');
   codingAgent = $state('build');
@@ -587,7 +587,7 @@ class AppState {
   codingMaxCallsPerRun = $state(3);
   codingImage = $state<CodingImageStatus | null>(null);
   /**
-   * Coding M004: artifact ids the owner removed from chat in this session. The
+   * Artifact ids the owner removed from chat in this session. The
    * server soft-deletes the row; the card hides immediately without a reload.
    */
   hiddenCodingArtifactIds = $state<string[]>([]);
@@ -627,13 +627,13 @@ class AppState {
   instructionsDraft = $state('');
   instructionsSaving = $state(false);
   contextPanel = $state<'instructions' | 'sources' | 'details' | 'bot-context' | null>(null);
-  /** Bots M008: a panel requested before its conversation finished loading. */
+  /** A panel requested before its conversation finished loading. */
   private pendingContextPanel: { conversationId: string; panel: 'bot-context' } | null = null;
-  /** Pets M001: a message the owner jumped to from a pet's bubble. */
+  /** A message the owner jumped to from a pet's bubble. */
   private pendingMessageJump: { conversationId: string; messageId: string } | null = null;
   memoryToggleBusy = $state(false);
 
-  /** Questions M001: the pending question sets, keyed by question id. */
+  /** The pending question sets, keyed by question id. */
   pendingQuestions = $state<Record<string, QuestionSet>>({});
   questionErrors = $state<Record<string, string>>({});
   /** The question set whose answer is being sent, so the card can lock. */
@@ -642,7 +642,7 @@ class AppState {
   plugins = $state<PluginSummary[]>([]);
   pluginsLoading = $state(false);
   pluginsError = $state('');
-  /** Integration M015: per-chat MCP consent; new ordinary chat drafts default on. */
+  /** Per-chat MCP consent; new ordinary chat drafts default on. */
   mcpConsent = $state(true);
   mcpConsentLoading = $state(false);
   private mcpConsentConversationId = '';
@@ -697,7 +697,7 @@ class AppState {
   private focusReturn: HTMLElement | null = null;
   private documentViewerFocusReturn: HTMLElement | null = null;
   /**
-   * Space M007: the chat composer's text and its owner, held aside while a
+   * The chat composer's text and its owner, held aside while a
    * surface outside the chat route owns the selection.
    */
   private leasedDraft: { content: string; ownerId: string } | null = null;
@@ -941,7 +941,7 @@ class AppState {
     return this.conversations.filter(item => item.archived);
   }
 
-  /** Bots M001: non-retired bots are first-class sidebar rows; retired bots live in Settings. */
+  /** Non-retired bots are first-class sidebar rows; retired bots live in Settings. */
   get bots(): BotRecord[] {
     return botsState.bots;
   }
@@ -970,7 +970,7 @@ class AppState {
     return botsState.actionBusy;
   }
 
-  /** Bots M003: the recent wakes of a bot whose Settings panel has loaded. */
+  /** The recent wakes of a bot whose Settings panel has loaded. */
   botWakes(id: string): BotWakeRecord[] {
     return botsState.wakesFor(id);
   }
@@ -983,7 +983,7 @@ class AppState {
     return botsState.wakesError(id);
   }
 
-  /** Bots M011: the checks of a bot whose Settings panel has loaded. */
+  /** The checks of a bot whose Settings panel has loaded. */
   botChecks(id: string): BotCheck[] {
     return botsState.checksFor(id);
   }
@@ -1006,7 +1006,7 @@ class AppState {
     return botsState.checkErrorFor(checkId);
   }
 
-  /** Bots M004: the continuity payload of a Memory panel that has loaded. */
+  /** The continuity payload of a Memory panel that has loaded. */
   botContinuity(id: string): BotContinuity | null {
     return botsState.continuity(id);
   }
@@ -1028,12 +1028,12 @@ class AppState {
     return botsState.canDream(bot);
   }
 
-  /** Bots M008: the bot that owns this conversation, or undefined for a chat. */
+  /** The bot that owns this conversation, or undefined for a chat. */
   botForConversation(conversationId: string | null | undefined): BotRecord | undefined {
     return botsState.botForConversation(conversationId);
   }
 
-  /** Bots M008: the composed context behind an open Context panel. */
+  /** The composed context behind an open Context panel. */
   botContextPreview(id: string): BotContextPreview | null {
     return botsState.contextPreview(id);
   }
@@ -1046,7 +1046,7 @@ class AppState {
     return botsState.contextPreviewErrorFor(id);
   }
 
-  /** Bots M013: the owner's memory-proposal queue for one bot. */
+  /** The owner's memory-proposal queue for one bot. */
   memoryProposals(id: string) {
     return botsState.memoryProposals(id);
   }
@@ -1098,7 +1098,7 @@ class AppState {
     return botsState.bulkRejectMemoryProposals(id, proposalIds);
   }
 
-  /** Bots M010: the server's sentence after a refused model-binding save. */
+  /** The server's sentence after a refused model-binding save. */
   botModelError(id: string): string {
     return botsState.modelErrorFor(id);
   }
@@ -1209,7 +1209,7 @@ class AppState {
     return this.selectedModelId || 'Choose model';
   }
 
-  /** H001: sign in and load the workspace behind the session. */
+  /** Sign in and load the workspace behind the session. */
   async signIn(username: string, password: string): Promise<boolean> {
     this.authBusy = true;
     this.authError = null;
@@ -1218,7 +1218,10 @@ class AppState {
       this.authResolved = true;
       // A forced change comes first: the content routes stay closed until
       // the password is changed.
-      if (!this.session.account.must_change_password) await this.loadWorkspace();
+      if (!this.session.account.must_change_password) {
+        router.navigate('/chat');
+        await this.loadWorkspace();
+      }
       return true;
     } catch (cause) {
       this.authError = this.authFailure(cause);
@@ -1228,13 +1231,14 @@ class AppState {
     }
   }
 
-  /** H001: change the password. The server rotates the session with it. */
+  /** Change the password. The server rotates the session with it. */
   async changePassword(currentPassword: string, newPassword: string): Promise<boolean> {
     this.authBusy = true;
     this.authError = null;
     try {
       this.session = await changePasswordApi(currentPassword, newPassword);
       this.authResolved = true;
+      router.navigate('/chat');
       await this.loadWorkspace();
       return true;
     } catch (cause) {
@@ -1245,7 +1249,7 @@ class AppState {
     }
   }
 
-  /** H001: sign out, drop the session and return to the login screen. */
+  /** Sign out, drop the session and return to the login screen. */
   async signOut() {
     this.authBusy = true;
     try {
@@ -1254,8 +1258,10 @@ class AppState {
       // The local session is dropped either way.
     }
     this.session = null;
+    this.authError = null;
+    this.teardownWorkspace();
     this.authBusy = false;
-    window.location.hash = '/login';
+    router.navigate('/login');
   }
 
   /** Whether the failure means "there is no session". */
@@ -1299,7 +1305,7 @@ class AppState {
       this.favoriteModels = [];
     }
     if (typeof navigator !== 'undefined' && !navigator.onLine) this.onBrowserOffline();
-    // H001: the boot guard. The session resolves before any content is
+    // The boot guard. The session resolves before any content is
     // loaded, so a signed-out client never reaches the workspace.
     try {
       this.session = await fetchSession();
@@ -1332,7 +1338,7 @@ class AppState {
     this.retrying = true;
     this.retryPromise = (async () => {
       if (!this.session) {
-        // H001: a retry after a failed boot still resolves the session before
+        // A retry after a failed boot still resolves the session before
         // loading any workspace content.
         try {
           this.session = await fetchSession();
@@ -2352,7 +2358,7 @@ class AppState {
     return updated;
   }
 
-  /** M014: apply cold/warm/restore only after server success; a refusal leaves rows untouched. */
+  /** Apply cold/warm/restore only after server success; a refusal leaves rows untouched. */
   async changeMemoryLifecycle(id: string, patch: MemoryPatch): Promise<boolean> {
     if (this.memoryLifecycleBusy[id]) return false;
     this.memoryLifecycleBusy = { ...this.memoryLifecycleBusy, [id]: true };
@@ -2545,7 +2551,7 @@ class AppState {
       return;
     }
     try {
-      // M026: the toggle's pressed state is the feedback. A toast here put
+      // The toggle's pressed state is the feedback. A toast here put
       // an explanation of incognito at the top of the page, and that copy is
       // what the owner asked to be dropped.
       await Promise.all([this.refreshCurrentConversation(), this.loadConversationList()]);
@@ -2590,6 +2596,40 @@ class AppState {
     }
   }
 
+  /**
+   * Drop everything the signed-in workspace owns: timers, the event
+   * subscription, loaded flags and workspace singletons. The next sign-in
+   * runs the boot load again instead of trusting stale state.
+   */
+  private teardownWorkspace(): void {
+    if (this.generationPollTimer) {
+      clearInterval(this.generationPollTimer);
+      this.generationPollTimer = undefined;
+    }
+    this.workspaceSubscription?.();
+    this.workspaceSubscription = null;
+    this.bootLoaded = false;
+    for (const controller of this.monitorControllers.values()) controller.abort();
+    this.monitorControllers.clear();
+    this.conversationLease = '';
+    this.clearConversation();
+    scheduledState.reset();
+    botsState.reset();
+    petState.reset();
+    this.draftFolderId = null;
+    this.projectHomeId = '';
+    this.projectHomeChats = [];
+    this.connections = [];
+    this.modelsByConnection = {};
+    this.conversations = [];
+    this.folders = [];
+    this.plugins = [];
+    this.pluginsLoaded = false;
+    this.codingWorkspaces = [];
+    this.codingWorkspacesLoaded = false;
+    this.codingWorkspaceStorage = null;
+  }
+
   dispose() {
     document.removeEventListener('click', this.onDocumentClick);
     document.removeEventListener('keydown', this.onGlobalKeydown);
@@ -2630,7 +2670,7 @@ class AppState {
       document.title = 'Owner queue · EggUI';
       return;
     }
-    // H001: the sign-in screen lives outside the app shell.
+    // The sign-in screen lives outside the app shell.
     if (route.name === 'login') {
       document.title = 'Sign in · EggUI';
       return;
@@ -2639,13 +2679,13 @@ class AppState {
       document.title = 'Agents · EggUI';
       return;
     }
-    // A014: the work-item queue is its own screen and never selects a
+    // The work-item queue is its own screen and never selects a
     // conversation.
     if (route.name === 'tasks') {
       document.title = 'Work items · EggUI';
       return;
     }
-    // H002: the administrator console.
+    // The administrator console.
     if (route.name === 'admin') {
       document.title = 'Administration · EggUI';
       return;
@@ -2829,7 +2869,7 @@ class AppState {
   }
 
   /**
-   * Space M007: hold a conversation for a surface outside the chat route.
+   * Hold a conversation for a surface outside the chat route.
    *
    * The chat composer's text belongs to the chat it was typed in, so it is
    * held aside while the leased conversation is selected: a load would
@@ -2851,7 +2891,7 @@ class AppState {
   }
 
   /**
-   * Space M007: give the selection back.
+   * Give the selection back.
    *
    * `previousId` is the conversation that was selected before the lease. An
    * empty id means there was none, so the selection is cleared. A null id
@@ -2876,7 +2916,7 @@ class AppState {
   }
 
   clearConversation() {
-    // Space M007: a surface outside the chat route can hold the selection,
+    // A surface outside the chat route can hold the selection,
     // and the route sync must not take it away.
     if (this.conversationLease && this.conversationLease === this.selectedConversationId) return;
     for (const controller of this.monitorControllers.values()) controller.abort();
@@ -3247,7 +3287,7 @@ class AppState {
     document.getElementById('message-draft')?.focus();
   }
 
-  /** Bots M001: the sidebar and Settings act through the bots state module. */
+  /** The sidebar and Settings act through the bots state module. */
   async createBot(name?: string): Promise<BotRecord | null> {
     return botsState.create(name);
   }
@@ -3260,7 +3300,7 @@ class AppState {
     return botsState.pause(id);
   }
 
-  /** Bots M002: the shared budget editor saves a per-local-day allowance. */
+  /** The shared budget editor saves a per-local-day allowance. */
   async setBotDailyBudget(id: string, budget: number): Promise<boolean> {
     return botsState.setDailyBudget(id, budget);
   }
@@ -3270,7 +3310,7 @@ class AppState {
     return botsState.setWakeCap(id, cap);
   }
 
-  /** Bots M002: an extra allowance until the next local midnight. */
+  /** An extra allowance until the next local midnight. */
   async tempIncreaseBot(id: string, extra: number): Promise<boolean> {
     return botsState.tempIncrease(id, extra);
   }
@@ -3294,57 +3334,57 @@ class AppState {
     return botsState.deleteBot(id);
   }
 
-  /** Bots M003: a manual wake request; the returned wake may be coalesced. */
+  /** A manual wake request; the returned wake may be coalesced. */
   async wakeBot(id: string, reason?: string): Promise<boolean> {
     return botsState.wakeBot(id, reason);
   }
 
-  /** Bots M003: the Settings wake panel loads its recent history on open. */
+  /** The Settings wake panel loads its recent history on open. */
   async loadBotWakes(id: string, limit?: number): Promise<void> {
     return botsState.loadWakes(id, limit);
   }
 
-  /** Bots M011: the Settings checks panel loads the bot's checks on open. */
+  /** The Settings checks panel loads the bot's checks on open. */
   async loadBotChecks(id: string): Promise<void> {
     return botsState.loadChecks(id);
   }
 
-  /** Bots M011: pause/resume or update a check; the list is refetched. */
+  /** Pause/resume or update a check; the list is refetched. */
   async patchBotCheck(id: string, checkId: string, patch: BotCheckPatch): Promise<boolean> {
     return botsState.patchCheck(id, checkId, patch);
   }
 
-  /** Bots M011: delete a check; the panel confirms before calling this. */
+  /** Delete a check; the panel confirms before calling this. */
   async deleteBotCheck(id: string, checkId: string): Promise<boolean> {
     return botsState.deleteCheck(id, checkId);
   }
 
-  /** Bots M011: run a check now; the refreshed list carries the new run. */
+  /** Run a check now; the refreshed list carries the new run. */
   async runBotCheck(id: string, checkId: string): Promise<boolean> {
     return botsState.runCheck(id, checkId);
   }
 
-  /** Bots M004: the Settings memory panel loads continuity lazily on open. */
+  /** The Settings memory panel loads continuity lazily on open. */
   async loadBotContinuity(id: string): Promise<void> {
     return botsState.loadContinuity(id);
   }
 
-  /** Bots M004: enqueue a dream wake now; the server may coalesce it. */
+  /** Enqueue a dream wake now; the server may coalesce it. */
   async dreamBot(id: string): Promise<boolean> {
     return botsState.dreamBot(id);
   }
 
-  /** Bots M004: save the local dream hour; the server validates 0..23. */
+  /** Save the local dream hour; the server validates 0..23. */
   async setBotDreamHour(id: string, hour: number): Promise<boolean> {
     return botsState.setDreamHour(id, hour);
   }
 
-  /** Bots M015: toggle the bot's read-only owner-global context channel. */
+  /** Toggle the bot's read-only owner-global context channel. */
   async setBotOwnerContextEnabled(id: string, enabled: boolean): Promise<boolean> {
     return botsState.setOwnerContextEnabled(id, enabled);
   }
 
-  /** Bots M008: load the composed context the bot's next turn will use. */
+  /** Load the composed context the bot's next turn will use. */
   async loadBotContextPreview(
     id: string,
     branchId = '',
@@ -3355,7 +3395,7 @@ class AppState {
   }
 
   /**
-   * Bots M008: open the Context panel for a bot from Settings. The conversation
+   * Open the Context panel for a bot from Settings. The conversation
    * may still need to load, so the panel opens after that load completes.
    */
   openBotContext(conversationId: string) {
@@ -3371,7 +3411,7 @@ class AppState {
     router.navigate(`/chat/${encodeURIComponent(conversationId)}`);
   }
 
-  /** Bots M010: save the explicit provider pair; the server validates both. */
+  /** Save the explicit provider pair; the server validates both. */
   async setBotModel(id: string, connectionId: string, modelId: string): Promise<boolean> {
     return botsState.setModel(id, connectionId, modelId);
   }
@@ -3525,7 +3565,7 @@ class AppState {
   }
 
   /**
-   * Integration M015: MCP tools need an explicit per-conversation opt-in. A new
+   * MCP tools need an explicit per-conversation opt-in. A new
    * conversation starts false, so the first use asks again.
    */
   async loadMcpConsent(): Promise<void> {
@@ -3726,20 +3766,21 @@ class AppState {
     }
   }
 
-  async sendMessage(event?: SubmitEvent) {
+  async sendMessage(event?: SubmitEvent): Promise<boolean | void> {
     event?.preventDefault();
-    if (!this.canSend) return;
+    if (!this.canSend) return false;
     // The chat composer owns the draft, so it clears it after the send. A
-    // surface that keeps its own text (Space M007) calls `sendText` and the
+    // surface that keeps its own text calls `sendText` and the
     // chat draft stays where it is.
     const sent = await this.sendText(this.messageDraft);
-    if (!sent) return;
+    if (!sent) return false;
     this.messageDraft = '';
     this.draftOwnerId = '';
+    return true;
   }
 
   /**
-   * Space M007: send a string into the selected conversation.
+   * Send a string into the selected conversation.
    *
    * The chat composer reads the owner draft and calls this. The Space page
    * pane keeps its own draft string and calls this too, so a pane send never
@@ -3769,7 +3810,7 @@ class AppState {
     try {
       if (!this.selectedConversationId) {
         const draft = text;
-        // Chat M021: the route is the authority on which conversation the
+        // The route is the authority on which conversation the
         // owner is sending into. If it names one that the app has not bound
         // yet, bind it instead of making a second conversation for itself.
         // A folder draft is an explicit "new chat" and always makes one.
@@ -4006,7 +4047,7 @@ class AppState {
   }
 
   /**
-   * Library M001: add saved files to the composer without uploading. The
+   * Add saved files to the composer without uploading. The
    * attachment ids are the reuse contract; bytes are never copied.
    */
   addLibraryAttachments(assets: LibraryAsset[]) {
@@ -4030,7 +4071,7 @@ class AppState {
 
   /**
    * "Use in chat": attach the saved file to the current composer. With no
-   * selected chat, start from a blank composer; M002 supports attaching before
+   * selected chat, start from a blank composer; older servers support attaching before
    * the first message, so no empty conversation is persisted.
    */
   async useLibraryAsset(asset: LibraryAsset) {
@@ -4075,7 +4116,7 @@ class AppState {
       this.persistPendingAttachments();
     };
     // A Library chip references saved bytes; removing the chip never deletes
-    // the asset. Drafts written before M001 have no source, so a 409 from the
+    // the asset. Drafts from before assets tracked a source have none, so a 409 from the
     // DELETE below is treated as "already saved" too.
     if (item?.source === 'library') {
       dropChip();
@@ -4239,7 +4280,7 @@ class AppState {
     this.activeRun = { ...this.activeRun, status, last_sequence: cursor };
     this.runFinishedAt = Date.now();
     this.setConversationGenerating(this.activeRun.conversation_id, false);
-    // Questions M001: a finished run is no longer waiting for an answer.
+    // A finished run is no longer waiting for an answer.
     this.dropQuestionsForRun(runId);
     if (error) this.runError = error;
   }
@@ -4298,7 +4339,7 @@ class AppState {
           } else if (item.event.type === 'tool_calls_ready') {
             this.activeRun = { ...this.activeRun!, last_sequence: cursor };
           } else if (item.event.type === 'question_ready') {
-            // Questions M001: the run is waiting for the owner. The card is
+            // The run is waiting for the owner. The card is
             // shown from the event, so a reconnecting client catches up from
             // the replayed stream.
             this.pendingQuestions = {
@@ -4401,7 +4442,7 @@ class AppState {
   }
 
   /**
-   * Questions M001: answer a pending question set and let the run continue.
+   * Answer a pending question set and let the run continue.
    *
    * The answers travel to the run as its tool result, so the transcript keeps
    * only the agent's own messages.
@@ -4548,7 +4589,7 @@ class AppState {
     }
   }
 
-  /** Attachments M003: retry local extraction for one pending attachment. */
+  /** Retry local extraction for one pending attachment. */
   async retryAttachmentExtraction(id: string) {
     try {
       const result = await extractAttachmentApi(id);
@@ -4616,13 +4657,13 @@ class AppState {
     return groupWorkEventsByAspect(events);
   }
 
-  /** Coding M003: the bounded result part, if this message carries one. */
+  /** The bounded result part, if this message carries one. */
   messageCodingResult(contentJson: string): CodingResultPart | null {
     return codingResultFromContent(contentJson);
   }
 
   /**
-   * Coding M004: every visible artifact part in a message. Removed artifacts
+   * Every visible artifact part in a message. Removed artifacts
    * stay hidden for the session without a conversation reload.
    */
   messageCodingArtifacts(contentJson: string): CodingArtifactPart[] {
@@ -4632,7 +4673,7 @@ class AppState {
   }
 
   /**
-   * Attachments M005: every `document` part in a message. The parser drops a
+   * Every `document` part in a message. The parser drops a
    * malformed part and bounds every field; the card renders plain text only.
    */
   messageDocuments(contentJson: string): DocumentPart[] {
@@ -4655,7 +4696,7 @@ class AppState {
   }
 
   /**
-   * Coding M004: remove one card from chat. The Library asset and its bytes
+   * Remove one card from chat. The Library asset and its bytes
    * remain; a 404 means the row is already gone, which is the same outcome.
    */
   async removeCodingArtifact(artifactId: string): Promise<boolean> {
@@ -4675,7 +4716,7 @@ class AppState {
   }
 
   /**
-   * Coding M004: prefill the composer and leave the owner to finish the
+   * Prefill the composer and leave the owner to finish the
    * instruction. The next build reuses the conversation workspace.
    */
   async continueEditingCodingArtifact(artifact: CodingArtifactPart): Promise<void> {
@@ -4815,23 +4856,37 @@ class AppState {
       afterFrame(() => focusTarget?.focus());
       return false;
     }
+    if (this.maxMessageBytes > 0 && new TextEncoder().encode(splitDeepResearchMention(value).content).byteLength > this.maxMessageBytes) {
+      this.runError = 'That message is longer than the limit.';
+      afterFrame(() => focusTarget?.focus());
+      return false;
+    }
     const conversationTitle = this.conversationDetail?.conversation.title
       ?? this.conversations.find(item => item.id === this.selectedConversationId)?.title
       ?? 'this conversation';
     const model = this.selectedModelId || 'no model';
-    const confirmed = await confirmDialog.ask({
-      title: 'Send widget message',
-      message: `Send to “${conversationTitle}” using ${model}?\n\n${value}`,
-      confirmLabel: 'Send message',
-      cancelLabel: 'Cancel'
-    });
+    let confirmed = false;
+    try {
+      confirmed = await confirmDialog.ask({
+        title: 'Send widget message',
+        message: `Send to “${conversationTitle}” using ${model}?\n\n${value}`,
+        confirmLabel: 'Send message',
+        cancelLabel: 'Cancel'
+      });
+    } catch {
+      confirmed = false;
+    }
     if (!confirmed) {
       afterFrame(() => focusTarget?.focus());
       return false;
     }
     this.messageDraft = value;
     this.draftOwnerId = this.selectedConversationId;
-    await this.sendMessage();
+    const sent = await this.sendMessage();
+    if (sent === false) {
+      afterFrame(() => focusTarget?.focus());
+      return false;
+    }
     return true;
   }
 

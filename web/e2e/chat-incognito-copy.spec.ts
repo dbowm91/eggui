@@ -2,7 +2,7 @@ import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 
-// Chat M026 browser gate: an incognito chat carries no disclaimer.
+// An incognito chat carries no disclaimer.
 //
 // Turning incognito on used to raise a toast at the top of the page that
 // explained what incognito does in three lines. The Details panel carried

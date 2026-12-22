@@ -1,4 +1,4 @@
-//! H001 — the account boundary: opaque sessions, the login gate and the
+//! The account boundary: opaque sessions, the login gate and the
 //! forced first password change.
 //!
 //! The control plane lives in its own database beside the content database
@@ -38,16 +38,16 @@ use uuid::Uuid;
 /// The name of the session cookie.
 pub const SESSION_COOKIE: &str = "eggui_session";
 
-/// H012: the header the router forwards the placement generation in.
+/// The header the router forwards the placement generation in.
 ///
 /// The node compares it with the generation it holds, so a router working
 /// from a stale placement is refused rather than served.
 pub const PLACEMENT_GENERATION_HEADER: &str = "x-eggui-placement-generation";
 
-/// H012/H021: the header the router sends its shared trust token in.
+/// The header the router sends its shared trust token in.
 pub const ROUTER_TOKEN_HEADER: &str = "x-eggui-router-token";
 
-/// H012/H021: the environment variable naming the shared router trust token
+/// The environment variable naming the shared router trust token
 /// file. The router and every content node read the same owner-only file.
 pub const ROUTER_TOKEN_FILE_ENV: &str = "EGGUI_ROUTER_TOKEN_FILE";
 
@@ -203,7 +203,7 @@ pub const BOOTSTRAP_PASSWORD: &str = "admin";
 
 /// The account the request belongs to. The middleware inserts it into the
 /// request extensions; a handler reads it with `Extension<AccountContext>`.
-// The account fields are the context the later hosting milestones read; H001
+// The account fields are the context the later hosting work reads; the login
 // only fills them.
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -217,7 +217,7 @@ pub struct AccountContext {
     pub session_expires_at_ms: i64,
     /// Permissions resolved from the current control-plane role on this request.
     pub permissions: Vec<String>,
-    /// H002: the account's content runtime. It is resolved from the
+    /// The account's content runtime. It is resolved from the
     /// session, so no route ever names an account.
     pub runtime: Option<Arc<crate::accounts::AccountRuntime>>,
 }
@@ -323,17 +323,17 @@ pub struct AuthState {
     /// terminates TLS sets it; the server itself never guesses from a
     /// header it does not trust.
     pub secure_cookies: bool,
-    /// H002: the open account runtimes. `None` keeps the single-account
+    /// The open account runtimes. `None` keeps the single-account
     /// build working: the request then uses the default state.
     pub accounts: Option<Arc<crate::accounts::AccountRegistry>>,
-    /// H012/H021: the shared router trust token configuration.
+    /// The shared router trust token configuration.
     ///
     /// A node with a configured token refuses a request that carries
     /// `x-eggui-placement-generation` without the matching
     /// `x-eggui-router-token` header, before any session, account or account
     /// database access. An unconfigured node keeps the existing admission.
     pub router_token: RouterTokenConfig,
-    /// H012: the node-side ownership check.
+    /// The node-side ownership check.
     ///
     /// It is absent in single-host mode and on a router, and present on a
     /// content node in a cluster: there it refuses a request for an account
@@ -464,7 +464,7 @@ fn router_token_refusal(state: &AuthState, headers: &HeaderMap) -> Option<Respon
         .map(RouterTokenRefusal::into_response)
 }
 
-/// H012: the node refuses a request for an account it does not own.
+/// The node refuses a request for an account it does not own.
 ///
 /// The refusal happens before the account database is opened, so a
 /// misrouted request never opens a database it must not write to.
@@ -671,7 +671,7 @@ pub async fn require_session(
         // still exercised by this module's own tests, which enforce it.
         return next.run(request).await;
     }
-    // H012/H021: a router-forwarded request must prove it came from a router
+    // A router-forwarded request must prove it came from a router
     // holding the shared token before any session, account or database work.
     if let Some(response) = router_token_refusal(&state, request.headers()) {
         return response;
@@ -724,7 +724,7 @@ pub async fn require_session(
     if account.state != "active" {
         return account_disabled("This account is disabled.");
     }
-    // H021: the single account rate-limit charge for both direct requests and
+    // The single account rate-limit charge for both direct requests and
     // requests forwarded by the router. The router owns only the source-address
     // check; charging the account bucket there as well would spend two tokens
     // per proxied request.
@@ -759,7 +759,7 @@ pub async fn require_session(
             );
         }
     }
-    // H012: the ownership check runs before the runtime is opened, so a
+    // The ownership check runs before the runtime is opened, so a
     // request that reached the wrong node never opens a database it must
     // not write to. The generation the router forwarded is checked too, so a
     // router working from a stale placement is refused rather than served.
@@ -773,7 +773,7 @@ pub async fn require_session(
             return ownership_refused(&refusal, guard.node_id());
         }
     }
-    // H002: the account's content runtime. A runtime that cannot be opened
+    // The account's content runtime. A runtime that cannot be opened
     // fails this account only: the other accounts keep serving.
     let runtime = match state.accounts.as_ref() {
         Some(accounts) => match accounts.runtime(&account.id).await {
@@ -1035,7 +1035,7 @@ pub struct Bootstrap {
     pub created: bool,
     /// The administrator name.
     pub username: String,
-    /// The account id. H002: the account owns a data root.
+    /// The account id. The account owns a data root.
     pub account_id: String,
     /// Whether the account still has to change its password.
     pub must_change_password: bool,
@@ -1075,7 +1075,7 @@ pub async fn bootstrap(control: &ControlStore) -> Result<Bootstrap, ControlError
         created_at_ms: now,
         updated_at_ms: now,
         last_login_at_ms: None,
-        // H002: the control plane fills the account's data root.
+        // The control plane fills the account's data root.
         data_root: String::new(),
         disabled_at_ms: None,
     };
@@ -1792,7 +1792,7 @@ mod tests {
         let (state, store, _directory) = state().await;
         bootstrap(&store).await.unwrap();
         let router = router(state);
-        // H003: a path with no declared policy is not a production route, so
+        // A path with no declared policy is not a production route, so
         // the gate must answer it with the not-found fallback instead of a
         // forbidden answer. A traversal attempt is a missing route.
         for path in ["/api/etc/passwd", "/api/v1/no-such-route"] {

@@ -65,8 +65,8 @@ async function chooseModel(page: Page, connectionName: string, modelId: string) 
 }
 
 /**
- * Chat M017: the owner reported that the new-chat and search controls in the
- * upper left were too large and that they slightly overlapped the button
+ * The owner reported that the new-chat and search controls in the upper left
+ * were too large and that they slightly overlapped the button
  * underneath. The band is now one compact row, and the sticky band must clear
  * the first destination below it.
  */
@@ -127,8 +127,8 @@ test('the band controls work from the keyboard', async ({ page }) => {
 });
 
 /**
- * Chat M017: the composer spent a full-size button on every row it drew. The
- * toolbar is now one 32-pixel row and the send button is a small up arrow.
+ * The composer spent a full-size button on every row it drew. The toolbar
+ * is now one 32-pixel row and the send button is a small up arrow.
  */
 test('the composer spends one row on its toolbar and sends with an up arrow', async ({ page, request }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
@@ -177,8 +177,8 @@ test('the composer still sends from the keyboard', async ({ page, request }) => 
 });
 
 /**
- * Chat M017: the context dial counted KiB. It now counts tokens, which is the
- * unit a model context is reasoned in, and its accessible name carries the
+ * The context dial counted KiB. It now counts tokens, which is the unit a
+ * model context is reasoned in, and its accessible name carries the
  * visible value so the orb no longer trips label-content-name-mismatch.
  */
 test('the context dial counts tokens and keeps its accessible name honest', async ({ page, request }) => {
@@ -222,8 +222,8 @@ test('the context dial counts tokens and keeps its accessible name honest', asyn
 });
 
 /**
- * Chat M017: the owner asked for the web-search icon to go, because web
- * search is on by default. The per-chat switch stays in the Instructions
+ * The owner asked for the web-search icon to go, because web search is on
+ * by default. The per-chat switch stays in the Instructions
  * panel and the global switch stays in Settings.
  */
 test('the composer carries no web-search icon and the per-chat switch survives', async ({ page, request }) => {

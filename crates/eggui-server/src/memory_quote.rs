@@ -2,10 +2,10 @@
 //!
 //! A model quote is evidence only when it is a whitespace-normalized verbatim
 //! substring of the run's eligible transcript and resolves to a real message.
-//! Extraction (Memory M006) and the proposal tool (Bots M013) must not drift
+//! Extraction and the proposal tool must not drift
 //! apart, so both call this module.
 //!
-//! Memory M009: a wake brief is server-authored text. It is excluded here,
+//! A wake brief is server-authored text. It is excluded here,
 //! before the role match, so no quote can resolve to it.
 
 use eggui_store::ConversationDetail;
@@ -76,7 +76,7 @@ pub(crate) fn transcript_segments(
     let mut rejected_server = 0;
     for message in detail.messages[..=end].iter().rev() {
         let text = crate::message_text(&message.content_json);
-        // Memory M009: a wake brief is written by EggUI and stored as a `user`
+        // A wake brief is written by EggUI and stored as a `user`
         // message. It is excluded here, before the role match, so no later step
         // can read it as owner text, resolve a quote to it, offer it as an
         // existing memory or supersede anything with it.

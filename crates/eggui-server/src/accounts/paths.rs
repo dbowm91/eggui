@@ -1,4 +1,4 @@
-//! Hosting H002: the per-account data root and every path inside it.
+//! Hosting the per-account data root and every path inside it.
 //!
 //! One account owns one directory. `AccountPaths` is the only way a handler
 //! reaches a file, so the account boundary is a directory boundary and not an

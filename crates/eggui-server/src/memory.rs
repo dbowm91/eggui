@@ -1,4 +1,4 @@
-//! Memory M001 retrieval, prompt rendering and run snapshots.
+//! Retrieval, prompt rendering and run snapshots.
 //!
 //! Retrieval is local, deterministic and fail-open. A chat never fails because
 //! memory is paused, empty or unavailable; the run records why.

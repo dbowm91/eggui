@@ -1,4 +1,4 @@
-//! HTTP routes for Coding M002 workspaces.
+//! HTTP routes for workspaces.
 //!
 //! Every response is metadata only. A workspace is addressed by its opaque
 //! `id`; `root_path` and `home_path` never leave the server, and a file call

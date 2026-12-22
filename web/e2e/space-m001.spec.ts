@@ -48,14 +48,14 @@ for (const viewport of [
 
     await page.setViewportSize({ width: viewport.width, height: viewport.height });
     await page.goto('/#/space/pages');
-    // M027: on a phone the tree lives in the full-screen page list, so the
+    // On a phone the tree lives in the full-screen page list, so the
     // list is opened and closed around the work that needs the tree.
     const phone = viewport.width === 390;
     const openTree = async () => {
       if (!phone) return;
-      // M028: the phone shows the page list in the page itself until a
-      // page is open, so there is no sheet to open while that list is
-      // already on the page.
+      // On a phone the page list stays in the page itself until a page is
+      // open, so there is no sheet to open while that list is already on the
+      // page.
       if (await page.locator('.space-pages-sheet').count() === 0) {
         const trigger = page.locator('.space-pages-trigger');
         if ((await trigger.count()) === 0) return;
@@ -70,7 +70,7 @@ for (const viewport of [
       await page.keyboard.press('Escape');
       await expect(page.locator('.space-pages-sheet')).toHaveCount(0);
     };
-    // M028: with no page open the phone shows the page list in the page
+    // With no page open, the phone shows the page list in the page
     // itself; the page control only appears once a page is open.
     if (phone) await expect(page.locator('.space-inline-pages')).toBeVisible();
     else await expect(page.getByRole('region', { name: 'Page tree' })).toBeVisible();
@@ -242,7 +242,7 @@ for (const viewport of [
     // Archive the parent subtree, assert both tree items leave, then restore it.
     // An archived row carries an "Archived" badge in its accessible name, so
     // the rows are found by their page id instead of by their name.
-    // M027: on a phone the row exists in the hidden inline tree as well, so
+    // On a phone the row exists in the hidden inline tree as well, so
     // only the visible copy is asserted on.
     const parentRow = page.locator('.space-tree-item[data-page-id="' + parentId + '"]:visible');
     const childRow = page.locator('.space-tree-item[data-page-id="' + childId + '"]:visible');
@@ -260,7 +260,7 @@ for (const viewport of [
     await openTree();
     await expect(parentRow).toBeVisible();
     await expect(childRow).toBeVisible();
-    // M010: the archived row restores from its own row menu, so the row's
+    // The archived row restores from its own row menu, so the row's
     // actions are opened before the Restore item is taken.
     await parentRow.getByRole('button', { name: 'Actions for ' + parentTitle, exact: true }).click();
     await page.getByRole('menuitem', { name: 'Restore', exact: true }).click();
@@ -276,7 +276,7 @@ for (const viewport of [
     await page.screenshot({ path: resolve(evidence, 'space-m001-' + viewport.name + '-pages.png'), fullPage: true });
 
     // The document must reject a raw script, an event handler and a
-    // javascript: link. The preview pane became the document in Space M014, so
+    // javascript: link. The preview pane became the document, so
     // the document is the surface that renders the body. A benign heading
     // renders first, so the negative assertions cannot pass vacuously.
     const documentPane = page.locator('.space-document');

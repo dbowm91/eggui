@@ -49,7 +49,7 @@
             ? `${app.currentConversation.title} · EggUI`
             : 'EggUI'
   );
-  // H001: the shell only has a title once the session resolved.
+  // The shell only has a title once the session resolved.
   const title = $derived(
     !app.authResolved ? 'EggUI' : !app.session ? 'Sign in · EggUI' : shellTitle
   );
@@ -89,13 +89,14 @@
     routeLoading = true;
     routeLoadFailed = false;
     PageComponent = null;
+    loadedRouteName = null;
     void importRoutePage(route).then(component => {
-      if (attempt === routeLoadAttempt) {
+      if (attempt === routeLoadAttempt && router.route.name === route.name) {
         PageComponent = component;
         loadedRouteName = route.name;
       }
     }).catch(() => {
-      if (attempt === routeLoadAttempt) routeLoadFailed = true;
+      if (attempt === routeLoadAttempt && router.route.name === route.name) routeLoadFailed = true;
     }).finally(() => {
       if (attempt === routeLoadAttempt) {
         routeLoading = false;
@@ -159,13 +160,19 @@
       routeLoadFailed = false;
       return;
     }
-    if (route.name === 'chat') {
+    if (route.name === 'chat' || route.name === 'login') {
       routeLoadAttempt += 1;
       loadedRouteName = null;
       loadingRouteName = null;
       PageComponent = null;
       routeLoading = false;
       routeLoadFailed = false;
+      // The sign-in screen lives outside the app shell. A live session on the
+      // login hash (for example after a reload) belongs in chat; a forced
+      // password change keeps its hash until the password is changed.
+      if (route.name === 'login' && !app.session.account.must_change_password) {
+        router.navigate('/chat');
+      }
       return;
     }
     // A settings tab (or a parameter change inside another routed page) is a

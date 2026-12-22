@@ -1,4 +1,4 @@
-//! H014: the server-side attachment backend switch.
+//! The server-side attachment backend switch.
 //!
 //! An account's attachment bytes live in one of two places: on the node's
 //! disk, in the layout the server has always used (the `local` backend), or
@@ -72,7 +72,7 @@ pub enum BackendKind {
 impl BackendKind {
     /// Read a recorded backend name.
     ///
-    /// H020: an unknown name is an error. An operator's typo must never move
+    /// An unknown name is an error. An operator's typo must never move
     /// tenant bytes onto the node's disk by falling back to the local store.
     pub fn parse(name: &str) -> Result<Self, String> {
         match name.trim() {
@@ -87,7 +87,7 @@ impl BackendKind {
 
 /// The backend one account's attachment bytes live in.
 ///
-/// H020: a failed control-plane read is an error, never a silent switch to
+/// A failed control-plane read is an error, never a silent switch to
 /// the node's disk. The caller builds an unavailable store that fails every
 /// attachment operation closed.
 pub async fn account_backend(
@@ -140,7 +140,7 @@ fn read_credentials() -> Result<(Option<String>, Option<String>), String> {
     if let Ok(path) = std::env::var("EGGUI_S3_CREDENTIALS_FILE") {
         let path = path.trim();
         if !path.is_empty() {
-            // H020: credentials must be a private regular file, matching the
+            // Credentials must be a private regular file, matching the
             // DSN file rule. A group- or world-readable secret is refused
             // instead of being trusted.
             let metadata = std::fs::symlink_metadata(path).map_err(|error| {

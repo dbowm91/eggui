@@ -13,13 +13,15 @@ use axum::{
     http::{Request, StatusCode},
     routing::get,
 };
-use eggui_control::{Account, ControlError, ControlStore, WorkItem, WorkItemFilter, WorkItemState};
+use eggui_control::{
+    Account, ControlError, ControlStore, SCHEDULE_KINDS, WorkItem, WorkItemFilter, WorkItemState,
+};
 use tokio::sync::{Mutex, Notify};
 use tower::ServiceExt;
 
 use super::{
-    ACCOUNT_LEASE_MS, ACCOUNT_LEASE_RENEW_INTERVAL, DRAIN_TIMEOUT, FleetTimings, KIND_TASKS,
-    KindRegistry, POLL_INTERVAL, ScheduleProjectionStage, WORK_LEASE_MS, WORKER_KINDS,
+    ACCOUNT_LEASE_MS, ACCOUNT_LEASE_RENEW_INTERVAL, CadenceGate, DRAIN_TIMEOUT, FleetTimings,
+    KIND_TASKS, KindRegistry, POLL_INTERVAL, ScheduleProjectionStage, WORK_LEASE_MS, WORKER_KINDS,
     WorkDisposition, WorkerFleet, WorkersMode, in_process_loops_enabled,
     parse_work_item_retention_days, parse_worker_concurrency, readiness, reconcile_due_schedules,
     reconcile_due_schedules_page, reconcile_due_schedules_page_hook, validate_startup_mode,
@@ -728,7 +730,7 @@ async fn worker_fleet_drain_finishes_current_item_and_stops_claiming() {
     assert!(drain_started.elapsed() < DRAIN_TIMEOUT);
 }
 
-/// H016: an overdue backlog a worker is draining is not a stall.
+/// An overdue backlog a worker is draining is not a stall.
 ///
 /// The scheduled per-account backup arms every due account at once, and
 /// draining that backlog takes far longer than the stall window. A kind
@@ -790,7 +792,7 @@ async fn worker_fleet_readiness_is_not_stalled_by_a_drained_backlog() {
     );
 }
 
-/// H019 gate: a handler that outlives a short work-item lease keeps the lease
+/// Gate: a handler that outlives a short work-item lease keeps the lease
 /// by renewal, so a second worker finds nothing to reclaim and it runs once.
 #[tokio::test]
 async fn worker_fleet_long_handler_keeps_its_lease_by_renewal() {
@@ -951,7 +953,7 @@ async fn worker_fleet_long_handler_keeps_its_lease_by_renewal() {
     let _ = second.drain().await;
 }
 
-/// H019 negative-proof gate: a panicking handler must release its account slot
+/// Negative-proof gate: a panicking handler must release its account slot
 /// from the fleet's active set so the next item for that account runs here.
 #[tokio::test]
 async fn worker_fleet_panicking_handler_releases_account_for_next_item() {
@@ -1033,7 +1035,7 @@ async fn worker_fleet_panicking_handler_releases_account_for_next_item() {
     assert_eq!(second_runs.load(Ordering::SeqCst), 1);
 }
 
-/// H019 negative-proof gate: a stale handler whose row was reclaimed cannot
+/// Negative-proof gate: a stale handler whose row was reclaimed cannot
 /// overwrite the newer claim when it writes its disposition.
 #[tokio::test]
 async fn worker_fleet_stale_handler_disposition_after_reclaim_leaves_newer_claim_intact() {
@@ -1127,7 +1129,7 @@ async fn worker_fleet_stale_handler_disposition_after_reclaim_leaves_newer_claim
     assert_eq!(row.lease_until_ms, newer.lease_until_ms);
 }
 
-/// H019 negative-proof gate: the only item for a kind is an expired lease older
+/// Negative-proof gate: the only item for a kind is an expired lease older
 /// than the stall window, so readiness must report stalled.
 #[tokio::test]
 async fn worker_fleet_readiness_reports_lone_expired_lease_as_stalled() {
@@ -1154,7 +1156,7 @@ async fn worker_fleet_readiness_reports_lone_expired_lease_as_stalled() {
     assert_eq!(tasks.oldest_due_at_ms, Some(overdue));
 }
 
-/// H019: a lone unexpired lease is draining, not stalled, even when its due
+/// A lone unexpired lease is draining, not stalled, even when its due
 /// time is older than the stall window.
 #[tokio::test]
 async fn worker_fleet_readiness_does_not_stall_a_lone_unexpired_lease() {
@@ -1179,8 +1181,38 @@ async fn worker_fleet_readiness_does_not_stall_a_lone_unexpired_lease() {
     assert_eq!(tasks.leased, 1);
 }
 
-/// H019 gate: a stale handler's failed disposition must not overwrite the
-/// newer claim with the old unconditional enqueue upsert.
+#[test]
+fn worker_kinds_cover_every_control_schedule_kind() {
+    for kind in SCHEDULE_KINDS {
+        assert!(
+            WORKER_KINDS.contains(&kind),
+            "the worker fleet cannot claim schedule kind {kind:?}"
+        );
+    }
+    assert!(
+        WORKER_KINDS.contains(&crate::scheduled_backup::KIND_BACKUP),
+        "the worker fleet cannot claim scheduled backups"
+    );
+    assert_eq!(WORKER_KINDS.len(), 7);
+}
+
+#[test]
+fn maintenance_cadences_wait_for_the_interval_and_can_run_first() {
+    let gate = CadenceGate::new(1_000, false);
+    assert!(!gate.due("account-a", 5_000));
+    assert!(!gate.due("account-a", 5_999));
+    assert!(gate.due("account-a", 6_000));
+    assert!(!gate.due("account-a", 6_500));
+    assert!(gate.due("account-a", 7_000));
+    assert!(!gate.due("account-b", 5_001));
+    assert!(gate.due("account-b", 6_001));
+
+    let first = CadenceGate::new(1_000, true);
+    assert!(first.due("account-a", 5_000));
+    assert!(!first.due("account-a", 5_100));
+    assert!(first.due("account-a", 6_000));
+}
+
 #[test]
 fn worker_configuration_parsers_enforce_bounds_and_fallbacks() {
     assert_eq!(parse_worker_concurrency(None), Ok(4));
@@ -1293,6 +1325,8 @@ async fn worker_fleet_claims_fairly_across_enabled_kinds_and_rotates_one_slot() 
     assert_eq!(second[0].kind, crate::scheduled_backup::KIND_BACKUP);
 }
 
+/// A stale handler's failed disposition must not overwrite the newer claim
+/// with the old unconditional enqueue upsert.
 #[tokio::test]
 async fn worker_fleet_stale_fail_disposition_does_not_overwrite_newer_claim() {
     let (control, _directory) = test_control().await;

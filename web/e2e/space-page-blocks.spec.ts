@@ -99,8 +99,8 @@ test('Space M006 inserts a heading and a chart from the insert menu', async ({ p
   await expect(editor).toHaveValue(/```chart/);
   await expect(page.locator('.page-chart .chart-title')).toHaveText('Revenue by month');
   await expect(page.locator('.page-chart .chart-subtitle')).toContainText('Chart fields to edit');
-  // Space M014: the document is the surface the owner reads, so the raw
-  // HTML comment is checked where the page renders it.
+  // The document is the surface the owner reads, so the raw HTML comment is
+  // checked where the page renders it.
   await expect(page.locator('.space-document')).not.toContainText('<!--');
 
   await page.screenshot({ path: resolve(evidence, 'space-m006-insert-1440.png'), fullPage: true });

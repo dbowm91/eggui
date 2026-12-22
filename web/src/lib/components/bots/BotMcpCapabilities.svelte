@@ -30,7 +30,7 @@
       && grant.tool_name === tool.tool_name && grant.metadata_hash === tool.metadata_hash)
   );
 
-  // Bots M029: the capability policy lists the same MCP tools, so the parent
+  // The capability policy lists the same MCP tools, so the parent
   // hands the panel the capabilities it has already loaded.
   $: policyCapabilities = (state?.available_tools ?? []).map(tool => ({
     capability: 'mcp_tool:' + tool.server_id + ':' + tool.tool_name,

@@ -1,9 +1,9 @@
-//! Loopback-only sandbox proxy origin for MCP Apps widgets (In-chat UI M004).
+//! Loopback-only sandbox proxy origin for MCP Apps widgets (In-chat UI).
 //!
 //! This is a second HTTP listener with its own header builder. It deliberately
 //! shares no middleware, router, SPA, attachment store, provider route, or
 //! plugin API with the application origin. It serves the widget proxy plus the
-//! Coding M004 preview origin:
+//! Preview origin:
 //!
 //! - `GET /sandbox.html?session=<token>` — the proxy page plus a server-rendered
 //!   session descriptor (HTML-escaped meta tags, never query text or referrer)
@@ -443,7 +443,7 @@ pub async fn start(
 #[derive(Clone)]
 struct SandboxState {
     sessions: SandboxSessions,
-    /// Coding M004: the same in-memory grant table the API mints into.
+    /// The same in-memory grant table the API mints into.
     previews: PreviewRegistry,
     allowed_host: Arc<str>,
     app_origin: Arc<str>,

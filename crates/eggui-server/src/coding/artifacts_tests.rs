@@ -1,4 +1,4 @@
-//! Coding M004: manifest validation and preview-grant tests.
+//! Manifest validation and preview-grant tests.
 //!
 //! Capture against a live `AppState` is exercised in `main.rs`, where the test
 //! harness builds the store, the attachment directory and the workspace

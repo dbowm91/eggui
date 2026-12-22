@@ -38,20 +38,20 @@ pub(crate) const CHAT_TAIL_MAX_BYTES: usize = 64 * 1024;
 /// The continuity note. The schema refuses more than 8 KiB.
 pub(crate) const CONTINUITY_MAX_BYTES: usize = 8 * 1024;
 /// The memory block. Retrieval asks for at most 32 candidates.
-/// Documented default; M018 resolves the effective value through
+/// Documented default; the effective value is resolved through
 /// MemoryHarnessConfig. Tests still assert against this legacy bound.
 #[allow(dead_code)]
 pub(crate) const MEMORY_MAX_BYTES: usize = 12 * 1024;
-/// Bots M012: the terminal-wake outcomes section. Eight one-line entries fit
+/// The terminal-wake outcomes section. Eight one-line entries fit
 /// comfortably; the cap is the hard bound, not the expectation.
 pub(crate) const OUTCOMES_MAX_BYTES: usize = 2 * 1024;
 /// How many terminal wakes the outcomes section renders.
 pub(crate) const OUTCOMES_MAX_LINES: usize = 8;
-/// Memory M016: the hot/warm episode tail. It is separate from the memory
+/// The hot/warm episode tail. It is separate from the memory
 /// block and can never displace the bot's own memory or the conversation tail.
 pub(crate) const EPISODES_MAX_BYTES: usize = 2 * 1024;
 pub(crate) const EPISODES_MAX_LINES: usize = 5;
-/// Memory M019: the bot-visible harness decision summary.
+/// The bot-visible harness decision summary.
 pub(crate) const HARNESS_LOG_MAX_BYTES: usize = 2 * 1024;
 pub(crate) const HARNESS_LOG_MAX_LINES: usize = 5;
 /// A wake's trigger and reason, bounded before they enter the retrieval query.
@@ -65,8 +65,8 @@ const MEMORY_RECENT_TURNS: usize = 3;
 #[allow(dead_code)]
 const MEMORY_CANDIDATES: usize = 32;
 const MEMORY_ITEM_MAX_BYTES: usize = 1_500;
-/// Bots M015: the owner-context channel is capped independently so it can never
-/// displace the bot's own memory or the tail. M018 makes these config-driven.
+/// The owner-context channel is capped independently so it can never
+/// displace the bot's own memory or the tail. These are config-driven.
 #[allow(dead_code)]
 pub(crate) const OWNER_CONTEXT_MAX_BYTES: usize = 2 * 1024;
 #[allow(dead_code)]
@@ -162,7 +162,7 @@ impl ContextProfile {
 /// overall `total_bytes` instead.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct BotContextSection {
-    /// The contract section name. Memory M024: the composition builds its
+    /// The contract section name. The composition builds its
     /// sections from the client-contract variants, so the wire names and the
     /// contract cannot drift apart.
     pub section: client_dto::BotContextSectionName,
@@ -185,7 +185,7 @@ pub(crate) struct BotContextMemoryItem {
 /// The one composition result. The run sends `rendered`; the inspector maps the
 /// metadata. Building both in one call is what keeps them identical.
 ///
-/// Memory M009: `memory_snapshot` is the run's authoritative memory record. It
+/// `memory_snapshot` is the run's authoritative memory record. It
 /// is built from the same items the memory section rendered, so the "Used N
 /// memories" disclosure and the use counters describe the prompt that was
 /// actually sent, never a second retrieval.
@@ -437,7 +437,7 @@ async fn build_bot_context_with(
         truncated: summary_push.truncated,
         detail: summary_detail(summary_version, summary_through.as_deref()),
     });
-    // Bots M012: the self-model comes before the transcript. A wake reads who it
+    // The self-model comes before the transcript. A wake reads who it
     // is and what it was already doing before it reads the recent turns, and the
     // outcomes it already produced follow the note that summarizes them.
     let continuity_push = push_section(
@@ -487,7 +487,7 @@ async fn build_bot_context_with(
             detail: format!("{} live task item rows", team.rows),
         });
     }
-    // Bots M015: the bot's own memory renders first and keeps the larger
+    // The bot's own memory renders first and keeps the larger
     // share; owner context is a separate, read-only section after it.
     let bot_memory_cap = harness
         .config
@@ -508,7 +508,7 @@ async fn build_bot_context_with(
         truncated: bot_memory_push.truncated || memory.truncated,
         detail: memory.detail.clone(),
     });
-    // Memory M016: a bounded tail of the bot's own hot/warm episodes. The
+    // A bounded tail of the bot's own hot/warm episodes. The
     // owner's oversight view still reads every class; this prompt does not.
     // Episodes are memory, so the section obeys the same policy as the ranked
     // block above: reading them unconditionally let an incognito conversation,
@@ -571,7 +571,7 @@ async fn build_bot_context_with(
                 .unwrap_or_else(|| "0 owner items".to_owned()),
         });
     }
-    // Memory M020: procedures are a separate, task-ranked reference section.
+    // Procedures are a separate, task-ranked reference section.
     // Reserve the existing tail budget so procedures never displace memory or
     // recent conversation. Retrieval stays inside the root agent's own folder.
     let root = if policy.own_enabled {
@@ -644,7 +644,7 @@ async fn build_bot_context_with(
         detail: tail_detail(tail.len(), profile),
     });
 
-    // Bots M022: record whether any composed section was cut. The snapshot
+    // Record whether any composed section was cut. The snapshot
     // is the only durable evidence a later canary reads, and an unknown cut
     // stays unknown rather than reading as a clean run.
     memory.snapshot.truncated = Some(sections.iter().any(|section| section.truncated));
@@ -1287,7 +1287,7 @@ async fn memory_block(
     };
     owner_items.truncate(harness.config.owner_context_items);
 
-    // Memory M011-M013: summaries and the awareness map belong to the bot's
+    // Summaries and the awareness map belong to the bot's
     // own channel only; the owner's read-only channel is never awareness-mapped.
     let root_agent = store
         .get_agent_for_conversation(conversation_id.to_owned())
@@ -1529,7 +1529,7 @@ async fn memory_block(
         rendered: combined,
         conversation_summary_version: summary_version,
         project_summary_version,
-        // Bots M015: the snapshot describes both channels. The owner channel
+        // The snapshot describes both channels. The owner channel
         // is reported whenever it is enabled, so an owner retrieval that
         // failed reads as unavailable instead of as an absent channel, and
         // a channel that rendered nothing still reads as ok.
@@ -1625,7 +1625,7 @@ fn memory_query(
     if let Some(text) = recent_turns.first() {
         prompt.push_str(text);
     }
-    // Bots M012: a wake's trigger and reason are the most specific signal it
+    // A wake's trigger and reason are the most specific signal it
     // has. They sit after the owner's text and recent turns, before the note.
     if let Some(hint) = recall
         .map(WakeRecall::query_hint)
@@ -2070,7 +2070,7 @@ mod tests {
         let tail_at = context.find("## Recent conversation").unwrap();
         let memory_at = context.find("## Bot memory").unwrap();
         let harness_at = context.find("## Harness development").unwrap();
-        // Memory M019 places memory and the harness before the transcript tail.
+        // Places memory and the harness before the transcript tail.
         assert!(
             summary_at < continuity_at
                 && continuity_at < team_at
@@ -2296,7 +2296,7 @@ mod tests {
         assert_eq!(team_section.detail, "2 live task item rows");
     }
 
-    /// A004 criterion 9: the root's wake brief names the one thing that needs
+    /// Criterion 9: the root's wake brief names the one thing that needs
     /// the owner. The team row carries the queue reason, so a root waking on
     /// its own can act on the exact item instead of guessing from the tree.
     #[tokio::test]
@@ -3534,7 +3534,7 @@ mod tests {
             previous_summary: None,
             previous_updated_at_ms: None,
             rejected_updates: 0,
-            // Space M002: a conversation may belong to a page.
+            // A conversation may belong to a page.
             page_id: None,
         };
         assert_eq!(record.version, 1);

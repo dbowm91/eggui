@@ -183,7 +183,7 @@ impl MemoryHarnessConfig {
             }
         }
         // These fields remain in the versioned default for audit/parity, but
-        // M018 does not change write-path or maintenance policy.
+        // they do not change write-path or maintenance policy.
         let defaults = Self::default();
         for (key, unchanged) in [
             (

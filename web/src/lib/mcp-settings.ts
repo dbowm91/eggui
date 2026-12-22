@@ -1,4 +1,4 @@
-// Integration M015: presentation and parsing helpers for the MCP server
+// Presentation and parsing helpers for the MCP server
 // section. Everything here is pure so it can be tested without a browser or a
 // server. The secret maps are parsed from text into objects; nothing in this
 // module ever renders a value back into the page.

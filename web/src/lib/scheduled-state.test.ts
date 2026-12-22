@@ -226,3 +226,87 @@ describe('task selection', () => {
     toasts.clear();
   });
 });
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(res => { resolve = res; });
+  return { promise, resolve };
+}
+
+describe('stale async responses', () => {
+  it('drops a slow task-list load when a newer load completes', async () => {
+    const slow = deferred<ScheduledTask[]>();
+    const fast = deferred<ScheduledTask[]>();
+    vi.mocked(api.scheduledTasks).mockReturnValueOnce(slow.promise).mockReturnValueOnce(fast.promise);
+    const first = scheduledState.load();
+    const second = scheduledState.load();
+    fast.resolve([task({ id: 'newer' })]);
+    await second;
+    slow.resolve([task({ id: 'older' })]);
+    await first;
+    expect(scheduledState.tasks.map(item => item.id)).toEqual(['newer']);
+    expect(scheduledState.loading).toBe(false);
+  });
+
+  it('drops a slow conversation task load after switching conversations', async () => {
+    const slow = deferred<ScheduledTask[]>();
+    const fast = deferred<ScheduledTask[]>();
+    vi.mocked(api.scheduledTasks).mockReturnValueOnce(slow.promise).mockReturnValueOnce(fast.promise);
+    const first = scheduledState.loadForConversation('conv-a');
+    const second = scheduledState.loadForConversation('conv-b');
+    fast.resolve([task({ id: 'task-b', conversation_id: 'conv-b' })]);
+    await second;
+    slow.resolve([task({ id: 'task-a', conversation_id: 'conv-a' })]);
+    await first;
+    expect(scheduledState.conversationTask?.id).toBe('task-b');
+  });
+
+  it('drops a slow run-history response after selecting another task', async () => {
+    const slow = deferred<ScheduledTaskRun[]>();
+    const fast = deferred<ScheduledTaskRun[]>();
+    vi.mocked(api.scheduledTaskRuns).mockReturnValueOnce(slow.promise).mockReturnValueOnce(fast.promise);
+    const first = scheduledState.selectTask('task-a');
+    const second = scheduledState.selectTask('task-b');
+    fast.resolve([run({ id: 'run-b', task_id: 'task-b' })]);
+    await second;
+    slow.resolve([run({ id: 'run-a', task_id: 'task-a' })]);
+    await first;
+    expect(scheduledState.selectedTaskId).toBe('task-b');
+    expect(scheduledState.runs.map(item => item.id)).toEqual(['run-b']);
+    expect(scheduledState.runsLoading).toBe(false);
+  });
+
+  it('drops a slow refresh for a previous selection', async () => {
+    const slow = deferred<ScheduledTaskRun[]>();
+    const fast = deferred<ScheduledTaskRun[]>();
+    vi.mocked(api.scheduledTaskRuns).mockReturnValueOnce(slow.promise).mockReturnValueOnce(fast.promise);
+    scheduledState.selectedTaskId = 'task-a';
+    const first = scheduledState.refreshRuns();
+    scheduledState.selectedTaskId = 'task-b';
+    const second = scheduledState.refreshRuns();
+    fast.resolve([run({ id: 'run-b', task_id: 'task-b' })]);
+    await second;
+    slow.resolve([run({ id: 'run-a', task_id: 'task-a' })]);
+    await first;
+    expect(scheduledState.runs.map(item => item.id)).toEqual(['run-b']);
+  });
+
+  it('drops a slow notification load that finishes after a newer one', async () => {
+    const slow = deferred<NotificationRecord[]>();
+    const fast = deferred<NotificationRecord[]>();
+    vi.mocked(api.notifications)
+      .mockReturnValueOnce(slow.promise)
+      .mockReturnValueOnce(fast.promise);
+    vi.mocked(api.unreadNotificationCount)
+      .mockResolvedValueOnce(1)
+      .mockResolvedValueOnce(2);
+    const first = scheduledState.loadNotifications();
+    const second = scheduledState.loadNotifications();
+    fast.resolve([notification({ id: 'n-new', seq: 9 })]);
+    await second;
+    slow.resolve([notification({ id: 'n-old', seq: 1 })]);
+    await first;
+    expect(scheduledState.notifications.map(item => item.id)).toEqual(['n-new']);
+    expect(scheduledState.unread).toBe(2);
+  });
+});

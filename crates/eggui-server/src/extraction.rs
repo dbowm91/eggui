@@ -1,4 +1,4 @@
-//! Local, bounded document extraction for Attachments M003.
+//! Local, bounded document extraction for attachments.
 //!
 //! Everything here runs on the original bytes, offline, in a blocking task.
 //! The output is derived text and page-anchored chunks; the original object is
@@ -1736,7 +1736,7 @@ mod tests {
 
     #[test]
     fn a_panicking_fallback_parser_is_contained() {
-        // This M002 fixture loads in lopdf but makes pdf-extract panic. The
+        // This fixture loads in lopdf but makes pdf-extract panic. The
         // guarded fallback must convert that into a failed state, not a crash.
         let bytes = include_bytes!("../../../web/e2e/fixtures/attachments/text-two-pages.pdf");
         let output = extract_pdf_fallback(bytes);

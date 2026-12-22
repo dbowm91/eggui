@@ -6,7 +6,7 @@
   import McpServersSection from './McpServersSection.svelte';
   import PluginSettings from './PluginSettings.svelte';
 
-  // Chat M016: the Tools & extensions tab's three extension blocks, deferred
+  // The Tools & extensions tab's three extension blocks, deferred
   // behind one list. The children move here whole: their internals, their
   // props and their test ids are untouched.
   let {
@@ -132,7 +132,7 @@
   >
     <h2 tabindex="-1" id="tools-mcp-title">MCP servers</h2>
     {#if store.mcpAvailable}
-      <!-- Integration M015: the section is self-contained. The catalog toggle
+      <!-- The section is self-contained. The catalog toggle
            can only hide an approved server's tools; it can never expose an
            unapproved one. -->
       <McpServersSection store={mcpStore} />

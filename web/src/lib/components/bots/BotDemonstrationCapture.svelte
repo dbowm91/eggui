@@ -3,7 +3,7 @@
   import { agentTree, latestRun } from '../../api';
   import DemonstrationCapturePanel from './DemonstrationCapturePanel.svelte';
 
-  // Bots M030: the agent memory panel entry point for demonstration capture.
+  // The agent memory panel entry point for demonstration capture.
   // The capture never calls a model and never promotes the draft; the panel
   // only offers it and shows the outcome.
   let { bot }: { bot: BotRecord } = $props();

@@ -5,8 +5,8 @@ const origin = `http://127.0.0.1:${port}`;
 const headers = { Origin: origin, 'Content-Type': 'application/json' };
 const previewOrigin = `http://127.0.0.1:${process.env.EGGUI_WIDGET_PORT ?? '4175'}`;
 
-// Coding M004: a fixture artifact renders, previews lazily in the sandbox,
-// plays one keyboard action, downloads, focuses Library and continues editing.
+// A fixture artifact renders, previews lazily in the sandbox, plays one
+// keyboard action, downloads, focuses Library and continues editing.
 test.describe.configure({ timeout: 180_000 });
 
 const gameHtml = `<!doctype html>

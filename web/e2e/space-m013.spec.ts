@@ -2,7 +2,7 @@ import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 
-// Space M013 browser gate: the Pages view at the owner's scale.
+// The Pages view at the owner's scale.
 //
 // The owner asked for a Space that is not jumbled: a toolbar that is a
 // toolbar, type on the app's house scale, one page list when no page is
@@ -62,7 +62,7 @@ test('Space M013 keeps the toolbar a toolbar and the chrome on the house scale',
   expect(await fontSize(page, '.space-page-header h1'), 'the Space heading').toBeLessThanOrEqual(20);
   expect(await fontSize(page, '.space-tree-panel .space-tree-title'), 'a tree row').toBeLessThanOrEqual(14);
   expect(await fontSize(page, '.space-panel-heading h2'), 'the panel heading').toBeLessThanOrEqual(14);
-  // Space M014 moved the page details into a drawer the owner opens, so the
+  // The page details live in a drawer the owner opens, so the
   // heading is measured inside the drawer.
   await page.getByRole('button', { name: 'Details', exact: true }).click();
   expect(await fontSize(page, '.space-details h2'), 'the details heading').toBeLessThanOrEqual(14);

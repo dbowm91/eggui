@@ -1,4 +1,4 @@
-//! H006: bounded, process-local capacity metrics.
+//! Bounded, process-local capacity metrics.
 //!
 //! Every family has a closed label set: a label type is an enum, its variants
 //! are the only values the registry can hold, and the storage is a fixed array.
@@ -141,8 +141,8 @@ impl Label for ControlOp {
     }
 }
 
-/// The closed set of background worker loops. H009 reuses these names for the
-/// control-plane schedule kinds.
+/// The closed set of background worker loops, reused for the control-plane
+/// schedule kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScheduleLoop {
     Tasks,
@@ -624,8 +624,8 @@ impl<L: Label> HistogramVec<L> {
 /// instrumented ControlStore operation families, not every control method.
 pub const CONTROL_OPS_SCOPE: &str = "eight_closed_families";
 
-/// The process-wide metric families named by H006 section 5. The names and
-/// label sets are frozen: later plans reference them and must not rename them.
+/// The process-wide metric families. The names and label sets are frozen:
+/// later code references them and must not rename them.
 pub struct Metrics {
     pub store_ops_total: CounterVec<StoreOp>,
     pub store_op_duration_ms: HistogramVec<StoreOp>,

@@ -2,7 +2,7 @@ import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { expect, test } from '@playwright/test';
 
-// Chat M024 browser gate: the Space page must not bury the page it opened.
+// The Space page must not bury the page it opened.
 //
 // The Space page renders its per-page panels (refresh controls, sources and
 // proposals) in a grid above the tree and the editor. On a phone those
@@ -21,7 +21,7 @@ test('the page the owner opened stays above the fold on a phone', async ({ page 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/#/space');
 
-  // M028: on a phone the page list stands in the editor's place until a
+  // On a phone the page list stands in the editor's place until a
   // page is open, so the page the owner opens starts where the list was.
   await expect(page.locator('.space-inline-pages')).toBeVisible();
 
@@ -34,7 +34,7 @@ test('the page the owner opened stays above the fold on a phone', async ({ page 
   const editor = await page.locator('.space-editor').boundingBox();
   expect(editor, 'the page editor must be laid out').not.toBeNull();
 
-  // Space M015: the per-page panels live in the details drawer, so nothing
+  // The per-page panels live in the details drawer, so nothing
   // stands between the owner and the page they just opened.
   expect(
     editor!.y + editor!.height,

@@ -103,7 +103,7 @@ pub struct Conversation {
     #[serde(default)]
     #[schemars(required)]
     pub folder_name: Option<String>,
-    /// Space M002: the page this chat belongs to. The server always
+    /// The page this chat belongs to. The server always
     /// serializes it; an ordinary chat carries null.
     #[serde(default)]
     #[schemars(required)]
@@ -977,7 +977,7 @@ pub enum ToolSurfaceName {
     Agent,
 }
 
-/// Tools M007: the advertisement tier of one catalog entry.
+/// The advertisement tier of one catalog entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolTierName {
@@ -988,7 +988,7 @@ pub enum ToolTierName {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolRow {
     pub id: String,
-    /// Tools M006: the provider-facing tool and the action inside it.
+    /// The provider-facing tool and the action inside it.
     pub wire: String,
     #[serde(default)]
     #[schemars(required)]
@@ -998,7 +998,7 @@ pub struct ToolRow {
     pub category: ToolCategoryName,
     pub capability: ToolCapabilityName,
     pub surfaces: Vec<ToolSurfaceName>,
-    /// Tools M007: `core` is advertised in a new run's first round; everything
+    /// `core` is advertised in a new run's first round; everything
     /// else is loaded on request through `tool_search`.
     pub tier: ToolTierName,
     pub default_enabled: bool,
@@ -1148,7 +1148,7 @@ pub struct McpServerPatch {
     pub enabled: Option<bool>,
 }
 
-/// Tools M005: the measured size of the tool surface a new chat would send,
+/// The measured size of the tool surface a new chat would send,
 /// beside the budget it is a goal for. Byte counts cross the contract as
 /// numbers because that is how the rest of the payload reports counts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1599,10 +1599,10 @@ pub struct BotWakeRecord {
     #[schemars(required)]
     pub error_message: Option<String>,
     pub created_at_ms: f64,
-    /// Bots M004: identifies the wake this bounded retry follows.
+    /// Identifies the wake this bounded retry follows.
     #[serde(default)]
     pub retry_of: Option<String>,
-    /// Bots M004: zero for the original wake; retries are numbered from one.
+    /// Zero for the original wake; retries are numbered from one.
     #[serde(default)]
     pub attempt: f64,
 }
@@ -2190,7 +2190,7 @@ pub enum BotMemoryProfileSource {
     Bot,
     #[serde(rename = "default")]
     Default,
-    /// Memory M022: the active overlay's canary deadline passed while its
+    /// The active overlay's canary deadline passed while its
     /// candidate was still applied, so the resolver fell back to the previous
     /// profile rather than to the default.
     #[serde(rename = "canary_unsettled")]
@@ -3224,11 +3224,11 @@ pub struct BotContinuity {
 
 /// Every section name the bot context composition can emit.
 ///
-/// Memory M024: this list is the contract, and the server builds its sections
+/// This list is the contract, and the server builds its sections
 /// from these variants, so a section the composition can render is always a
 /// section a client can name. `team` (the root agent's own tree), `episodes`
-/// (Memory M016's hot/warm episode tail) and `harness_development` (the
-/// Memory M019 decision log) were emitted before the contract covered them.
+/// (the hot/warm episode tail) and `harness_development` (the decision log)
+/// were emitted before the contract covered them.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
@@ -3353,7 +3353,7 @@ pub enum ConversationContextSource {
     Unavailable,
 }
 
-/// Bots M015: what the next run would actually send, never the stored bytes.
+/// What the next run would actually send, never the stored bytes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ConversationContext {
     pub conversation_id: String,
@@ -3376,7 +3376,7 @@ pub struct ConversationContext {
     pub dream: Option<ConversationDreamState>,
 }
 
-/// Bots M015: the durable dream failure state the owner surfaces read.
+/// The durable dream failure state the owner surfaces read.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ConversationDreamState {
     pub consecutive_failures: f64,
@@ -3387,7 +3387,7 @@ pub struct ConversationDreamState {
     pub notice_at_ms: Option<f64>,
 }
 
-/// Bots M016: the read-only archived transcript of one branch.
+/// The read-only archived transcript of one branch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ArchivedTranscript {
     pub conversation_id: String,
@@ -4195,13 +4195,13 @@ pub struct ImportPreviewCounts {
     pub unowned_agents: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_ephemeral: Option<f64>,
-    /// Local Ops M002: conversation summaries carried by a format 11 bundle.
+    /// Local Ops conversation summaries carried by a format 11 bundle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summaries: Option<f64>,
-    /// Local Ops M002: archived-message markers carried by a format 11 bundle.
+    /// Local Ops archived-message markers carried by a format 11 bundle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_messages: Option<f64>,
-    /// Local Ops M002: markers left live because no valid summary accompanied
+    /// Local Ops markers left live because no valid summary accompanied
     /// them. The import still succeeds and the conversation stays whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignored_archived_messages: Option<f64>,
@@ -4699,7 +4699,7 @@ pub struct AttachPageAssetInput {
     pub caption: Option<String>,
 }
 
-/// H001: the authenticated account as the client sees it. The password hash
+/// The authenticated account as the client sees it. The password hash
 /// and the session token never appear in a response body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AuthAccount {
@@ -4712,35 +4712,35 @@ pub struct AuthAccount {
     pub must_change_password: bool,
 }
 
-/// H001: the session that a login, a "me" read or a password change returns.
+/// The session that a login, a "me" read or a password change returns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AuthSession {
     pub account: AuthAccount,
     pub expires_at_ms: i64,
 }
 
-/// H001: the login form payload.
+/// The login form payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LoginRequest {
     pub username: String,
     pub password: String,
 }
 
-/// H001: the forced and voluntary password change payload.
+/// The forced and voluntary password change payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PasswordChangeRequest {
     pub current_password: String,
     pub new_password: String,
 }
 
-/// H001: the logout result. "revoked" is false when the caller had no live
+/// The logout result. "revoked" is false when the caller had no live
 /// session to revoke.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LogoutResponse {
     pub revoked: bool,
 }
 
-/// M029: one capability row in a bot's policy. "mode" is the owner's
+/// One capability row in a bot's policy. "mode" is the owner's
 /// decision for that capability; "allow_available" says whether the owner
 /// may choose "allow" for it at all.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -4756,21 +4756,21 @@ pub struct CapabilityPolicyEntry {
     pub updated_at_ms: Option<i64>,
 }
 
-/// M029: the whole policy of one bot.
+/// The whole policy of one bot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CapabilityPolicy {
     pub bot_id: String,
     pub capabilities: Vec<CapabilityPolicyEntry>,
 }
 
-/// M029: the payload of a policy mode change.
+/// The payload of a policy mode change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SetCapabilityPolicyRequest {
     pub capability: String,
     pub mode: String,
 }
 
-/// A014: one work item in the owner's bounded, subtree-scoped queue. The row
+/// One work item in the owner's bounded, subtree-scoped queue. The row
 /// joins the existing task tables; it stores nothing of its own.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct OwnerWorkItem {
@@ -4801,21 +4801,21 @@ pub struct OwnerWorkItem {
     pub updated_at_ms: i64,
 }
 
-/// A014: one bounded page of the owner's work queue.
+/// One bounded page of the owner's work queue.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct OwnerWorkItemsResponse {
     pub items: Vec<OwnerWorkItem>,
     pub next_cursor: Option<String>,
 }
 
-/// Bots M030: the request body that turns one completed run into a playbook
+/// The request body that turns one completed run into a playbook
 /// draft. The viewer is the owner root agent that may see the subtree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CapturePlaybookDraftRequest {
     pub viewer_agent_id: String,
 }
 
-/// Bots M030: one named class of content the capture could not carry. The
+/// One named class of content the capture could not carry. The
 /// draft says what it left out instead of pretending it captured everything.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CaptureOmission {
@@ -4823,7 +4823,7 @@ pub struct CaptureOmission {
     pub count: i64,
 }
 
-/// Bots M030: the deterministic admission outcome for the captured draft.
+/// The deterministic admission outcome for the captured draft.
 /// `evaluated` is false when the capture could not run the admission check.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CaptureAdmissionPreview {
@@ -4832,7 +4832,7 @@ pub struct CaptureAdmissionPreview {
     pub reason: String,
 }
 
-/// Bots M030: what the capture saw before the owner reads the draft.
+/// What the capture saw before the owner reads the draft.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CapturePreview {
     pub steps_captured: i64,
@@ -4841,7 +4841,7 @@ pub struct CapturePreview {
     pub result_metadata_available: bool,
 }
 
-/// Bots M030: the captured draft and its admission outcome. The capture never
+/// The captured draft and its admission outcome. The capture never
 /// promotes the draft; admission stays the only path that can.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CapturePlaybookDraftResponse {
@@ -4855,7 +4855,7 @@ pub struct CapturePlaybookDraftResponse {
     pub omissions: Vec<CaptureOmission>,
 }
 
-/// H002: one account as the administrator sees it. It carries control-plane
+/// One account as the administrator sees it. It carries control-plane
 /// fields only: no content row, no password hash and no data root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AdminAccount {
@@ -4868,29 +4868,29 @@ pub struct AdminAccount {
     pub created_at_ms: i64,
     pub last_login_at_ms: Option<i64>,
     pub disabled_at_ms: Option<i64>,
-    /// H002: whether this account's runtime is open right now.
+    /// Whether this account's runtime is open right now.
     pub open_runtime: bool,
 }
 
-/// H002: the accounts the administrator may see.
+/// The accounts the administrator may see.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AdminAccountList {
     pub accounts: Vec<AdminAccount>,
-    /// H002: the bound on open account runtimes.
+    /// The bound on open account runtimes.
     pub open_runtime_limit: usize,
-    /// H002: how many account runtimes are open right now.
+    /// How many account runtimes are open right now.
     pub open_runtime_count: usize,
-    /// H026: continue the account keyset when another page exists.
+    /// Continue the account keyset when another page exists.
     pub next_cursor: Option<String>,
 }
 
-/// H002: one account in a response.
+/// One account in a response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AdminAccountResponse {
     pub account: AdminAccount,
 }
 
-/// H002: the account creation payload. The password is hashed by the control
+/// The account creation payload. The password is hashed by the control
 /// plane and never stored in the clear.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CreateAccountRequest {
@@ -4900,7 +4900,7 @@ pub struct CreateAccountRequest {
     pub role: Option<String>,
 }
 
-/// H002: the account update payload. Every field is optional; a new password
+/// The account update payload. Every field is optional; a new password
 /// forces a change at the next login.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UpdateAccountRequest {
@@ -4909,7 +4909,7 @@ pub struct UpdateAccountRequest {
     pub password: Option<String>,
 }
 
-/// H003: a control-plane role and its effective membership.
+/// A control-plane role and its effective membership.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AdminRole {
     pub id: String,
@@ -4944,7 +4944,7 @@ pub struct UpdateRoleRequest {
     pub updated_at_ms: i64,
 }
 
-/// H003: safe session metadata; no token or token hash is exposed.
+/// Safe session metadata; no token or token hash is exposed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AdminSession {
     pub id: String,

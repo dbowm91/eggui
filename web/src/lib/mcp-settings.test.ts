@@ -1,4 +1,4 @@
-// Integration M015: parsing and presentation helpers for the MCP section.
+// Parsing and presentation helpers for the MCP section.
 
 import { describe, expect, it } from 'vitest';
 import {

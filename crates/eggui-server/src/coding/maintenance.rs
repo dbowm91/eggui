@@ -1,4 +1,4 @@
-//! Coding M002 maintenance.
+//! Maintenance.
 //!
 //! One in-process loop, wired at startup like the Library and scheduled-task
 //! loops. It reaps helpers that died, stops idle helpers, prunes workspaces
@@ -22,7 +22,7 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// Startup reconciliation. It runs once before the server accepts requests.
 pub async fn startup(state: &AppState) {
-    // H002: every account reconciles its own coding workspaces.
+    // Every account reconciles its own coding workspaces.
     for account in state
         .account_states_timed(eggui_core::metrics::ScheduleLoop::Coding)
         .await
@@ -53,7 +53,7 @@ pub fn ttl_cutoff_ms(now_ms: i64, days: u64) -> Option<i64> {
     Some(now_ms.saturating_sub((days.min(3_650) as i64).saturating_mul(DAY_MS)))
 }
 
-/// H013: one account's coding maintenance for one claim.
+/// One account's coding maintenance for one claim.
 ///
 /// The worker fleet claims the account's coding item and calls this: the
 /// helper reaper, the idle stop and the TTL prune.
@@ -68,7 +68,7 @@ pub(crate) fn spawn(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        // H002: the tick visits every account that may serve content, and the
+        // The tick visits every account that may serve content, and the
         // TTL cadence is per account.
         let mut last_ttl: HashMap<String, i64> = HashMap::new();
         let mut first = true;
@@ -77,7 +77,7 @@ pub(crate) fn spawn(
                 break;
             }
             first = false;
-            // H009: the due index decides which accounts are visited, so a tick
+            // The due index decides which accounts are visited, so a tick
             // opens the workspaces whose idle-stop cadence has come round rather
             // than every workspace on the host.
             let next = crate::now_ms() + TICK.as_millis() as i64;

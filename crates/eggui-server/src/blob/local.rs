@@ -1,4 +1,4 @@
-//! H014: the local blob backend.
+//! The local blob backend.
 //!
 //! The local backend keeps the shipped on-disk layout, so a self-hosted
 //! install is unchanged and every existing attachment stays readable.
@@ -254,7 +254,11 @@ impl LocalBlobStore {
             let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
             let name = format!(".blobtmp-{}-{counter}", std::process::id());
             let path = parent.join(name);
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            match options.open(&path) {
                 Ok(file) => {
                     temporary = Some((path, file));
                     break;
@@ -579,6 +583,25 @@ mod tests {
             store.get_verified(&key).await,
             Err(BlobError::HashMismatch { .. })
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stored_bytes_are_private_to_the_owner() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().expect("temporary directory");
+        let store = LocalBlobStore::new(root.path());
+        let bytes = b"private blob";
+        let hash = sha256_hex(bytes);
+        let key = object_key("private-test", &hash);
+        store.put(&key, bytes, &hash).await.expect("store blob");
+        let mode = fs::metadata(root.path().join(&key))
+            .expect("stored blob metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[tokio::test]

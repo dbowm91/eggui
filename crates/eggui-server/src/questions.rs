@@ -1,4 +1,4 @@
-//! Questions M001: the structured question an agent asks the owner.
+//! The structured question an agent asks the owner.
 //!
 //! A run that calls `ask_question` parks here until the owner answers. The
 //! registry is process-local by design: the run that waits and the code that
