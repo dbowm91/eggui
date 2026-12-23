@@ -18,7 +18,8 @@
     libraryAssetIsImage,
     libraryKindLabel,
     libraryOriginLabel,
-    librarySavedLabel
+    librarySavedLabel,
+    librarySourceChatState
   } from '../../library';
   import { formatBytes } from '../../format';
   import Button from '../ui/Button.svelte';
@@ -47,6 +48,7 @@
   }: Props = $props();
 
   const titleId = $derived(`library-detail-title-${asset.id}`);
+  const sourceChatState = $derived(librarySourceChatState(asset));
 </script>
 
 <Dialog.Root open onOpenChange={value => { if (!value) onClose(); }}>
@@ -100,13 +102,15 @@
           <div>
             <dt>Source chat</dt>
             <dd>
-              {#if asset.source_conversation_id}
-                <a class="link-button" href="#/chat/{encodeURIComponent(asset.source_conversation_id)}">
+              {#if sourceChatState === 'linked'}
+                <a class="link-button" href="#/chat/{encodeURIComponent(asset.source_conversation_id!)}">
                   {asset.source_conversation_title || 'Open source chat'}
                   <ArrowUpRight class="icon-sm" aria-hidden="true" />
                 </a>
-              {:else}
+              {:else if sourceChatState === 'deleted'}
                 <span>Source chat deleted</span>
+              {:else}
+                <span>Not from a chat</span>
               {/if}
             </dd>
           </div>

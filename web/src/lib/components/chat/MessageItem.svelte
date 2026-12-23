@@ -1,6 +1,6 @@
 <script lang="ts">
   import { DropdownMenu } from 'bits-ui';
-  import { Copy, Download, Ellipsis, FilePlus2, GitBranch, Info, Pencil, RotateCcw, Volume2 } from '@lucide/svelte';
+  import { Copy, Download, Ellipsis, FilePlus2, GitBranch, Info, Pencil, RotateCcw } from '@lucide/svelte';
   import type { Message } from '../../api';
   import { app } from '../../app-state.svelte';
   import { createPage, type Page } from '../../space-api';
@@ -241,15 +241,6 @@
       >
         <FilePlus2 class="icon-sm" aria-hidden="true" />
         Save as page
-      </button>
-      <button
-        class="btn btn--ghost btn--icon btn--sm"
-        type="button"
-        aria-label="Read aloud (coming soon)"
-        title="Read aloud (coming soon)"
-        onclick={() => toasts.info('Text-to-speech is coming soon.')}
-      >
-        <Volume2 class="icon-sm" aria-hidden="true" />
       </button>
       <DropdownMenu.Root>
         <DropdownMenu.Trigger class="btn btn--ghost btn--icon btn--sm" aria-label="Response actions" title="Response actions">

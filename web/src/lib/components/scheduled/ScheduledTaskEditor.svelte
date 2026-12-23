@@ -1,7 +1,6 @@
 <script lang="ts">
   import { Dialog } from 'bits-ui';
   import { onMount } from 'svelte';
-  import { ChevronDown } from '@lucide/svelte';
   import type { ScheduledTask, ScheduledTaskInput, ScheduledTaskKind } from '../../api';
   import { app } from '../../app-state.svelte';
   import { toasts } from '../../toasts.svelte';
@@ -177,6 +176,7 @@
           <label class="field">
             <span>Task name</span>
             <input
+              class="input"
               value={draft.title}
               maxlength="120"
               aria-invalid={errors.title ? 'true' : undefined}
@@ -187,6 +187,7 @@
           <label class="field">
             <span>Instructions</span>
             <textarea
+              class="textarea"
               rows="6"
               maxlength="8000"
               aria-invalid={errors.instructions ? 'true' : undefined}
@@ -201,7 +202,7 @@
             <legend>Schedule</legend>
             <label class="field">
               <span>Repeat</span>
-              <select value={draft.scheduleKind} onchange={event => changeKind((event.currentTarget as HTMLSelectElement).value)}>
+              <select class="select" value={draft.scheduleKind} onchange={event => changeKind((event.currentTarget as HTMLSelectElement).value)}>
                 {#each SCHEDULE_KINDS as kind (kind.value)}
                   <option value={kind.value}>{kind.label}</option>
                 {/each}
@@ -211,6 +212,7 @@
               <label class="field">
                 <span>Run in minutes</span>
                 <input
+                  class="input"
                   type="number"
                   min="1"
                   max="10080"
@@ -224,6 +226,7 @@
               <label class="field">
                 <span>Minute of the hour</span>
                 <input
+                  class="input"
                   value={draft.time}
                   inputmode="numeric"
                   maxlength="2"
@@ -236,6 +239,7 @@
               <label class="field">
                 <span>Time</span>
                 <input
+                  class="input"
                   type="time"
                   value={draft.time}
                   aria-invalid={errors.time ? 'true' : undefined}
@@ -265,6 +269,7 @@
               <label class="field">
                 <span>Day of month</span>
                 <input
+                  class="input"
                   type="number"
                   min="1"
                   max="28"
@@ -277,23 +282,22 @@
             {/if}
             <label class="field">
               <span>Timezone</span>
-              <span class="task-select-wrap">
-                <select
-                  value={draft.timezone}
-                  aria-invalid={errors.timezone ? 'true' : undefined}
-                  onchange={event => update('timezone', (event.currentTarget as HTMLSelectElement).value)}
-                >
-                  {#each timezoneOptions as zone (zone)}
-                    <option value={zone}>{zone}</option>
-                  {/each}
-                </select>
-                <ChevronDown class="icon-sm" aria-hidden="true" />
-              </span>
+              <select
+                class="select"
+                value={draft.timezone}
+                aria-invalid={errors.timezone ? 'true' : undefined}
+                onchange={event => update('timezone', (event.currentTarget as HTMLSelectElement).value)}
+              >
+                {#each timezoneOptions as zone (zone)}
+                  <option value={zone}>{zone}</option>
+                {/each}
+              </select>
               {#if errors.timezone}<span class="field-error">{errors.timezone}</span>{/if}
             </label>
             <label class="field">
               <span>End date (optional)</span>
               <input
+                class="input"
                 type="date"
                 value={draft.endDate}
                 aria-invalid={errors.endDate ? 'true' : undefined}
@@ -308,6 +312,7 @@
             <label class="field">
               <span>Connection</span>
               <select
+                class="select"
                 value={draft.modelConnectionId}
                 aria-invalid={errors.modelConnectionId ? 'true' : undefined}
                 onchange={event => {
@@ -327,6 +332,7 @@
             <label class="field">
               <span>Model</span>
               <select
+                class="select"
                 value={draft.modelId}
                 aria-invalid={errors.modelId ? 'true' : undefined}
                 onchange={event => update('modelId', (event.currentTarget as HTMLSelectElement).value)}
@@ -349,6 +355,7 @@
             <label class="field">
               <span>Notifications</span>
               <select
+                class="select"
                 value={draft.notificationMode}
                 onchange={event => update('notificationMode', (event.currentTarget as HTMLSelectElement).value as 'model_decides' | 'always')}
               >
@@ -378,12 +385,22 @@
 
   .task-editor-body {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    min-width: 0;
     gap: 14px;
     max-height: min(72vh, 720px);
     overflow-y: auto;
   }
 
+  .task-editor-body > *,
+  .task-editor-group > * {
+    min-width: 0;
+  }
+
   .task-editor-group {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    min-width: 0;
     border: 1px solid var(--border);
     border-radius: 12px;
     padding: 12px;
@@ -430,11 +447,6 @@
     color: var(--text);
     background: var(--surface-raised);
     font-weight: 600;
-  }
-
-  .task-select-wrap {
-    position: relative;
-    display: block;
   }
 
   .task-editor-footer {

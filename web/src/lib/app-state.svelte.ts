@@ -2264,7 +2264,7 @@ class AppState {
 
   async openMemorySettings(folderId = '') {
     this.contextPanel = null;
-    router.navigate('/settings');
+    router.navigate('/settings/memory');
     await tick();
     const reveal = (attempts: number) => {
       const target = document.getElementById(folderId ? `memory-project-${folderId}` : 'memory-projects-heading');
@@ -2840,6 +2840,8 @@ class AppState {
             void this.replayRunWidgets(previousRun.id);
           }
         }
+      } else {
+        this.applySavedDefault(true);
       }
       document.title = `${detail.conversation.title} · EggUI`;
       void this.loadConversationList();
@@ -4260,6 +4262,8 @@ class AppState {
             void this.replayRunWidgets(branchRun.id);
           }
         }
+      } else {
+        this.applySavedDefault(true);
       }
       await tick();
       this.scrollToLatest();
@@ -5053,8 +5057,8 @@ class AppState {
     }
   }
 
-  applySavedDefault() {
-    if (this.selectedConnectionId) return;
+  applySavedDefault(force = false) {
+    if (!force && this.selectedConnectionId) return;
     const separator = this.defaultModel.indexOf(':');
     if (separator <= 0) return;
     const connectionId = this.defaultModel.slice(0, separator);
@@ -5065,6 +5069,8 @@ class AppState {
   }
 
   chooseDefault(connection: Connection, model: Model) {
+    this.selectedConnectionId = connection.id;
+    this.selectedModelId = model.id;
     this.defaultModel = `${connection.id}:${model.id}`;
     this.store('eggui.defaultModel', this.defaultModel);
     toasts.success(`${model.id} is now your default model.`);

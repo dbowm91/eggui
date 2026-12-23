@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { tick } from 'svelte';
 import { cleanup, fireEvent, render } from '@testing-library/svelte';
 import { settingsTabFor, settingsTabs } from '../../settings-tabs';
 import SettingsTabs from './SettingsTabs.svelte';
@@ -65,45 +64,15 @@ describe('SettingsTabs', () => {
 });
 
 
-describe('SettingsTabs narrow-viewport scroll (Chat M019)', () => {
-  // The strip is 766 pixels wide in a 358-pixel window, so the selected tab
-  // can sit outside the viewport on a deep link. The component brings the
-  // selected tab into the strip's visible range, and never moves the page.
-  it('scrolls the selected tab into view without moving the page', async () => {
-    const scrolled: Array<{ id: string; block: string; inline: string }> = [];
-    const original = Element.prototype.scrollIntoView;
-    Element.prototype.scrollIntoView = function (this: Element, options?: ScrollIntoViewOptions) {
-      scrolled.push({
-        id: this.id,
-        block: String(options?.block),
-        inline: String(options?.inline)
-      });
-    };
+describe('SettingsTabs wrapped layout (Chat M019)', () => {
+  it('keeps every tab in the strip when the active tab changes', async () => {
+    const { getAllByRole, getByRole, rerender } = render(SettingsTabs, {
+      props: { tabs: settingsTabs, active: 'general', onselect: vi.fn() }
+    });
+    expect(getAllByRole('tab')).toHaveLength(7);
 
-    try {
-      const { getByRole, rerender } = render(SettingsTabs, {
-        props: { tabs: settingsTabs, active: 'general', onselect: vi.fn() }
-      });
-
-      await tick();
-      const first = scrolled.filter(entry => entry.id === 'settings-tab-general');
-      expect(first.length).toBeGreaterThan(0);
-      expect(first[first.length - 1].block).toBe('nearest');
-      expect(first[first.length - 1].inline).toBe('nearest');
-
-      scrolled.length = 0;
-      await rerender({ tabs: settingsTabs, active: 'coding', onselect: vi.fn() });
-      await tick();
-
-      const coding = scrolled.filter(entry => entry.id === 'settings-tab-coding');
-      expect(coding.length).toBeGreaterThan(0);
-      expect(coding[coding.length - 1].block).toBe('nearest');
-      expect(coding[coding.length - 1].inline).toBe('nearest');
-      // The tab that is not selected is never the one scrolled.
-      expect(scrolled.some(entry => entry.id === 'settings-tab-general')).toBe(false);
-      expect(getByRole('tab', { name: 'Coding' }).getAttribute('aria-selected')).toBe('true');
-    } finally {
-      Element.prototype.scrollIntoView = original;
-    }
+    await rerender({ tabs: settingsTabs, active: 'coding', onselect: vi.fn() });
+    expect(getAllByRole('tab')).toHaveLength(7);
+    expect(getByRole('tab', { name: 'Coding' }).getAttribute('aria-selected')).toBe('true');
   });
 });

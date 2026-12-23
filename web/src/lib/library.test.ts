@@ -7,6 +7,7 @@ import {
   libraryAttachment,
   libraryKindLabel,
   libraryOriginLabel,
+  librarySourceChatState,
   libraryQuery,
   libraryRemainingSlots,
   librarySelectionOverflows,
@@ -85,6 +86,38 @@ describe('library view serialization', () => {
     expect(libraryOriginLabel('generated')).toBe('Generated');
     expect(libraryOriginLabel('uploaded')).toBe('Uploaded');
     expect(libraryAssetMeta(asset())).toContain('Spreadsheet');
+  });
+
+  it('classifies linked, deleted and direct-upload source chats', () => {
+    expect(librarySourceChatState(asset())).toBe('linked');
+    expect(librarySourceChatState(asset({
+      origin: 'uploaded',
+      source_conversation_id: null,
+      source_conversation_title: null,
+      source_message_id: null,
+      source_run_id: null
+    }))).toBe('none');
+    expect(librarySourceChatState(asset({
+      origin: 'generated',
+      source_conversation_id: null,
+      source_conversation_title: null,
+      source_message_id: null,
+      source_run_id: null
+    }))).toBe('deleted');
+    expect(librarySourceChatState(asset({
+      origin: 'uploaded',
+      source_conversation_id: null,
+      source_conversation_title: null,
+      source_message_id: 'm1',
+      source_run_id: null
+    }))).toBe('deleted');
+    expect(librarySourceChatState(asset({
+      origin: 'uploaded',
+      source_conversation_id: null,
+      source_conversation_title: null,
+      source_message_id: null,
+      source_run_id: 'r1'
+    }))).toBe('deleted');
   });
 });
 

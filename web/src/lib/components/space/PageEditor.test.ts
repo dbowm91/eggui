@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { cleanup, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import PageEditor from './PageEditor.svelte';
 import type { PageDetail } from '../../space-api';
 
@@ -44,6 +44,45 @@ describe('page editor proposal notices and preview', () => {
     expect((screen.getByRole('textbox', { name: 'Markdown editor' }) as HTMLTextAreaElement).value).toContain('# First');
     await fireEvent.click(screen.getByRole('button', { name: 'Reload current page' }));
     expect(onReload).toHaveBeenCalledOnce();
+  });
+});
+
+describe('page editor title', () => {
+  it('constrains the headingless body and keeps title editing single-line', async () => {
+    const onTitleChange = vi.fn();
+    const { container } = render(PageEditor, { props: props({ body: 'Headingless body', onTitleChange }) });
+    const bodyRoot = container.querySelector('.space-document > .page-blocks');
+    expect(bodyRoot).not.toBeNull();
+    expect(bodyRoot?.classList.contains('page-blocks')).toBe(true);
+
+    const title = screen.getByRole('textbox', { name: 'Page title' }) as HTMLTextAreaElement;
+    expect(title.tagName).toBe('TEXTAREA');
+    expect(title.rows).toBe(1);
+    expect(title.maxLength).toBe(160);
+    await fireEvent.input(title, { target: { value: 'Changed title' } });
+    expect(onTitleChange).toHaveBeenCalledWith('Changed title');
+
+    const enter = createEvent.keyDown(title, { key: 'Enter' });
+    fireEvent(title, enter);
+    expect(enter.defaultPrevented).toBe(true);
+  });
+
+  it('normalizes pasted newlines and grows to the title scroll height', async () => {
+    const onTitleChange = vi.fn();
+    render(PageEditor, { props: props({ onTitleChange }) });
+    const title = screen.getByRole('textbox', { name: 'Page title' }) as HTMLTextAreaElement;
+    title.setSelectionRange(0, title.value.length);
+    const paste = createEvent.paste(title, {
+      clipboardData: { getData: () => 'Long title\ncontinues' } as unknown as DataTransfer
+    });
+    fireEvent(title, paste);
+    expect(paste.defaultPrevented).toBe(true);
+    expect(title.value).toBe('Long title continues');
+    expect(onTitleChange).toHaveBeenLastCalledWith('Long title continues');
+
+    Object.defineProperty(title, 'scrollHeight', { configurable: true, value: 72 });
+    await fireEvent.input(title, { target: { value: 'A title that wraps on narrow screens' } });
+    expect(title.style.height).toBe('72px');
   });
 });
 

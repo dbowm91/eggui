@@ -31,6 +31,14 @@ const page: PageDetail = {
 };
 
 describe('page refresh controls', () => {
+  it('uses owner-facing copy for missing outcome and scheduled-task status', () => {
+    const { container } = render(PageRefreshControls, { props: { page, onAutoApply: vi.fn().mockResolvedValue(true) } });
+    expect(screen.getByText('Last outcome: No refresh outcome recorded.')).toBeTruthy();
+    const note = container.querySelector('.page-refresh-note');
+    expect(note?.textContent).toContain('Existing scheduled-task status is managed separately.');
+    expect(note?.textContent).not.toMatch(/page API/i);
+  });
+
   it('shows a server refusal and does not report the refresh as enqueued', async () => {
     app.selectedConnectionId = 'c-1';
     app.selectedModelId = 'm-1';

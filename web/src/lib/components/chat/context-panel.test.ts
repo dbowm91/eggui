@@ -13,6 +13,7 @@ import ContextPanel from './ContextPanel.svelte';
 import ChatWorkspace from './ChatWorkspace.svelte';
 import * as api from '../../api';
 import { app } from '../../app-state.svelte';
+import { memoryModeExplanations } from '../../memory';
 import { botsState } from '../../bots-state.svelte';
 import type { BotContextPreview, BotRecord, ConversationContext, ConversationDetail } from '../../api';
 
@@ -138,6 +139,8 @@ beforeEach(() => {
   botsState.contextPreviewLoading = {};
   botsState.contextPreviewError = {};
   app.connections = [];
+  app.folders = [];
+  app.memoryEnabled = true;
   app.contextPanel = null;
   app.selectedConversationId = '';
   app.conversationDetail = null;
@@ -152,6 +155,8 @@ afterEach(() => {
   botsState.contextPreviewLoading = {};
   botsState.contextPreviewError = {};
   app.connections = [];
+  app.folders = [];
+  app.memoryEnabled = true;
   app.contextPanel = null;
   app.selectedConversationId = '';
   app.conversationDetail = null;
@@ -418,6 +423,24 @@ describe('Bot context panel', () => {
 });
 
 describe('Effective conversation context panel', () => {
+  it('shows one project memory mode and one inheritance explanation', () => {
+    app.selectedConversationId = 'conv-b1';
+    app.conversationDetail = detail();
+    app.folders = [{
+      id: 'folder-b1', name: 'Ada', icon: 'sparkles', color: 'slate', memory_mode: 'inherit_global'
+    } as never];
+    app.contextPanel = 'details';
+    const { container } = render(ContextPanel);
+
+    const projectMemory = Array.from(container.querySelectorAll('.context-memory-policy'))
+      .find(node => node.querySelector('h3')?.textContent?.trim() === 'Project memory') as HTMLElement;
+    expect(projectMemory).toBeTruthy();
+    expect(within(projectMemory).getAllByText('Mode', { exact: true })).toHaveLength(1);
+    expect(within(projectMemory).queryByText('Inheritance', { exact: true })).toBeNull();
+    expect(within(projectMemory).getAllByText(memoryModeExplanations.inherit_global, { exact: true }))
+      .toHaveLength(1);
+  });
+
   it('uses server bytes and shows the summary, archive, background, and dream diagnostics', async () => {
     const measured: ConversationContext = {
       conversation_id: 'conv-b1', branch_id: 'branch-1', measure: 'assembled', source: 'last_run',
@@ -445,6 +468,11 @@ describe('Effective conversation context panel', () => {
 
     const { container } = render(ContextPanel);
     expect(container.textContent).toContain('assembled · 11k / 25k tokens');
+    const effectiveRow = container.querySelector('.context-effective-row') as HTMLElement;
+    expect(effectiveRow).not.toBeNull();
+    expect(effectiveRow.querySelector('dt')?.textContent).toBe('Effective context');
+    expect(effectiveRow.querySelector('dd')?.textContent?.replace(/\s+/g, ' ').trim())
+      .toBe('assembled · 11k / 25k tokens');
     expect(container.textContent).toContain('Summary v3 · through msg-12');
     expect(container.textContent).toContain('12 earlier turns summarized');
     expect(container.textContent).toContain('4 background messages');

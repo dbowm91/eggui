@@ -78,6 +78,15 @@ export function libraryOriginLabel(origin: LibraryOrigin): string {
   return origin === 'generated' ? 'Generated' : 'Uploaded';
 }
 
+export type LibrarySourceChatState = 'linked' | 'deleted' | 'none';
+
+/** Whether a Library asset still has a source chat to open. */
+export function librarySourceChatState(asset: LibraryAsset): LibrarySourceChatState {
+  if (asset.source_conversation_id) return 'linked';
+  if (asset.origin === 'generated' || asset.source_message_id || asset.source_run_id) return 'deleted';
+  return 'none';
+}
+
 export function libraryAssetMeta(asset: LibraryAsset): string {
   return `${libraryKindLabel(asset.kind)} · ${formatBytes(asset.bytes)}`;
 }

@@ -422,20 +422,10 @@
             <h3>Project memory</h3>
             <dl class="context-details">
               <div><dt>Mode</dt><dd>{memoryModeLabels[projectFolder.memory_mode]}</dd></div>
-              {#if projectFolder.memory_mode === 'inherit_global'}
-                <div>
-                  <dt>Inheritance</dt>
-                  <dd><span class="badge badge--accent">Inherited global</span></dd>
-                </div>
-              {/if}
+
             </dl>
             <p class="hint">{memoryModeExplanations[projectFolder.memory_mode]}</p>
-            {#if projectFolder.memory_mode === 'inherit_global'}
-              <p class="hint">
-                Project memory and the project summary are used first; eligible global memory may follow. Global
-                memory is never written from a project chat.
-              </p>
-            {/if}
+
             {#if !app.memoryEnabled}
               <p class="hint">Global memory is paused in Settings. Project memory in this project is unaffected.</p>
             {/if}
@@ -453,7 +443,10 @@
           <div><dt>Connection</dt><dd>{app.selectedConnection?.name ?? 'Not selected'}</dd></div>
           <div><dt>Messages</dt><dd>{app.conversationDetail?.messages.length ?? 0}</dd></div>
           {#if app.contextKnown}
-            <div><dt>Effective context</dt><dd>{app.contextMeasure} · {formatTokens(app.contextTokens)} / {formatTokens(app.contextTokenLimit)} tokens</dd></div>
+            <div class="context-effective-row">
+              <dt>Effective context</dt>
+              <dd>{app.contextMeasure} · {formatTokens(app.contextTokens)} / {formatTokens(app.contextTokenLimit)} tokens</dd>
+            </div>
           {/if}
           <div>
             <dt>Memory</dt>
@@ -526,6 +519,20 @@
     margin: 0;
     font-size: var(--fs-md);
     font-weight: 650;
+  }
+
+  .context-effective-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: start;
+  }
+
+  .context-effective-row dt,
+  .context-effective-row dd {
+    width: 100%;
+    max-width: 100%;
+    overflow-wrap: normal;
+    word-break: normal;
   }
 
   .bot-context-size {

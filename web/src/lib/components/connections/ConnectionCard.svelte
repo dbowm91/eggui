@@ -24,8 +24,8 @@
       <p class="connection-endpoint">{connection.base_url}</p>
     </div>
     <div class="connection-badges">
-      <span class="badge" class:badge--success={connection.authentication_configured} class:badge--danger={!connection.authentication_configured}>
-        {connection.authentication_configured ? 'Key set' : 'No key'}
+      <span class="badge" class:badge--success={connection.authentication_configured}>
+        {connection.authentication_configured ? 'Key set' : 'Keyless'}
       </span>
       {#if connection.send_opencode_session}<span class="badge badge--accent">OpenCode session</span>{/if}
     </div>

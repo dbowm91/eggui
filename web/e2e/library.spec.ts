@@ -212,13 +212,15 @@ test('a sent file is saved once, reuses without upload, and survives chat deleti
   await expect(page.getByText('Response complete.')).toBeVisible({ timeout: 20_000 });
   await expect(page.locator('.message--user .attachment-link')).toHaveCount(1);
 
-  // Deleting the source chat keeps the asset; the source link is cleared.
+  // Deleting the source chat keeps the asset; provenance ids clear, so the
+  // uploaded file reads as not coming from a chat (owner decision, M030).
   expect((await request.delete(`/api/v1/conversations/${sourceConversation}`, { headers })).status()).toBe(204);
   await openLibrary(page);
   await searchLibrary(page, `lifecycle-rows-${run}.csv`);
   await expect(page.locator('.library-card')).toHaveCount(1);
   await page.locator('.library-card-open').first().click();
-  await expect(page.locator('.library-detail')).toContainText('Source chat deleted');
+  await expect(page.locator('.library-detail')).toContainText('Not from a chat');
+  await expect(page.locator('.library-detail')).not.toContainText('Source chat deleted');
   await page.waitForTimeout(250);
   await page.screenshot({ path: resolve(evidence, '06-source-deleted-desktop.png'), animations: 'disabled' });
   await page.keyboard.press('Escape');
