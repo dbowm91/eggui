@@ -144,7 +144,7 @@
     <input type="checkbox" checked={page.auto_apply} disabled={autoApplyBusy || autoApplySaving} onchange={toggleAutoApply} />
     <span><strong>Auto-apply</strong> · {page.auto_apply ? 'On' : 'Off'}<small>Only bounded changes are auto-applied. Large changes and heading removals stay pending for review.</small></span>
   </label>
-  <p class="page-refresh-note">Scheduled refresh depends on the global refresh switch. A server refusal is shown above; this control never reports a refused task as scheduled. Existing schedule status is not included in the page API.</p>
+  <p class="page-refresh-note">Scheduled refresh depends on the global refresh switch. A server refusal is shown above; this control never reports a refused task as scheduled. Existing scheduled-task status is managed separately.</p>
   {#if !app.spaceRefreshEnabled}
     <p class="page-refresh-switch-off">Scheduled refresh is off globally. Enable 'Allow scheduled page refresh' in Settings to let a scheduled refresh run; 'Refresh now' works either way.</p>
   {/if}

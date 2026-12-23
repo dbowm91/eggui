@@ -60,6 +60,18 @@ describe('DocumentViewer and attachment actions', () => {
     expect(docx.getByRole('link', { name: 'Download report.docx' })).toBeTruthy();
   });
 
+  it('removes the dead Read aloud action but keeps Save as page', () => {
+    const assistant = {
+      ...message('response.txt', 'text/plain'),
+      role: 'assistant',
+      content_json: JSON.stringify([{ type: 'text', text: 'A response.' }])
+    } as Message;
+    const view = render(MessageItem, { props: { message: assistant } });
+
+    expect(view.queryByRole('button', { name: /read aloud/i })).toBeNull();
+    expect(view.getByRole('button', { name: 'Save as page' })).toBeTruthy();
+  });
+
   it('opens a PDF at the citation page in the native frame', async () => {
     vi.spyOn(api, 'attachmentMeta').mockResolvedValue(attachmentMeta());
     render(DocumentViewer);

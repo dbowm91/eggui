@@ -15,7 +15,8 @@ vi.mock('./api', async importOriginal => {
     saveDraft: vi.fn(),
     clearDraft: vi.fn(),
     createConversation: vi.fn(),
-    startRun: vi.fn()
+    startRun: vi.fn(),
+    selectBranch: vi.fn()
   };
 });
 
@@ -23,7 +24,7 @@ import * as api from './api';
 import { app } from './app-state.svelte';
 import { router } from './router.svelte';
 import { confirmDialog } from './confirm.svelte';
-import type { Conversation, ConversationDetail, Run } from './api';
+import type { Connection, Conversation, ConversationDetail, Model, Run } from './api';
 
 const detail = (id: string): ConversationDetail => ({
   conversation: {
@@ -60,13 +61,13 @@ const created = (id: string): Conversation => ({
   page_id: null
 } as unknown as Conversation);
 
-const run = (conversationId: string): Run => ({
+const run = (conversationId: string, connectionId = 'conn', modelId = 'model'): Run => ({
   id: 'run-1',
   conversation_id: conversationId,
   branch_id: 'b1',
   parent_message_id: 'm-user',
-  model_connection_id: 'conn',
-  model_id: 'model',
+  model_connection_id: connectionId,
+  model_id: modelId,
   status: 'completed',
   last_sequence: 1,
   partial_text: '',
@@ -74,6 +75,15 @@ const run = (conversationId: string): Run => ({
   created_at_ms: 1,
   updated_at_ms: 2
 } as unknown as Run);
+
+const connection = (id: string): Connection => ({
+  id,
+  name: id,
+  base_url: 'http://127.0.0.1:11434/v1',
+  models_url: null,
+  authentication_configured: true,
+  send_opencode_session: false
+});
 
 beforeEach(() => {
   vi.mocked(api.conversations).mockResolvedValue([]);
@@ -88,6 +98,7 @@ beforeEach(() => {
   vi.mocked(api.clearDraft).mockResolvedValue(undefined);
   vi.mocked(api.createConversation).mockImplementation(async () => created('c-new'));
   vi.mocked(api.startRun).mockImplementation(async id => run(id));
+  vi.mocked(api.selectBranch).mockResolvedValue(undefined);
 
   app.selectedConversationId = '';
   app.conversationDetail = null;
@@ -95,6 +106,8 @@ beforeEach(() => {
   app.pendingAttachments = [];
   app.activeRun = null;
   app.effectiveContext = null;
+  app.defaultModel = '';
+  app.connections = [];
   app.selectedConnectionId = 'conn';
   app.selectedModelId = 'model';
   app.online = true;
@@ -109,11 +122,14 @@ afterEach(() => {
   app.pendingAttachments = [];
   app.activeRun = null;
   app.effectiveContext = null;
+  app.defaultModel = '';
+  app.connections = [];
   app.selectedConnectionId = '';
   app.selectedModelId = '';
   app.online = false;
   app.draftFolderId = null;
   localStorage.clear();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -166,6 +182,72 @@ describe('Chat M021 — the first message follows the route', () => {
     // route straight after navigating must see the route it asked for.
     router.navigate('/chat/c-routed');
     expect(router.route).toEqual({ name: 'chat', conversationId: 'c-routed' });
+  });
+});
+
+describe('default model and project-memory navigation', () => {
+  it('updates the open chat and persists a chosen default model', () => {
+    const provider = connection('conn-default');
+    app.connections = [provider];
+    app.selectedConversationId = 'c-open';
+    app.conversationDetail = detail('c-open');
+    app.selectedConnectionId = 'conn-old';
+    app.selectedModelId = 'old-model';
+
+    app.chooseDefault(provider, { id: 'model-next' } as Model);
+
+    expect(app.selectedConnectionId).toBe('conn-default');
+    expect(app.selectedModelId).toBe('model-next');
+    expect(app.defaultModel).toBe('conn-default:model-next');
+    expect(localStorage.getItem('eggui.defaultModel')).toBe('conn-default:model-next');
+  });
+
+  it('uses the saved default for a conversation with no run model', async () => {
+    app.connections = [connection('conn-default')];
+    app.defaultModel = 'conn-default:default-model';
+    app.selectedConnectionId = 'conn-old';
+    app.selectedModelId = 'old-model';
+    vi.mocked(api.latestRun).mockResolvedValueOnce(null);
+
+    await app.selectConversation('c-no-run');
+
+    expect(app.selectedConnectionId).toBe('conn-default');
+    expect(app.selectedModelId).toBe('default-model');
+  });
+
+  it('restores a conversation run model instead of replacing it with the default', async () => {
+    app.connections = [connection('conn-default'), connection('conn-run')];
+    app.defaultModel = 'conn-default:default-model';
+    vi.mocked(api.latestRun).mockResolvedValueOnce(run('c-run', 'conn-run', 'run-model'));
+
+    await app.selectConversation('c-run');
+
+    expect(app.selectedConnectionId).toBe('conn-run');
+    expect(app.selectedModelId).toBe('run-model');
+  });
+
+  it('restores the selected branch run model', async () => {
+    app.connections = [connection('conn-default'), connection('conn-run')];
+    app.defaultModel = 'conn-default:default-model';
+    app.selectedConversationId = 'c-branch';
+    app.conversationDetail = detail('c-branch');
+    vi.mocked(api.latestRun).mockResolvedValueOnce(run('c-branch', 'conn-run', 'branch-model'));
+
+    await app.activateBranch('branch-2');
+
+    expect(api.selectBranch).toHaveBeenCalledWith('c-branch', 'branch-2');
+    expect(app.selectedConnectionId).toBe('conn-run');
+    expect(app.selectedModelId).toBe('branch-model');
+  });
+
+  it('navigates project memory settings to the memory tab', async () => {
+    const navigate = vi.spyOn(router, 'navigate');
+    vi.stubGlobal('requestAnimationFrame', vi.fn());
+
+    await app.openMemorySettings('folder-1');
+
+    expect(navigate).toHaveBeenCalledWith('/settings/memory');
+    expect(requestAnimationFrame).toHaveBeenCalledTimes(1);
   });
 });
 

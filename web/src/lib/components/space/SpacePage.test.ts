@@ -6,6 +6,11 @@ vi.mock('../../space-api', async importOriginal => {
   return { ...actual, createPageChat: vi.fn(), getPage: vi.fn(), listPageChats: vi.fn(), listPageProposals: vi.fn(), listPageRevisions: vi.fn(), listPageSources: vi.fn(), listPages: vi.fn() };
 });
 
+vi.mock('../../confirm.svelte', () => ({
+  confirmDialog: { ask: vi.fn() }
+}));
+
+import { confirmDialog } from '../../confirm.svelte';
 import * as api from '../../space-api';
 import { router } from '../../router.svelte';
 import { libraryState } from '../../library-state.svelte';
@@ -26,11 +31,18 @@ async function openDetails(): Promise<void> {
   expect(document.querySelector('.space-details')).not.toBeNull();
 }
 
+async function clickPageMenuItem(name: string): Promise<void> {
+  await fireEvent.click(screen.getByRole('button', { name: 'More page actions' }));
+  await fireEvent.click(await screen.findByRole('menuitem', { name }));
+}
+
 beforeEach(() => {
   spaceState.pages = [page];
   spaceState.current = { ...page };
   spaceState.draftTitle = page.title;
   spaceState.draftBody = page.body_md;
+  spaceState.revisions = [];
+  spaceState.loadingRevisions = false;
   spaceState.pageChats = [];
   spaceState.sources = [];
   spaceState.proposals = [];
@@ -54,6 +66,7 @@ beforeEach(() => {
   vi.mocked(api.listPageRevisions).mockReset().mockResolvedValue([]);
   vi.mocked(api.listPageSources).mockReset().mockResolvedValue([]);
   vi.mocked(api.listPages).mockReset().mockResolvedValue([page]);
+  vi.mocked(confirmDialog.ask).mockReset().mockResolvedValue(false);
   vi.spyOn(router, 'navigate').mockImplementation(() => {});
 });
 
@@ -72,6 +85,43 @@ afterEach(() => {
   spaceState.draftBody = '';
   spaceState.error = '';
   spaceState.conflict = null;
+});
+
+describe('Space page menu actions', () => {
+  it('opens Details before loading revisions from More', async () => {
+    render(SpacePage, { props: { view: 'pages', pageId: page.id, assetId: null } });
+    await clickPageMenuItem('Revisions');
+
+    await waitFor(() => expect(document.querySelector('.space-details')).not.toBeNull());
+    expect(api.listPageRevisions).toHaveBeenCalledWith(page.id, 50);
+  });
+
+  it('does not archive or navigate when the shared dialog is cancelled', async () => {
+    vi.mocked(confirmDialog.ask).mockResolvedValue(false);
+    const archive = vi.spyOn(spaceState, 'archive');
+    render(SpacePage, { props: { view: 'pages', pageId: page.id, assetId: null } });
+    await clickPageMenuItem('Archive');
+
+    expect(confirmDialog.ask).toHaveBeenCalledWith({
+      title: 'Archive page?',
+      message: 'Archive this page and all of its subpages?',
+      confirmLabel: 'Archive page',
+      danger: true
+    });
+    expect(archive).not.toHaveBeenCalled();
+    expect(router.navigate).not.toHaveBeenCalled();
+  });
+
+  it('archives and navigates after the shared dialog is confirmed', async () => {
+    vi.mocked(confirmDialog.ask).mockResolvedValue(true);
+    vi.spyOn(spaceState, 'ensureCurrent').mockResolvedValue({ ...page });
+    const archive = vi.spyOn(spaceState, 'archive').mockResolvedValue(true);
+    render(SpacePage, { props: { view: 'pages', pageId: page.id, assetId: null } });
+    await clickPageMenuItem('Archive');
+
+    await waitFor(() => expect(archive).toHaveBeenCalledWith(page.id));
+    expect(router.navigate).toHaveBeenCalledWith('/space/pages');
+  });
 });
 
 describe('Space page chats', () => {

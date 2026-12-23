@@ -1213,8 +1213,6 @@ body.sidebar-resizing::after {
   color: var(--muted);
   font-size: var(--fs-md);
   font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
 }
 
 .sidebar-label button {
@@ -5030,6 +5028,16 @@ textarea.widget-input {
   border-bottom: 1px solid var(--border);
   background: var(--surface);
   white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+  .settings-tabs {
+    flex-wrap: wrap;
+    gap: 4px 6px;
+    overflow-x: visible;
+    padding: 4px 6px 0;
+    white-space: normal;
+  }
 }
 
 .settings-tabs [role='tab'] {

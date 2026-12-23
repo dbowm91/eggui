@@ -8,6 +8,7 @@
   import { spaceState, pageAttachmentUrl } from '../../space-state.svelte';
   import { createPageChat, listPageChats, refreshOutcomeLabel, type PageSummary } from '../../space-api';
   import { app } from '../../app-state.svelte';
+  import { confirmDialog } from '../../confirm.svelte';
   import type { PageAssetReference } from './page-insert-content';
   import LibraryPage from '../library/LibraryPage.svelte';
   import Button from '../ui/Button.svelte';
@@ -211,7 +212,7 @@
       // On a phone the tree is not on the page, so the focus belongs
       // to the page itself: its title, or the control that opens the page
       // list when no page is open.
-      const title = document.querySelector<HTMLInputElement>('#space-page-title');
+      const title = document.querySelector<HTMLTextAreaElement>('#space-page-title');
       if (title) {
         title.focus();
         return;
@@ -273,7 +274,12 @@
     // The page in the URL is the one the owner is looking at.
     const id = pageId;
     if (!id) return;
-    if (!window.confirm('Archive this page and all of its subpages?')) return;
+    if (!(await confirmDialog.ask({
+      title: 'Archive page?',
+      message: 'Archive this page and all of its subpages?',
+      confirmLabel: 'Archive page',
+      danger: true
+    }))) return;
     const head = await spaceState.ensureCurrent(id);
     if (!head) return;
     const parentId = head.parent_id;
@@ -282,6 +288,12 @@
       await tick();
       focusTreeItem(parentId);
     }
+  }
+
+  async function openRevisions() {
+    detailsOpen = true;
+    await tick();
+    await spaceState.loadRevisions();
   }
 
   async function openFilePicker() {
@@ -434,8 +446,8 @@
   }
 
   function onRename() {
-    document.querySelector<HTMLInputElement>('#space-page-title')?.focus();
-    document.querySelector<HTMLInputElement>('#space-page-title')?.select();
+    document.querySelector<HTMLTextAreaElement>('#space-page-title')?.focus();
+    document.querySelector<HTMLTextAreaElement>('#space-page-title')?.select();
   }
 </script>
 
@@ -491,7 +503,7 @@
                   <DropdownMenu.Item class="menu-item" onclick={() => void createPage(spaceState.current?.id ?? null)}>New subpage</DropdownMenu.Item>
                   <DropdownMenu.Item class="menu-item" onclick={onRename}>Rename</DropdownMenu.Item>
                   <DropdownMenu.Item class="menu-item" onclick={() => (moveOpen = !moveOpen)}>Move</DropdownMenu.Item>
-                  <DropdownMenu.Item class="menu-item" onclick={() => void spaceState.loadRevisions()}>Revisions</DropdownMenu.Item>
+                  <DropdownMenu.Item class="menu-item" onclick={() => void openRevisions()}>Revisions</DropdownMenu.Item>
                   <DropdownMenu.Item class="menu-item" onclick={() => void openFilePicker()}>Insert file</DropdownMenu.Item>
                   <DropdownMenu.Item class="menu-item" onclick={() => void exportPage()}>Export</DropdownMenu.Item>
                   <DropdownMenu.Item class="menu-item space-page-menu-danger" onclick={() => void archiveCurrent()}>Archive</DropdownMenu.Item>

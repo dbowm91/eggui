@@ -1,0 +1,808 @@
+{
+  "sidebarLabels": {
+    "empty": {
+      "text": "Projects",
+      "textTransform": "none",
+      "letterSpacing": "normal",
+      "fontWeight": "700",
+      "fontSize": "12px"
+    },
+    "populated": {
+      "text": "Projects",
+      "textTransform": "none",
+      "letterSpacing": "normal",
+      "fontWeight": "700",
+      "fontSize": "12px"
+    },
+    "mobile": {
+      "text": "Projects",
+      "textTransform": "none",
+      "letterSpacing": "normal",
+      "fontWeight": "700",
+      "fontSize": "12px"
+    }
+  },
+  "settingsTabs390": {
+    "flexWrap": "wrap",
+    "overflowX": "visible",
+    "whiteSpace": "normal",
+    "scrollWidth": 358,
+    "clientWidth": 358,
+    "box": {
+      "left": 16,
+      "right": 374,
+      "top": 195.015625,
+      "bottom": 328.015625
+    },
+    "tabs": [
+      {
+        "label": "General",
+        "left": 22,
+        "right": 93.890625,
+        "top": 199.015625,
+        "bottom": 239.015625
+      },
+      {
+        "label": "Search & research",
+        "left": 99.890625,
+        "right": 236.640625,
+        "top": 199.015625,
+        "bottom": 239.015625
+      },
+      {
+        "label": "Tools & extensions",
+        "left": 22,
+        "right": 161.046875,
+        "top": 243.015625,
+        "bottom": 283.015625
+      },
+      {
+        "label": "Memory",
+        "left": 167.046875,
+        "right": 241.96875,
+        "top": 243.015625,
+        "bottom": 283.015625
+      },
+      {
+        "label": "Bots",
+        "left": 247.96875,
+        "right": 299.265625,
+        "top": 243.015625,
+        "bottom": 283.015625
+      },
+      {
+        "label": "Coding",
+        "left": 22,
+        "right": 90.0625,
+        "top": 287.015625,
+        "bottom": 327.015625
+      },
+      {
+        "label": "Data & schedule",
+        "left": 96.0625,
+        "right": 219.984375,
+        "top": 287.015625,
+        "bottom": 327.015625
+      }
+    ]
+  },
+  "adminUsers390": {
+    "tabs": {
+      "flexWrap": "wrap",
+      "overflowX": "visible",
+      "tabs": [
+        {
+          "label": "Users",
+          "left": 22,
+          "right": 81.875,
+          "top": 195.015625
+        },
+        {
+          "label": "Roles",
+          "left": 87.875,
+          "right": 145.4375,
+          "top": 195.015625
+        },
+        {
+          "label": "Sessions",
+          "left": 151.4375,
+          "right": 230.578125,
+          "top": 195.015625
+        },
+        {
+          "label": "Audit",
+          "left": 236.578125,
+          "right": 292.609375,
+          "top": 195.015625
+        },
+        {
+          "label": "Server",
+          "left": 298.609375,
+          "right": 363.15625,
+          "top": 195.015625
+        },
+        {
+          "label": "Providers",
+          "left": 22,
+          "right": 104.28125,
+          "top": 239.015625
+        }
+      ]
+    },
+    "table": {
+      "overflowX": "auto",
+      "scrollWidth": 863,
+      "clientWidth": 356,
+      "scrollLeft": 0,
+      "scrollLeftAfter": 80
+    }
+  },
+  "capabilities": {
+    "collapsedRows": 6,
+    "expandedRows": 70,
+    "matchedRow": "settings-row-attachment-capability-e2cf8ead-8810-4de3-b27f-237a0ad8f3f1:page-refresh-model"
+  },
+  "codingLimits1440": {
+    "alignItems": "flex-start",
+    "submitAlignSelf": "flex-end",
+    "submit": {
+      "top": 783.515625,
+      "bottom": 827.515625,
+      "left": 1183.875,
+      "right": 1370,
+      "width": 186.125,
+      "height": 44
+    },
+    "container": {
+      "top": 545.515625,
+      "bottom": 827.515625,
+      "left": 344,
+      "right": 1370,
+      "width": 1026,
+      "height": 282
+    },
+    "fields": [
+      {
+        "label": "Workspace lifetime (days)",
+        "field": {
+          "top": 545.515625,
+          "bottom": 662.015625,
+          "left": 344,
+          "right": 541.1875,
+          "width": 197.1875,
+          "height": 116.5
+        },
+        "input": {
+          "top": 572.015625,
+          "bottom": 616.015625,
+          "left": 344,
+          "right": 541.1875,
+          "width": 197.1875,
+          "height": 44
+        },
+        "inputClass": "input"
+      },
+      {
+        "label": "Maximum workspaces",
+        "field": {
+          "top": 545.515625,
+          "bottom": 662.015625,
+          "left": 551.1875,
+          "right": 748.390625,
+          "width": 197.203125,
+          "height": 116.5
+        },
+        "input": {
+          "top": 572.015625,
+          "bottom": 616.015625,
+          "left": 551.1875,
+          "right": 748.390625,
+          "width": 197.203125,
+          "height": 44
+        },
+        "inputClass": "input"
+      },
+      {
+        "label": "Maximum running VMs",
+        "field": {
+          "top": 545.515625,
+          "bottom": 701.015625,
+          "left": 758.390625,
+          "right": 955.59375,
+          "width": 197.203125,
+          "height": 155.5
+        },
+        "input": {
+          "top": 572.015625,
+          "bottom": 616.015625,
+          "left": 758.390625,
+          "right": 955.59375,
+          "width": 197.203125,
+          "height": 44
+        },
+        "inputClass": "input"
+      },
+      {
+        "label": "Idle stop (minutes)",
+        "field": {
+          "top": 545.515625,
+          "bottom": 681.515625,
+          "left": 965.59375,
+          "right": 1162.796875,
+          "width": 197.203125,
+          "height": 136
+        },
+        "input": {
+          "top": 572.015625,
+          "bottom": 616.015625,
+          "left": 965.59375,
+          "right": 1162.796875,
+          "width": 197.203125,
+          "height": 44
+        },
+        "inputClass": "input"
+      },
+      {
+        "label": "CPUs per workspace",
+        "field": {
+          "top": 545.515625,
+          "bottom": 662.015625,
+          "left": 1172.796875,
+          "right": 1370,
+          "width": 197.203125,
+          "height": 116.5
+        },
+        "input": {
+          "top": 572.015625,
+          "bottom": 616.015625,
+          "left": 1172.796875,
+          "right": 1370,
+          "width": 197.203125,
+          "height": 44
+        },
+        "inputClass": "input"
+      },
+      {
+        "label": "Memory (MiB)",
+        "field": {
+          "top": 711.015625,
+          "bottom": 808.015625,
+          "left": 344,
+          "right": 753.9375,
+          "width": 409.9375,
+          "height": 97
+        },
+        "input": {
+          "top": 737.515625,
+          "bottom": 781.515625,
+          "left": 344,
+          "right": 753.9375,
+          "width": 409.9375,
+          "height": 44
+        },
+        "inputClass": "input"
+      },
+      {
+        "label": "Home image (MiB)",
+        "field": {
+          "top": 711.015625,
+          "bottom": 827.515625,
+          "left": 763.9375,
+          "right": 1173.875,
+          "width": 409.9375,
+          "height": 116.5
+        },
+        "input": {
+          "top": 737.515625,
+          "bottom": 781.515625,
+          "left": 763.9375,
+          "right": 1173.875,
+          "width": 409.9375,
+          "height": 44
+        },
+        "inputClass": "input"
+      }
+    ],
+    "documentOverflow": false
+  },
+  "codingLimits390": {
+    "alignItems": "flex-start",
+    "submitAlignSelf": "flex-end",
+    "submit": {
+      "top": 848.21875,
+      "bottom": 892.21875,
+      "left": 33,
+      "right": 208.25,
+      "width": 175.25,
+      "height": 44
+    },
+    "container": {
+      "top": 48.21875,
+      "bottom": 892.21875,
+      "left": 33,
+      "right": 357,
+      "width": 324,
+      "height": 844
+    },
+    "fields": [
+      {
+        "label": "Workspace lifetime (days)",
+        "field": {
+          "top": 48.21875,
+          "bottom": 160.21875,
+          "left": 33,
+          "right": 357,
+          "width": 324,
+          "height": 112
+        },
+        "input": {
+          "top": 73.21875,
+          "bottom": 117.21875,
+          "left": 33,
+          "right": 357,
+          "width": 324,
+          "height": 44
+        },
+        "inputClass": "input"
+      },
+      {
+        "label": "Maximum workspaces",
+        "field": {
+          "top": 170.21875,
+          "bottom": 264.21875,
+          "left": 33,
+          "right": 357,
+          "width": 324,
+          "height": 94
+        },
+        "input": {
+          "top": 195.21875,
+          "bottom": 239.21875,
+          "left": 33,
+          "right": 357,
+          "width": 324,
+          "height": 44
+        },
+        "inputClass": "input"
+      },
+      {
+        "label": "Maximum running VMs",
+        "field": {
+          "top": 274.21875,
+          "bottom": 386.21875,
+          "left": 33,
+          "right": 357,
+          "width": 324,
+          "height": 112
+        },
+        "input": {
+          "top": 299.21875,
+          "bottom": 343.21875,
+          "left": 33,
+          "right": 357,
+          "width": 324,
+          "height": 44
+        },
+        "inputClass": "input"
+      },
+      {
+        "label": "Idle stop (minutes)",
+        "field": {
+          "top": 396.21875,
+          "bottom": 508.21875,
+          "left": 33,
+          "right": 357,
+          "width": 324,
+          "height": 112
+        },
+        "input": {
+          "top": 421.21875,
+          "bottom": 465.21875,
+          "left": 33,
+          "right": 357,
+          "width": 324,
+          "height": 44
+        },
+        "inputClass": "input"
+      },
+      {
+        "label": "CPUs per workspace",
+        "field": {
+          "top": 518.21875,
+          "bottom": 612.21875,
+          "left": 33,
+          "right": 357,
+          "width": 324,
+          "height": 94
+        },
+        "input": {
+          "top": 543.21875,
+          "bottom": 587.21875,
+          "left": 33,
+          "right": 357,
+          "width": 324,
+          "height": 44
+        },
+        "inputClass": "input"
+      },
+      {
+        "label": "Memory (MiB)",
+        "field": {
+          "top": 622.21875,
+          "bottom": 716.21875,
+          "left": 33,
+          "right": 357,
+          "width": 324,
+          "height": 94
+        },
+        "input": {
+          "top": 647.21875,
+          "bottom": 691.21875,
+          "left": 33,
+          "right": 357,
+          "width": 324,
+          "height": 44
+        },
+        "inputClass": "input"
+      },
+      {
+        "label": "Home image (MiB)",
+        "field": {
+          "top": 726.21875,
+          "bottom": 838.21875,
+          "left": 33,
+          "right": 357,
+          "width": 324,
+          "height": 112
+        },
+        "input": {
+          "top": 751.21875,
+          "bottom": 795.21875,
+          "left": 33,
+          "right": 357,
+          "width": 324,
+          "height": 44
+        },
+        "inputClass": "input"
+      }
+    ],
+    "documentOverflow": false
+  },
+  "scheduledEditor390": {
+    "selectFields": [
+      {
+        "className": "select",
+        "hasManualChevron": false,
+        "borderTopWidth": "1px",
+        "borderRadius": "9px",
+        "height": 43.56451416015625
+      },
+      {
+        "className": "select",
+        "hasManualChevron": false,
+        "borderTopWidth": "1px",
+        "borderRadius": "9px",
+        "height": 43.564453125
+      },
+      {
+        "className": "select",
+        "hasManualChevron": false,
+        "borderTopWidth": "1px",
+        "borderRadius": "9px",
+        "height": 43.564453125
+      },
+      {
+        "className": "select",
+        "hasManualChevron": false,
+        "borderTopWidth": "1px",
+        "borderRadius": "9px",
+        "height": 43.5645751953125
+      },
+      {
+        "className": "select",
+        "hasManualChevron": false,
+        "borderTopWidth": "1px",
+        "borderRadius": "9px",
+        "height": 43.564453125
+      }
+    ],
+    "all": [
+      {
+        "tag": "input",
+        "className": "input",
+        "styled": true
+      },
+      {
+        "tag": "textarea",
+        "className": "textarea",
+        "styled": true
+      },
+      {
+        "tag": "select",
+        "className": "select",
+        "styled": true
+      },
+      {
+        "tag": "input",
+        "className": "input",
+        "styled": true
+      },
+      {
+        "tag": "select",
+        "className": "select",
+        "styled": true
+      },
+      {
+        "tag": "input",
+        "className": "input",
+        "styled": true
+      },
+      {
+        "tag": "select",
+        "className": "select",
+        "styled": true
+      },
+      {
+        "tag": "select",
+        "className": "select",
+        "styled": true
+      },
+      {
+        "tag": "select",
+        "className": "select",
+        "styled": true
+      }
+    ],
+    "fields": [
+      {
+        "left": 40.544036865234375,
+        "right": 349.45599365234375,
+        "top": 176.9727783203125,
+        "bottom": 245.2898406982422
+      },
+      {
+        "left": 40.544036865234375,
+        "right": 349.45599365234375,
+        "top": 259.1512756347656,
+        "bottom": 472.14703369140625
+      },
+      {
+        "left": 55.395572662353516,
+        "right": 334.604434967041,
+        "top": 515.7115478515625,
+        "bottom": 584.0286254882812
+      },
+      {
+        "left": 55.395572662353516,
+        "right": 334.604434967041,
+        "top": 595.9098510742188,
+        "bottom": 664.2269287109375
+      },
+      {
+        "left": 55.395572662353516,
+        "right": 334.604434967041,
+        "top": 676.108154296875,
+        "bottom": 744.4251708984375
+      },
+      {
+        "left": 55.395572662353516,
+        "right": 334.604434967041,
+        "top": 756.306396484375,
+        "bottom": 824.62353515625
+      },
+      {
+        "left": 55.395572662353516,
+        "right": 334.604434967041,
+        "top": 881.059326171875,
+        "bottom": 949.3763427734375
+      },
+      {
+        "left": 55.395572662353516,
+        "right": 334.604434967041,
+        "top": 961.257568359375,
+        "bottom": 1029.57470703125
+      },
+      {
+        "left": 55.395572662353516,
+        "right": 334.604434967041,
+        "top": 1128.08984375,
+        "bottom": 1196.4068603515625
+      }
+    ],
+    "editor": {
+      "left": 17.771682739257812,
+      "right": 372.2283477783203,
+      "top": 101.72500610351562,
+      "bottom": 759.8182678222656
+    },
+    "body": {
+      "scrollWidth": 356,
+      "clientWidth": 356,
+      "scrollHeight": 1176,
+      "clientHeight": 608
+    },
+    "footer": {
+      "left": 40.544036865234375,
+      "right": 349.45599365234375,
+      "top": 1223.1396484375,
+      "bottom": 1301.3577880859375,
+      "text": "Cancel Create task"
+    }
+  },
+  "pageDiscourseDesktop": {
+    "titleTag": "TEXTAREA",
+    "titleLeft": 641,
+    "titleRight": 1313,
+    "titleWidth": 672,
+    "bodyLeft": 641,
+    "bodyRight": 1313,
+    "bodyWidth": 672,
+    "docWidth": 898.8125,
+    "docOverflowX": false,
+    "value": "M030 LongWordWithoutSpacesLongWordWithoutSpacesLongWordWithoutSpacesLongWordWithoutSpacesLongWordWithoutSpacesLongWordWithoutSpacesLongWordWithoutSpaces"
+  },
+  "pageDesktop390": {
+    "titleBox": {
+      "left": 51.1875,
+      "right": 366,
+      "top": 182.359375,
+      "bottom": 361.359375,
+      "width": 314.8125,
+      "height": 179
+    },
+    "bodyBox": {
+      "left": 51.1875,
+      "right": 366,
+      "top": 362.953125,
+      "bottom": 407.140625,
+      "width": 314.8125,
+      "height": 44.1875
+    },
+    "titleValue": "M030 LongWordWithoutSpacesLongWordWithoutSpacesLongWordWithoutSpacesLongWordWithoutSpacesLongWordWithoutSpacesLongWordWithoutSpacesLongWordWithoutSpaces",
+    "titleLineHeight": 25.3,
+    "titleClientHeight": 178,
+    "titleScrollHeight": 179,
+    "titleOverflowWrap": "anywhere",
+    "titleRows": 1,
+    "headDisplay": "grid",
+    "headColumns": "358px",
+    "formatBox": {
+      "left": 16,
+      "right": 374,
+      "top": 101.984375,
+      "bottom": 131.984375,
+      "width": 358,
+      "height": 30
+    },
+    "formatOverflowX": "auto",
+    "formatScrollWidth": 358,
+    "formatClientWidth": 358,
+    "saveBox": {
+      "left": 179.59375,
+      "right": 374,
+      "top": 137.578125,
+      "bottom": 169.578125,
+      "width": 194.40625,
+      "height": 32
+    },
+    "saveButtonBox": {
+      "left": 323.40625,
+      "right": 374,
+      "top": 137.578125,
+      "bottom": 169.578125,
+      "width": 50.59375,
+      "height": 32
+    },
+    "saveJustifySelf": "end",
+    "saveFlexWrap": "nowrap",
+    "documentOverflow": false
+  },
+  "contextEffective1440": {
+    "rowDisplay": "grid",
+    "columns": "298px",
+    "dtText": "Effective context",
+    "ddText": "assembled · 1.1k / 230k tokens",
+    "dtRects": [
+      {
+        "left": 1131,
+        "right": 1226.234375,
+        "top": 803.34375,
+        "bottom": 818.34375,
+        "width": 95.234375,
+        "height": 15
+      }
+    ],
+    "tokenRects": [
+      {
+        "left": 1385.796875,
+        "right": 1429,
+        "top": 834.34375,
+        "bottom": 850.34375,
+        "width": 43.203125,
+        "height": 16
+      }
+    ],
+    "dtBox": {
+      "left": 1131,
+      "right": 1429,
+      "top": 802.34375,
+      "bottom": 820.34375,
+      "width": 298,
+      "height": 18
+    },
+    "ddBox": {
+      "left": 1131,
+      "right": 1429,
+      "top": 834.34375,
+      "bottom": 851.734375,
+      "width": 298,
+      "height": 17.390625
+    },
+    "rowBox": {
+      "left": 1131,
+      "right": 1429,
+      "top": 802.34375,
+      "bottom": 851.734375,
+      "width": 298,
+      "height": 49.390625
+    },
+    "ddOverflowWrap": "normal",
+    "ddWordBreak": "normal"
+  },
+  "contextEffective390": {
+    "rowDisplay": "grid",
+    "columns": "336.797px",
+    "dtText": "Effective context",
+    "ddText": "assembled · 1.1k / 230k tokens",
+    "dtRects": [
+      {
+        "left": 42.203125,
+        "right": 137.4375,
+        "top": 763.765625,
+        "bottom": 778.765625,
+        "width": 95.234375,
+        "height": 15
+      }
+    ],
+    "tokenRects": [
+      {
+        "left": 335.796875,
+        "right": 379,
+        "top": 794.765625,
+        "bottom": 810.765625,
+        "width": 43.203125,
+        "height": 16
+      }
+    ],
+    "dtBox": {
+      "left": 42.203125,
+      "right": 379,
+      "top": 762.765625,
+      "bottom": 780.765625,
+      "width": 336.796875,
+      "height": 18
+    },
+    "ddBox": {
+      "left": 42.203125,
+      "right": 379,
+      "top": 794.765625,
+      "bottom": 812.15625,
+      "width": 336.796875,
+      "height": 17.390625
+    },
+    "rowBox": {
+      "left": 42.203125,
+      "right": 379,
+      "top": 762.765625,
+      "bottom": 812.15625,
+      "width": 336.796875,
+      "height": 49.390625
+    },
+    "ddOverflowWrap": "normal",
+    "ddWordBreak": "normal"
+  },
+  "notifications": {
+    "emptyText": "No notifications yet. A scheduled task reports here when it has something to say.",
+    "markAllReadButtons": 0
+  }
+}

@@ -246,8 +246,13 @@ for (const viewport of [
     // only the visible copy is asserted on.
     const parentRow = page.locator('.space-tree-item[data-page-id="' + parentId + '"]:visible');
     const childRow = page.locator('.space-tree-item[data-page-id="' + childId + '"]:visible');
-    page.once('dialog', dialog => dialog.accept());
     await openPageAction(page, 'Archive');
+    const archiveDialog = page.locator('.dialog-content');
+    await expect(archiveDialog).toBeVisible();
+    await expect(archiveDialog.locator('.dialog-title')).toHaveText('Archive page?');
+    await expect(archiveDialog.locator('.dialog-description')).toHaveText('Archive this page and all of its subpages?');
+    await archiveDialog.getByRole('button', { name: 'Archive page', exact: true }).click();
+    await expect(archiveDialog).toHaveCount(0);
     await expect(parentRow).toHaveCount(0);
     await expect(childRow).toHaveCount(0);
     // On a phone the page list stands in for the page, so the focus goes

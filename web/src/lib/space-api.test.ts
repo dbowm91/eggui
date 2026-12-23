@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   addPageSource, applyPageProposal, createPageChat, listPageChats, listPageProposals, listPageRevisions,
   listPageSources, pageRefreshModelFor, pageSourceValidationError, refreshPage, rejectPageProposal,
-  rememberPageRefreshModel, removePageRefreshSchedule, removePageSource, schedulePageRefresh, SpaceApiError,
+  rememberPageRefreshModel, refreshOutcomeLabel, removePageRefreshSchedule, removePageSource, schedulePageRefresh, SpaceApiError,
   updatePage, type PageChatSummary
 } from './space-api';
 
@@ -12,6 +12,12 @@ const chat: PageChatSummary = { id: 'chat-1', title: 'Page chat', created_at_ms:
 function response(body: unknown, status = 200) {
   return { ok: status >= 200 && status < 300, status, json: vi.fn().mockResolvedValue(body) };
 }
+
+describe('refresh outcome copy', () => {
+  it('reports missing outcomes without referring to internal APIs', () => {
+    expect(refreshOutcomeLabel({})).toBe('No refresh outcome recorded.');
+  });
+});
 
 describe('page chat API', () => {
   it.each([

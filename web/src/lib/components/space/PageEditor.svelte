@@ -97,6 +97,7 @@
   } = $props();
 
   let editorTextarea = $state<HTMLTextAreaElement | null>(null);
+  let titleTextarea = $state<HTMLTextAreaElement | null>(null);
   let documentPane = $state<HTMLElement | null>(null);
   let insertOpen = $state(false);
   let insertAnchor = $state<HTMLElement | null>(null);
@@ -357,6 +358,50 @@
 
   function sectionTitle(section: PageSection): string {
     return section.headingText ?? 'Untitled section';
+  }
+
+  function normalizeTitle(value: string): string {
+    return value.replace(/[\r\n]+/g, ' ');
+  }
+
+  function resizeTitle(): void {
+    if (!titleTextarea) return;
+    titleTextarea.style.height = 'auto';
+    titleTextarea.style.height = titleTextarea.scrollHeight + 'px';
+  }
+
+  function handleTitleInput(event: Event): void {
+    const textarea = event.currentTarget as HTMLTextAreaElement;
+    const current = textarea.value;
+    const normalized = normalizeTitle(current).slice(0, 160);
+    if (normalized !== current) {
+      const cursor = Math.min(normalizeTitle(current.slice(0, textarea.selectionStart)).length, normalized.length);
+      textarea.value = normalized;
+      textarea.setSelectionRange(cursor, cursor);
+    }
+    onTitleChange(normalized);
+    resizeTitle();
+  }
+
+  function handleTitleKeydown(event: KeyboardEvent): void {
+    if (event.key === 'Enter') event.preventDefault();
+  }
+
+  function handleTitlePaste(event: ClipboardEvent): void {
+    const pasted = event.clipboardData?.getData('text/plain');
+    if (pasted === undefined || !titleTextarea) return;
+    event.preventDefault();
+    const start = titleTextarea.selectionStart;
+    const end = titleTextarea.selectionEnd;
+    const prefix = normalizeTitle(titleTextarea.value.slice(0, start));
+    const suffix = normalizeTitle(titleTextarea.value.slice(end));
+    const insertion = normalizeTitle(pasted).slice(0, Math.max(0, 160 - prefix.length - suffix.length));
+    const nextTitle = prefix + insertion + suffix;
+    const cursor = prefix.length + insertion.length;
+    titleTextarea.value = nextTitle;
+    titleTextarea.setSelectionRange(cursor, cursor);
+    onTitleChange(nextTitle);
+    resizeTitle();
   }
 
   function childSections(key: string): PageSection[] {
@@ -673,14 +718,27 @@
   }
 
   $effect(() => {
+    void title;
+    resizeTitle();
+  });
+
+  $effect(() => {
     const id = page?.id;
     if (!id || anchoredPageId === id) return;
     anchoredPageId = id;
     void tick().then(() => followSectionAnchor());
   });
 
-  onMount(() => () => {
-    if (anchorTimer !== null) window.clearTimeout(anchorTimer);
+  onMount(() => {
+    window.addEventListener('resize', resizeTitle);
+    const titleObserver = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(resizeTitle);
+    if (documentPane) titleObserver?.observe(documentPane);
+    void tick().then(resizeTitle);
+    return () => {
+      window.removeEventListener('resize', resizeTitle);
+      titleObserver?.disconnect();
+      if (anchorTimer !== null) window.clearTimeout(anchorTimer);
+    };
   });
 </script>
 
@@ -754,15 +812,19 @@
     {#if error && !conflict}<p class="space-editor-error" role="alert">{error}</p>{/if}
     <div class="space-document" bind:this={documentPane}>
       <label class="sr-only" for="space-page-title">Page title</label>
-      <input
+      <textarea
         id="space-page-title"
         class="space-document-title"
         value={title}
+        rows="1"
         maxlength="160"
         aria-label="Page title"
         disabled={disabled}
-        oninput={event => onTitleChange(event.currentTarget.value)}
-      />
+        bind:this={titleTextarea}
+        oninput={handleTitleInput}
+        onkeydown={handleTitleKeydown}
+        onpaste={handleTitlePaste}
+      ></textarea>
       {#if sections.some(section => section.headingKey !== null)}
         {#if sections[0]?.headingKey === null}
           {@render renderBody(sections[0])}
@@ -919,12 +981,17 @@
   /* The inline padding is the block gutter: the block controls sit outside the
      text, so the column reads as a page rather than as a list of fields. */
   .space-document { flex: 1; min-height: 0; overflow: auto; padding: .4rem 4rem 4rem; }
+  .space-document > :global(.page-blocks),
   .space-document > .page-section-preview,
   .space-document-title { width: min(100%, 42rem); margin-inline: auto; }
   /* The title is the document's own first line, in the reference's scale:
      the title, then a section heading, then the body. */
   .space-document-title {
     display: block;
+    resize: none;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    min-height: 1.15em;
     margin-top: .9rem;
     margin-bottom: .1rem;
     padding: 0 0 .1rem;
@@ -995,11 +1062,11 @@
     /* The type ramp steps down on a phone, so the document's own sizes
        need no phone rule of their own. */
     .space-document-title { margin-top: .5rem; }
-    /* The head is one row on a phone: the formatting controls and the
-       actions the owner cannot do without share it, and the details control
-       is a glyph so the row still fits. */
-    .space-editor-head { flex-wrap: wrap; gap: .35rem; padding: .35rem .5rem .1rem; }
-    .space-editor-save { gap: .35rem; }
+    /* The format bar and the essential actions have distinct rows, so the
+       save controls stay together instead of wrapping into the format bar. */
+    .space-editor-head { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: .35rem; padding: .35rem .5rem .1rem; }
+    :global(.page-format-bar) { min-width: 0; max-width: 100%; overflow-x: auto; }
+    .space-editor-save { justify-self: end; min-width: 0; max-width: 100%; flex-wrap: nowrap; gap: .35rem; margin-left: 0; }
     .space-save-status { font-size: var(--fs-md); }
     .space-editor-details-text { display: none; }
     :global(.space-editor-details-icon) { display: block; }

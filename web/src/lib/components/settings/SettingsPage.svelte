@@ -29,10 +29,13 @@
   import { router } from '../../router.svelte';
   import { settingsTabFor, settingsTabs, type SettingsTabId } from '../../settings-tabs';
   import { toasts } from '../../toasts.svelte';
+  import { filterCapabilityRows, shouldShowSectionIndex, visibleCapabilityRows } from './settings-display';
 
   let sectionItems = $state<Array<{ id: string; label: string }>>([]);
   let customCapabilityKey = $state('');
   let customCapabilityValue = $state<AttachmentCapabilityValue>('images_allowed');
+  let capabilityQuery = $state('');
+  let capabilityExpanded = $state(false);
 
   const codingRollbackTarget = $derived.by(() => {
     const versions = app.codingRuntime?.versions ?? [];
@@ -55,6 +58,11 @@
       })
     )
   );
+  const filteredCapabilityRows = $derived(filterCapabilityRows(capabilityRows, capabilityQuery));
+  const displayedCapabilityRows = $derived(
+    visibleCapabilityRows(filteredCapabilityRows, capabilityQuery, capabilityExpanded)
+  );
+  const hasCapabilityQuery = $derived(capabilityQuery.trim().length > 0);
 
   function capabilityValue(event: Event, key: string) {
     const value = (event.currentTarget as HTMLSelectElement).value;
@@ -259,12 +267,10 @@
   }
 
   $effect(() => {
-    const routeSection = router.route.name === 'settings' ? router.route.section : null;
+    const activeTab = tab;
     if (router.route.name !== 'settings') return;
     void tick().then(() => {
-      if (router.route.name === 'settings' && router.route.section === routeSection) {
-        refreshSettingsSections();
-      }
+      if (router.route.name === 'settings' && tab === activeTab) refreshSettingsSections();
     });
   });
 </script>
@@ -563,7 +569,7 @@
                 {workspaceErrors.homeMb ?? '512–65536 MiB in steps of 256. The home is created on first start.'}
               </span>
             </label>
-            <Button variant="secondary" type="submit" disabled={workspaceSaving}>
+            <Button variant="secondary" type="submit" class="deadline-submit" disabled={workspaceSaving}>
               {workspaceSaving ? 'Saving…' : 'Save workspace limits'}
             </Button>
           </form>
@@ -747,7 +753,20 @@
       <section class="card settings-section" aria-labelledby="attachments-title">
         <h2 tabindex="-1" id="attachments-title">Attachments</h2>
         <p>Image sending is resolved per connection and model. Provider metadata and <code>EGGUI_VISION_MODELS</code> are used when present; an override here wins. Unknown blocks image attachment rather than failing after upload.</p>
-        {#each capabilityRows as row (row.key)}
+        <label class="field capability-filter">
+          <span>Filter capabilities</span>
+          <input
+            class="input"
+            type="search"
+            bind:value={capabilityQuery}
+            placeholder="Model, connection, capability, source or override"
+            aria-describedby="capability-filter-count"
+          />
+        </label>
+        <p class="hint" id="capability-filter-count">
+          Showing {displayedCapabilityRows.length} of {filteredCapabilityRows.length} matching capabilities ({capabilityRows.length} total).
+        </p>
+        {#each displayedCapabilityRows as row (row.key)}
           <div class="settings-row" id={'settings-row-attachment-capability-' + row.key}>
             <div class="settings-row-label">
               <h3>{row.model}</h3>
@@ -765,6 +784,17 @@
         {/each}
         {#if !capabilityRows.length}
           <p class="hint">Discover a connection's models to see their detected image capability. You can still add an override by ID.</p>
+        {:else if hasCapabilityQuery && !filteredCapabilityRows.length}
+          <p class="hint">No matching capabilities found.</p>
+        {/if}
+        {#if !hasCapabilityQuery && capabilityRows.length > 6}
+          <div class="capability-list-actions">
+            {#if capabilityExpanded}
+              <Button variant="secondary" type="button" onclick={() => capabilityExpanded = false}>Show fewer</Button>
+            {:else}
+              <Button variant="secondary" type="button" onclick={() => capabilityExpanded = true}>Show all {capabilityRows.length}</Button>
+            {/if}
+          </div>
         {/if}
         <form class="import-controls" onsubmit={addCapabilityOverride}>
           <label class="field">
@@ -982,11 +1012,13 @@
       </section>
       {/if}
   </div>
-  <nav class="settings-index" aria-label="Jump to a settings section">
-    {#each sectionItems as section (section.id)}
-      <button type="button" onclick={() => jumpToSection(section.id)}>{section.label}</button>
-    {/each}
-  </nav>
+  {#if shouldShowSectionIndex(sectionItems.length)}
+    <nav class="settings-index" aria-label="Jump to a settings section">
+      {#each sectionItems as section (section.id)}
+        <button type="button" onclick={() => jumpToSection(section.id)}>{section.label}</button>
+      {/each}
+    </nav>
+  {/if}
   </div>
   </div>
 </div>
@@ -1055,7 +1087,7 @@
 
   .deadline-controls {
     display: flex;
-    align-items: flex-end;
+    align-items: flex-start;
     gap: 10px;
     flex-wrap: wrap;
     margin-top: 12px;
@@ -1065,6 +1097,18 @@
     min-width: min(190px, 100%);
     max-width: 100%;
     flex: 1;
+  }
+
+  .deadline-controls :global(.deadline-submit) {
+    align-self: flex-end;
+  }
+
+  .capability-filter {
+    margin-top: 12px;
+  }
+
+  .capability-list-actions {
+    margin: 8px 0 12px;
   }
 
   .coding-workspaces-settings {

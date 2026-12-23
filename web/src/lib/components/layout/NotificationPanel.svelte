@@ -48,12 +48,14 @@
   >
     <div class="bell-head">
       <strong>Notifications</strong>
-      <button
-        class="bell-action"
-        type="button"
-        onclick={() => void scheduledState.markAllRead()}
-        disabled={scheduledState.unread === 0}
-      >Mark all read</button>
+      {#if scheduledState.notifications.length > 0}
+        <button
+          class="bell-action"
+          type="button"
+          onclick={() => void scheduledState.markAllRead()}
+          disabled={scheduledState.unread === 0}
+        >Mark all read</button>
+      {/if}
     </div>
     {#if scheduledState.notifications.length === 0}
       <p class="bell-empty">No notifications yet. A scheduled task reports here when it has something to say.</p>

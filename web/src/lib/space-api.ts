@@ -181,7 +181,7 @@ function boundedBody(body: string): { text: string; cut: boolean } {
  * server owns the vocabulary; an unknown value is shown as it arrives. */
 export function refreshOutcomeLabel(page: { last_refresh_outcome?: string | null }): string {
   const outcome = page.last_refresh_outcome?.trim();
-  if (!outcome) return 'not reported by the page API.';
+  if (!outcome) return 'No refresh outcome recorded.';
   return REFRESH_OUTCOME_LABELS[outcome] ?? outcome;
 }
 

@@ -3,6 +3,7 @@
   import type { WebSearchTier } from '../../api';
   import { app } from '../../app-state.svelte';
   import Button from '../ui/Button.svelte';
+  import { webSearchStatusLabel } from './settings-display';
 
   function formatHealthTimestamp(value: number | null) {
     if (value === null) return 'Not recorded';
@@ -96,7 +97,7 @@
               disabled={app.webSearchSettingBusy}
               onchange={(event) => void app.setWebSearchEnabled(event)}
             />
-            <span>{app.webSearchEnabled ? 'On' : 'Off'}</span>
+            <span>{webSearchStatusLabel(app.webSearchEnabled, app.eggsearchEnabled)}</span>
           </label>
         </div>
         <p class="hint"><Globe2 class="icon-sm" aria-hidden="true" /> {app.eggsearchMessage}</p>
@@ -213,7 +214,7 @@
                 aria-describedby="research-deadline-help"
               />
             </label>
-            <Button variant="secondary" type="submit" disabled={app.webSearchAdvancedBusy}>
+            <Button variant="secondary" type="submit" class="deadline-submit" disabled={app.webSearchAdvancedBusy}>
               {app.webSearchAdvancedBusy ? 'Saving…' : 'Save deadlines'}
             </Button>
           </form>
@@ -235,7 +236,7 @@
                 aria-describedby="resolver-domains-help"
               />
             </label>
-            <Button variant="secondary" type="submit" disabled={app.webSearchAdvancedBusy}>
+            <Button variant="secondary" type="submit" class="deadline-submit" disabled={app.webSearchAdvancedBusy}>
               {app.webSearchAdvancedBusy ? 'Saving…' : 'Save domains'}
             </Button>
           </form>
@@ -265,7 +266,7 @@
                 aria-describedby="deep-research-deadline-help"
               />
             </label>
-            <Button variant="secondary" type="submit" disabled={app.deepResearchDeadlineBusy}>
+            <Button variant="secondary" type="submit" class="deadline-submit" disabled={app.deepResearchDeadlineBusy}>
               {app.deepResearchDeadlineBusy ? 'Saving…' : 'Save deep deadline'}
             </Button>
           </form>
@@ -380,7 +381,7 @@
 
   .deadline-controls {
     display: flex;
-    align-items: flex-end;
+    align-items: flex-start;
     gap: 10px;
     flex-wrap: wrap;
     margin-top: 12px;
@@ -390,6 +391,10 @@
     min-width: min(190px, 100%);
     max-width: 100%;
     flex: 1;
+  }
+
+  .deadline-controls :global(.deadline-submit) {
+    align-self: flex-end;
   }
 
   .resolver-domains-field {
