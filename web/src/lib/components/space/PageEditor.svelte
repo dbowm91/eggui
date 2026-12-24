@@ -1064,7 +1064,7 @@
     .space-document-title { margin-top: .5rem; }
     /* The format bar and the essential actions have distinct rows, so the
        save controls stay together instead of wrapping into the format bar. */
-    .space-editor-head { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: .35rem; padding: .35rem .5rem .1rem; }
+    .space-editor-head { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: .1rem; padding: .1rem .5rem 0; }
     :global(.page-format-bar) { min-width: 0; max-width: 100%; overflow-x: auto; }
     .space-editor-save { justify-self: end; min-width: 0; max-width: 100%; flex-wrap: nowrap; gap: .35rem; margin-left: 0; }
     .space-save-status { font-size: var(--fs-md); }

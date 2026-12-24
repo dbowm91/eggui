@@ -560,7 +560,7 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await expect(richMessage.locator('.markdown a', { hasText: 'invented_source' })).toHaveCount(0);
   const actions = richMessage.locator('.message-actions');
   await expect(actions.getByRole('button').first()).toHaveAttribute('aria-label', 'Copy response');
-  await expect(actions.getByRole('button', { name: 'Read aloud (coming soon)' })).toBeVisible();
+  await expect(actions.getByRole('button', { name: /^Read aloud/ })).toHaveCount(0);
   await expect(actions.getByRole('button', { name: 'Response actions' })).toBeVisible();
   await expect(page.locator('.message-role')).toHaveCount(0);
   await expect(page.locator('.message-list')).not.toContainText('ago');

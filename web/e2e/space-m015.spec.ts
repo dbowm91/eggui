@@ -149,10 +149,11 @@ test('Space M015 keeps the phone chrome short and the page in view', async ({ pa
   const id = await seedPage(request, 'M015 chrome ' + Date.now().toString(36), BODY);
   await openPage(page, id, 390, 844);
 
-  // The head of the editor is one row on a phone.
+  // The head of the editor keeps its two phone rows compact: the format
+  // bar and the save group stack without crowding the document.
   const head = await page.locator('.space-editor-head').boundingBox();
   expect(head, 'the editor head is laid out').not.toBeNull();
-  expect(head!.height, 'the editor head is one row on a phone').toBeLessThanOrEqual(48);
+  expect(head!.height, 'the editor head stays compact on a phone').toBeLessThanOrEqual(72);
 
   // The document starts near the top of the screen instead of under a
   // stack of workspace chrome.

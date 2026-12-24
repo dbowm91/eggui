@@ -190,7 +190,7 @@
   <form class="work-item-filters" onsubmit={(event) => { event.preventDefault(); void loadPage(true); }}>
     <label>
       State
-      <select bind:value={filters.state}>
+      <select class="select" bind:value={filters.state}>
         <option value="">All states</option>
         {#each states as state (state)}<option value={state}>{state}</option>{/each}
       </select>
@@ -205,7 +205,7 @@
     </label>
     <label>
       Verification
-      <select bind:value={filters.verification}>
+      <select class="select" bind:value={filters.verification}>
         <option value="">All verification states</option>
         {#each verifications as verification (verification)}<option value={verification}>{verification}</option>{/each}
       </select>

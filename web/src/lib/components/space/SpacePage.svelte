@@ -761,7 +761,7 @@
        and the refresh summary belong to the workspace, and the open page
        has its title in the document, so they step aside on a phone. */
     .space-eyebrow, .space-refresh-summary, .space-pages-current { display: none; }
-    .space-page { gap: .4rem; padding: .5rem; }
+    .space-page { gap: .4rem; padding: .25rem .5rem; }
     /* One row of chrome. The Space heading steps aside for the
        page, and the views, the page list and the page actions share the
        bar, so the document starts where the chrome does. */

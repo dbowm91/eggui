@@ -1,4 +1,4 @@
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
@@ -29,9 +29,13 @@ function dataDir(): string {
 /** No browser process may outlive its run. */
 function browserProcesses(): string {
   try {
-    return execSync(
-      `pgrep -fl "user-data-dir=${dataDir()}/browser/profile" || true`
-    ).toString().trim();
+    // Run pgrep directly so no shell wrapper carries the pattern in its
+    // command line and matches itself on Linux.
+    return execFileSync(
+      'pgrep',
+      ['-fl', `user-data-dir=${dataDir()}/browser/profile`],
+      { encoding: 'utf8' }
+    ).trim();
   } catch {
     return '';
   }

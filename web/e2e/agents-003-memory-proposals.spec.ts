@@ -16,7 +16,7 @@ const headers = { Origin: origin, 'Content-Type': 'application/json' };
 const evidence = resolve(process.cwd(), '../plans/closure/agents/003/screenshots');
 const dataDir = resolve(process.cwd(), process.env.EGGUI_E2E_DATA_DIR ?? '../target/e2e-data');
 const controlDatabase = resolve(dataDir, 'control.sqlite3');
-const sqlite = '/opt/local/bin/sqlite3';
+const sqlite = process.env.EGGUI_SQLITE_BIN ?? 'sqlite3';
 
 function adminDatabase(): string {
   const root = execFileSync(sqlite, ['-cmd', '.timeout 8000', controlDatabase, "SELECT data_root FROM accounts WHERE username='admin';"], { encoding: 'utf8' }).trim();

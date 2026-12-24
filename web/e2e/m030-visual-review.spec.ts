@@ -414,6 +414,34 @@ test('Settings and Administration tabs wrap at 390 and Admin users scroll inside
 test('coding limits align, capabilities filter beyond six rows, and Search shows the effective state', async ({ page, request }) => {
   await deleteAllConnections(request);
   const connection = await createConnection(request, 'M030 capability connection ' + Date.now());
+  let eggsearchAvailable = false;
+  await page.route('**/api/v1/integrations/eggsearch', async (route) => {
+    const checkedAt = Date.now();
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        enabled: eggsearchAvailable,
+        configured: true,
+        message: eggsearchAvailable
+          ? 'Web search is ready.'
+          : 'Eggsearch is unavailable. Start it locally, then check again.',
+        configuration_error: null,
+        endpoint: new URL('/mcp', mockProviderUrl).toString(),
+        server_name: eggsearchAvailable ? 'eggsearch-fixture' : null,
+        server_version: eggsearchAvailable ? '0.4.5' : null,
+        protocol: eggsearchAvailable ? '2025-03-26' : null,
+        tools: eggsearchAvailable ? ['web_search', 'fetch'] : [],
+        readiness: eggsearchAvailable ? 'ready' : 'unavailable',
+        cache_age_ms: null,
+        last_probe_ms: checkedAt,
+        last_ok_at_ms: eggsearchAvailable ? checkedAt : null,
+        last_error: eggsearchAvailable ? null : 'Eggsearch is unavailable.',
+        providers: [],
+        provider_status_error: 'Provider status is unavailable.'
+      })
+    });
+  });
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto('/#/connections');
   await waitForApp(page);
@@ -486,9 +514,15 @@ test('coding limits align, capabilities filter beyond six rows, and Search shows
   await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible();
   const webSearchRow = page.locator('#settings-row-search-web-enabled');
   await expect(webSearchRow).toBeVisible();
-  await expect(webSearchRow).toContainText('On · service unavailable');
+  const webSearchState = webSearchRow.locator('.check-row span');
+  await expect(webSearchState).toHaveText('On · service unavailable');
   await expect(webSearchRow).not.toContainText('Web search is disabled.');
   await page.screenshot({ path: resolve(screenshots, '09-search-status-390.png'), animations: 'disabled' });
+  // A successful recheck turns the same preference into the available state.
+  eggsearchAvailable = true;
+  await page.getByRole('button', { name: 'Check again', exact: true }).click();
+  await expect(webSearchState).toHaveText('On');
+  await expect(page.locator('section[aria-labelledby="search-web-title"]')).toContainText('Web search is ready.');
 });
 
 test('the Scheduled editor uses styled fields, one native select arrow and no horizontal overflow at 390', async ({ page, request }) => {
