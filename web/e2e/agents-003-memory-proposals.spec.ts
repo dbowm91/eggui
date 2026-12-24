@@ -21,7 +21,9 @@ const sqlite = process.env.EGGUI_SQLITE_BIN ?? 'sqlite3';
 function adminDatabase(): string {
   const root = execFileSync(sqlite, ['-cmd', '.timeout 8000', controlDatabase, "SELECT data_root FROM accounts WHERE username='admin';"], { encoding: 'utf8' }).trim();
   if (!root) throw new Error('the administrator account has no content data root');
-  return resolve(root, 'eggui.sqlite3');
+  // The server stores its data root relative to its own working directory
+  // (the repository root), which is the parent of the web test directory.
+  return resolve(process.cwd(), '..', root, 'eggui.sqlite3');
 }
 
 type BotPayload = {
