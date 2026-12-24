@@ -238,7 +238,13 @@ test('Project home lazily lists every chat and starts a new one from its compose
   await expect(page.locator('.project-home-list')).not.toContainText('Outside chat');
   await page.screenshot({ path: resolve(evidence, 'project-home.png'), fullPage: true });
 
-  await page.getByRole('button', { name: 'Load more' }).click();
+  // A mouse click would scroll the button into view, bringing the list's
+  // 240px sentinel into range and auto-loading the next page before the click
+  // lands. Activate the button through the keyboard without scrolling so the
+  // button's own path remains observable.
+  const loadMore = page.getByRole('button', { name: 'Load more' });
+  await loadMore.evaluate((button: HTMLElement) => button.focus({ preventScroll: true }));
+  await page.keyboard.press('Enter');
   await expect(rows).toHaveCount(30);
   await expect(page.getByRole('button', { name: 'Load more' })).toHaveCount(0);
   await expect(rows.last()).toContainText('Home chat 01');

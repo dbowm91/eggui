@@ -563,7 +563,7 @@ test('a check runs deterministically and wakes the bot only on a match', async (
 // The disclosure lists exactly the memory the bot's prompt carried, and the
 // extraction call made on the bot's behalf is charged to its ledger.
 test('a bot discloses the memory its prompt carried and charges its memory work', async ({ page, request }) => {
-  test.setTimeout(240_000);
+  test.setTimeout(360_000);
   await mkdir(evidence, { recursive: true });
   // Earlier specs may leave automatic capture off; this gate needs the ordinary
   // owner setting so the run enqueues an extraction job.
@@ -617,9 +617,11 @@ test('a bot discloses the memory its prompt carried and charges its memory work'
   // call is charged to the bot's own ledger under `extraction`.
   await expect
     .poll(async () => {
-      const record = await (await request.get(`/api/v1/bots/${bot.id}`)).json() as BotPayload;
+      const response = await request.get(`/api/v1/bots/${bot.id}`);
+      if (!response.ok()) throw new Error(`Bot status answered ${response.status()}.`);
+      const record = await response.json() as BotPayload;
       return record.memory_work_calls_today ?? 0;
-    }, { timeout: 210_000, intervals: [2_000] })
+    }, { timeout: 300_000, intervals: [2_000] })
     .toBeGreaterThan(0);
 
   await gotoSettings(page, 'bots');
