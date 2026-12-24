@@ -946,10 +946,14 @@ impl RuntimeManager {
         let ready = Arc::new(Notify::new());
         let ready_flag = Arc::new(AtomicBool::new(false));
         let ring = Arc::new(StdMutex::new(VecDeque::new()));
+        let stderr_eof = Arc::new(Notify::new());
+        let stderr_eof_flag = Arc::new(AtomicBool::new(false));
         if let Some(stderr) = stderr {
             let ready = Arc::clone(&ready);
             let ready_flag = Arc::clone(&ready_flag);
             let ring = Arc::clone(&ring);
+            let stderr_eof = Arc::clone(&stderr_eof);
+            let stderr_eof_flag = Arc::clone(&stderr_eof_flag);
             tokio::spawn(async move {
                 let mut stderr = stderr;
                 let mut buffer = [0u8; 4096];
@@ -978,7 +982,11 @@ impl RuntimeManager {
                         pending.clear();
                     }
                 }
+                stderr_eof_flag.store(true, Ordering::SeqCst);
+                stderr_eof.notify_one();
             });
+        } else {
+            stderr_eof_flag.store(true, Ordering::SeqCst);
         }
 
         Ok(RunningHelper {
@@ -988,6 +996,8 @@ impl RuntimeManager {
             ready,
             ready_flag,
             ring,
+            stderr_eof,
+            stderr_eof_flag,
             manager: self.clone(),
             stopped: false,
         })
@@ -1003,6 +1013,8 @@ pub struct RunningHelper {
     ready: Arc<Notify>,
     ready_flag: Arc<AtomicBool>,
     ring: Arc<StdMutex<VecDeque<String>>>,
+    stderr_eof: Arc<Notify>,
+    stderr_eof_flag: Arc<AtomicBool>,
     manager: RuntimeManager,
     stopped: bool,
 }
@@ -1019,6 +1031,16 @@ impl RunningHelper {
         }
         let _ = tokio::time::timeout(timeout, self.ready.notified()).await;
         self.ready_flag.load(Ordering::SeqCst)
+    }
+
+    /// Wait for the stderr reader task to reach EOF, which is signalled only
+    /// after the child closes its stderr pipe. Diagnostics read right after
+    /// `wait` or `try_wait` otherwise race the reader task and come back empty.
+    pub async fn drain_stderr(&self, grace: Duration) {
+        if self.stderr_eof_flag.load(Ordering::SeqCst) {
+            return;
+        }
+        let _ = tokio::time::timeout(grace, self.stderr_eof.notified()).await;
     }
 
     /// The bounded stderr tail, never longer than the ring.

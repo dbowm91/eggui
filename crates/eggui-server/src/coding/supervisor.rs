@@ -170,6 +170,8 @@ impl CodingWorkspaceView {
 
 /// Teardown grace before a probe boots its own VM with the same home image.
 const PROBE_SETTLE: Duration = Duration::from_millis(500);
+/// Grace for the helper's stderr reader to drain EOF before a diagnostic.
+const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(500);
 
 /// The probe result. It never carries the probe file's host path.
 #[derive(Debug, Clone, Serialize)]
@@ -828,7 +830,8 @@ impl WorkspaceSupervisor {
     }
 
     /// A path-free, bounded diagnostic for `last_error`.
-    fn detail(&self, helper: &RunningHelper, layout: &WorkspaceLayout) -> String {
+    async fn detail(&self, helper: &RunningHelper, layout: &WorkspaceLayout) -> String {
+        helper.drain_stderr(STDERR_DRAIN_GRACE).await;
         let tail = helper.stderr_tail(8).join(" | ");
         let mut text = tail;
         for prefix in [
@@ -870,7 +873,7 @@ impl WorkspaceSupervisor {
             if helper.wait_ready(timeout).await {
                 return Ok(helper);
             }
-            let detail = self.detail(&helper, layout);
+            let detail = self.detail(&helper, layout).await;
             let transient = is_transient_boot_failure(&detail);
             let _ = helper.stop(Duration::from_secs(2)).await;
             last = Some(detail);
@@ -1074,10 +1077,11 @@ impl WorkspaceSupervisor {
     /// a tool result or a log line; the caller decides what to keep.
     pub async fn helper_stderr_tail(&self, id: &str, lines: usize) -> Vec<String> {
         let mut helpers = self.inner.helpers.lock().await;
-        helpers
-            .get_mut(id)
-            .map(|helper| helper.stderr_tail(lines))
-            .unwrap_or_default()
+        let Some(helper) = helpers.get_mut(id) else {
+            return Vec::new();
+        };
+        helper.drain_stderr(STDERR_DRAIN_GRACE).await;
+        helper.stderr_tail(lines)
     }
 
     /// The helper exited on its own. Record `error` with a path-free message
@@ -1325,7 +1329,7 @@ impl WorkspaceSupervisor {
             }
         }
         if !ready {
-            let detail = self.detail(&helper, layout);
+            let detail = self.detail(&helper, layout).await;
             let _ = helper.stop(Duration::from_secs(2)).await;
             return Err(CheckRunError::Failed(detail));
         }
@@ -1466,7 +1470,7 @@ impl WorkspaceSupervisor {
                 // A probe that fails must say why. The helper's bounded stderr
                 // is path-stripped, so the workspace row explains the failure
                 // without leaking a host path.
-                let detail = self.detail(&helper, &layout);
+                let detail = self.detail(&helper, &layout).await;
                 let transient = is_transient_boot_failure(&detail);
                 failure = Some(detail);
                 if attempt == 0 && transient {
@@ -1928,7 +1932,7 @@ impl WorkspaceSupervisor {
         }
         if !ready {
             let cancelled = *cancel.borrow();
-            let detail = self.detail(&helper, layout);
+            let detail = self.detail(&helper, layout).await;
             let _ = helper.stop(Duration::from_secs(2)).await;
             return Err(if cancelled {
                 ExecError::Cancelled
