@@ -47,8 +47,9 @@ const MAX_JOB_DIAGNOSTICS_BYTES: usize = 500;
 const MAX_PER_ACCOUNT_JOBS: usize = 2;
 
 /// How long an account with no extraction work may go unvisited. A job
-/// enqueued by the chat path pulls its account's row to now, so this is the
-/// bound on a missed producer, not the latency the owner sees.
+/// enqueued by the chat path points its account's row at the job's due
+/// instant, so this is the bound on a missed producer, not the latency the
+/// owner sees.
 const IDLE_MS: i64 = 60_000;
 
 /// How often the loops ask the due index.

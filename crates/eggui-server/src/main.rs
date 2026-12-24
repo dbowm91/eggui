@@ -23311,7 +23311,7 @@ async fn enqueue_memory_extraction(state: &AppState, run: &eggui_core::RunRecord
     else {
         return;
     };
-    let _ = state
+    if state
         .store
         .enqueue_memory_job(NewMemoryJob {
             conversation_id: run.conversation_id.clone(),
@@ -23321,10 +23321,23 @@ async fn enqueue_memory_extraction(state: &AppState, run: &eggui_core::RunRecord
             model_connection_id: run.model_connection_id.clone(),
             model_id: run.model_id.clone(),
         })
-        .await;
-    // An enqueued extraction is due work, so the account's memory row is
-    // pulled to now instead of waiting for the loop's poll cadence.
-    state.reschedule_kind(due_work::KIND_MEMORY).await;
+        .await
+        .is_ok()
+    {
+        // An enqueued extraction is due work at its debounce instant. Point
+        // the account's memory row at the earliest queued job so the loop
+        // visits when the job is due instead of waking early and parking for
+        // another cadence.
+        match state.store.next_memory_job_due_at().await {
+            Ok(Some(due_at)) => {
+                state
+                    .reschedule_kind_at(due_work::KIND_MEMORY, due_at)
+                    .await;
+            }
+            Ok(None) => {}
+            Err(_) => state.reschedule_kind(due_work::KIND_MEMORY).await,
+        }
+    }
 }
 
 fn spawn_dispatch_run(state: AppState, run: eggui_core::RunRecord) {

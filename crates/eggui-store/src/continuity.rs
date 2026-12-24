@@ -471,7 +471,7 @@ impl Store {
             }
             let now=now_ms();
             let id=Uuid::new_v4().to_string();
-            tx.execute("INSERT INTO memory_jobs(id,conversation_id,branch_id,through_message_id,run_id,model_connection_id,model_id,state,attempts,idempotency_key,next_attempt_at_ms,first_queued_at_ms,last_error,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,'queued',0,?8,?9,?9,NULL,?9,?9)",params![id,input.conversation_id,input.branch_id,input.through_message_id,input.run_id,input.model_connection_id,input.model_id,key,now.saturating_add(90_000)])?;
+            tx.execute("INSERT INTO memory_jobs(id,conversation_id,branch_id,through_message_id,run_id,model_connection_id,model_id,state,attempts,idempotency_key,next_attempt_at_ms,first_queued_at_ms,last_error,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,'queued',0,?8,?9,?10,NULL,?10,?10)",params![id,input.conversation_id,input.branch_id,input.through_message_id,input.run_id,input.model_connection_id,input.model_id,key,now.saturating_add(90_000),now])?;
             let job=load_memory_job(&tx,&id)?.ok_or_else(||StoreError("Memory job disappeared.".into()))?;
             tx.commit()?; Ok(Some(job))
         }).await
@@ -541,7 +541,7 @@ impl Store {
                     let candidate = Uuid::new_v4().to_string();
                     tx.execute(
                         "INSERT OR IGNORE INTO memory_jobs(id,conversation_id,branch_id,through_message_id,run_id,model_connection_id,model_id,state,attempts,idempotency_key,next_attempt_at_ms,first_queued_at_ms,last_error,created_at_ms,updated_at_ms)
-                         VALUES(?1,?2,?3,?4,NULL,?5,?6,'queued',0,?7,?8,?8,NULL,?8,?8)",
+                         VALUES(?1,?2,?3,?4,NULL,?5,?6,'queued',0,?7,?8,?9,NULL,?9,?9)",
                         params![
                             candidate,
                             conversation,
@@ -550,7 +550,8 @@ impl Store {
                             connection_id,
                             model_id,
                             key,
-                            next_attempt
+                            next_attempt,
+                            now
                         ],
                     )?;
                     let (id, state, _attempts): (String, String, i64) = tx.query_row(

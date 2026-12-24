@@ -11087,7 +11087,7 @@ impl Store {
                 return Ok(job);
             }
             transaction.execute(
-                "INSERT INTO memory_jobs(id,conversation_id,branch_id,through_message_id,run_id,model_connection_id,model_id,state,attempts,idempotency_key,next_attempt_at_ms,first_queued_at_ms,last_error,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,'queued',0,?8,?9,?9,NULL,?9,?9)",
+                "INSERT INTO memory_jobs(id,conversation_id,branch_id,through_message_id,run_id,model_connection_id,model_id,state,attempts,idempotency_key,next_attempt_at_ms,first_queued_at_ms,last_error,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,'queued',0,?8,?9,?10,NULL,?10,?10)",
                 params![
                     Uuid::new_v4().to_string(),
                     input.conversation_id,
@@ -11097,7 +11097,8 @@ impl Store {
                     input.model_connection_id,
                     input.model_id,
                     idempotency_key,
-                    now + 90_000
+                    now + 90_000,
+                    now
                 ],
             )?;
             let id: String = transaction.query_row(
@@ -11109,6 +11110,20 @@ impl Store {
                 .ok_or_else(|| StoreError("Memory job disappeared.".into()))?;
             commit_timed(transaction)?;
             Ok(job)
+        })
+        .await
+    }
+
+    /// The earliest instant a queued extraction job becomes due, or `None`
+    /// when no job is queued.
+    pub async fn next_memory_job_due_at(&self) -> Result<Option<i64>, StoreError> {
+        self.call(|connection| {
+            let due = connection.query_row(
+                "SELECT MIN(next_attempt_at_ms) FROM memory_jobs WHERE state='queued'",
+                [],
+                |row| row.get::<_, Option<i64>>(0),
+            )?;
+            Ok(due)
         })
         .await
     }
@@ -31925,6 +31940,9 @@ mod tests {
         let job = store.enqueue_memory_job(input.clone()).await.unwrap();
         assert_eq!(job.state, "queued");
         assert!(job.next_attempt_at_ms > now_ms());
+        assert_eq!(job.first_queued_at_ms, job.created_at_ms);
+        assert_eq!(job.updated_at_ms, job.created_at_ms);
+        assert!(job.next_attempt_at_ms > job.created_at_ms);
         let duplicate = store.enqueue_memory_job(input.clone()).await.unwrap();
         assert_eq!(duplicate.id, job.id);
         let mut newer = input.clone();
@@ -31932,6 +31950,10 @@ mod tests {
         let coalesced = store.enqueue_memory_job(newer.clone()).await.unwrap();
         assert_eq!(coalesced.id, job.id);
         assert_eq!(coalesced.through_message_id, "newer-message");
+        assert_eq!(
+            store.next_memory_job_due_at().await.unwrap(),
+            Some(coalesced.next_attempt_at_ms)
+        );
 
         assert!(store.due_memory_jobs(4).await.unwrap().is_empty());
         let claimed = store

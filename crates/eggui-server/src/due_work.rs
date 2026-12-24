@@ -252,6 +252,16 @@ impl AppState {
     /// calls this so the loop visits at the next poll instead of waiting out the
     /// safety cadence.
     pub(crate) async fn reschedule_kind(&self, kind: &str) {
+        self.reschedule_kind_at(kind, now_ms()).await;
+    }
+
+    /// Point this account's row for one kind at a known due instant.
+    ///
+    /// A producer that knows when its work becomes due, such as a debounced
+    /// extraction job, calls this so the loop visits at the due instant instead
+    /// of waking immediately and parking for another cadence before the job is
+    /// ready.
+    pub(crate) async fn reschedule_kind_at(&self, kind: &str, at_ms: i64) {
         if self.auth.accounts.is_none() {
             return;
         }
@@ -259,7 +269,7 @@ impl AppState {
         let _ = self
             .auth
             .control
-            .upsert_schedule(&self.account_id, kind, now, now)
+            .upsert_schedule(&self.account_id, kind, at_ms.max(now), now)
             .await;
     }
 
@@ -599,5 +609,38 @@ mod tests {
         }
         assert!(state.due_visits(KIND_MEMORY).await.is_empty());
         assert!(state.due_visits(KIND_MAINTENANCE).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rescheduling_a_kind_parks_the_row_until_the_work_is_due() {
+        let (_directory, state) = fixture().await;
+        add_account(&state, "due-one", "active").await;
+        state.seed_missing_schedules().await;
+        let visits = state.due_visits(KIND_MEMORY).await;
+        let account = visits[0].state.clone();
+        for visit in visits {
+            visit.finish(now_ms() + SAFETY_MS).await;
+        }
+
+        let due_at = now_ms() + 90_000;
+        account.reschedule_kind_at(KIND_MEMORY, due_at).await;
+        assert!(
+            state.due_visits(KIND_MEMORY).await.is_empty(),
+            "the row stays parked until its due instant"
+        );
+        let claimed = state
+            .auth
+            .control
+            .claim_due_schedules(
+                vec![KIND_MEMORY.to_owned()],
+                "probe".into(),
+                due_at,
+                due_at + LEASE_MS,
+                BATCH,
+            )
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].next_at_ms, due_at);
     }
 }
