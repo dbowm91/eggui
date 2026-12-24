@@ -1775,7 +1775,7 @@ fn storage_facts(path: &Path) -> (Option<String>, Option<u64>) {
                     .map(|blocks| blocks.saturating_mul(1024))
             })
         });
-    let mut storage_type = StdCommand::new("df")
+    let storage_type = StdCommand::new("df")
         .arg("-T")
         .arg(path)
         .output()
@@ -1788,24 +1788,28 @@ fn storage_facts(path: &Path) -> (Option<String>, Option<u64>) {
                 .and_then(|line| line.split_whitespace().nth(1).map(str::to_owned))
         });
     #[cfg(target_os = "macos")]
-    if storage_type.is_none()
-        && let Some(info) = StdCommand::new("diskutil")
-            .arg("info")
-            .arg(path)
-            .output()
-            .ok()
-        && info.status.success()
-        && let Ok(info) = String::from_utf8(info.stdout)
-    {
-        storage_type = info.lines().find_map(|line| {
-            line.trim()
-                .strip_prefix("File System Personality:")
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-        });
-    }
+    let storage_type = storage_type.or_else(|| macos_storage_type(path));
     (storage_type, available)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_storage_type(path: &Path) -> Option<String> {
+    let info = StdCommand::new("diskutil")
+        .arg("info")
+        .arg(path)
+        .output()
+        .ok()?;
+    if !info.status.success() {
+        return None;
+    }
+    let info = String::from_utf8(info.stdout).ok()?;
+    info.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("File System Personality:")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    })
 }
 
 fn host_os_version() -> Option<String> {
