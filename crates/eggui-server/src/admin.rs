@@ -766,6 +766,9 @@ pub(crate) fn bad_request(code: &str, message: &str) -> Response {
 pub(crate) fn not_found(code: &str, message: &str) -> Response {
     api_error(StatusCode::NOT_FOUND, code, message)
 }
+pub(crate) fn conflict(code: &str, message: &str) -> Response {
+    api_error(StatusCode::CONFLICT, code, message)
+}
 pub(crate) fn control_failure(error: &eggui_control::ControlError) -> Response {
     let (status, code, message) = match error.0.as_str() {
         "unknown_permission" => (

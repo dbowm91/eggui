@@ -642,8 +642,7 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   const corrupted = { ...exported, sha256: 'bad-checksum' };
   expect((await request.post('/api/v1/import', { headers, data: { bundle: corrupted, mode: 'replace', dry_run: false } })).status()).toBe(400);
 
-  await openProfileMenu(page);
-  await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible();
   // The Settings page is split into routed tabs, and the export and import
   // controls live on "Data & schedule". The old locator looked for them on

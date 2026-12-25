@@ -13,6 +13,7 @@ import 'katex/dist/katex.min.css';
 import 'markdown-it-texmath/css/texmath.css';
 import type { WebEvidence } from './api';
 import { taskListPlugin } from './markdown-task-list';
+import { safeInlineLinkHref } from './inline-format';
 import { faviconUrl, remoteImageUrl, sourceLabel } from './sources';
 
 hljs.registerLanguage('javascript', javascript);
@@ -165,6 +166,19 @@ function escapeInlineMarkdown(value: string): string {
   return value.replace(INLINE_MARKERS, character => '\\' + character);
 }
 
+/** Serialize literal text as a CommonMark code span that preserves backticks. */
+function inlineCodeMarkdown(value: string): string {
+  const text = value.replace(/\r\n?|\n/g, ' ');
+  if (!text) return '';
+  let longest = 0;
+  for (const match of text.matchAll(/`+/g)) longest = Math.max(longest, match[0].length);
+  const fence = '`'.repeat(longest + 1);
+  const needsPadding = text.startsWith('`')
+    || text.endsWith('`')
+    || (text.startsWith(' ') && text.endsWith(' ') && text.trim().length > 0);
+  return fence + (needsPadding ? ' ' + text + ' ' : text) + fence;
+}
+
 /**
  * Turn the inline HTML of an edited block back into inline Markdown.
  *
@@ -203,9 +217,9 @@ function inlineMarkdownFromNode(node: Node): string {
     case 'strike':
       return inner.trim() ? '~~' + inner + '~~' : inner;
     case 'code':
-      return inner.trim() ? '`' + inner + '`' : inner;
+      return inlineCodeMarkdown(element.textContent ?? '');
     case 'a': {
-      const href = element.getAttribute('href') ?? '';
+      const href = safeInlineLinkHref(element.getAttribute('href') ?? '');
       if (!href) return inner;
       return '[' + inner + '](' + href.replace(/[()]/g, character => '\\' + character) + ')';
     }

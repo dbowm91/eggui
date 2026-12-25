@@ -2754,9 +2754,9 @@ impl Store {
                 let mut seen=std::collections::BTreeSet::new();
                 if let Some(fts)=fts.as_deref() {
                     let sql=if artifact=="episode" {
-                        "SELECT e.id,e.title,e.summary,i.updated_at_ms FROM memory_unified_index i JOIN memory_unified_fts ON memory_unified_fts.rowid=i.rowid JOIN memory_episodes e ON e.id=i.object_id WHERE i.object_kind='episode' AND i.subject_key=?2 AND i.folder_id=?3 AND e.cold_at_ms IS NULL AND memory_unified_fts MATCH ?1 ORDER BY bm25(memory_unified_fts),i.updated_at_ms DESC,i.object_id LIMIT 64"
+                        "SELECT e.id,e.title,e.summary,i.updated_at_ms FROM memory_unified_index i JOIN memory_unified_fts ON memory_unified_fts.rowid=i.rowid JOIN memory_episodes e ON e.id=i.object_id WHERE i.object_kind='episode' AND i.subject_key=?2 AND i.folder_id=?3 AND e.cold_at_ms IS NULL AND e.retention_class IN ('hot','warm') AND memory_unified_fts MATCH ?1 ORDER BY bm25(memory_unified_fts),i.updated_at_ms DESC,i.object_id LIMIT 64"
                     } else {
-                        "SELECT s.id,s.title,s.summary,i.updated_at_ms FROM memory_unified_index i JOIN memory_unified_fts ON memory_unified_fts.rowid=i.rowid JOIN memory_summary_nodes s ON s.id=i.object_id WHERE i.object_kind='summary' AND i.subject_key=?2 AND i.folder_id=?3 AND s.cold_at_ms IS NULL AND memory_unified_fts MATCH ?1 ORDER BY bm25(memory_unified_fts),i.updated_at_ms DESC,i.object_id LIMIT 64"
+                        "SELECT s.id,s.title,s.summary,i.updated_at_ms FROM memory_unified_index i JOIN memory_unified_fts ON memory_unified_fts.rowid=i.rowid JOIN memory_summary_nodes s ON s.id=i.object_id WHERE i.object_kind='summary' AND i.subject_key=?2 AND i.folder_id=?3 AND s.cold_at_ms IS NULL AND s.retention_class IN ('hot','warm') AND memory_unified_fts MATCH ?1 ORDER BY bm25(memory_unified_fts),i.updated_at_ms DESC,i.object_id LIMIT 64"
                     };
                     let mut statement=connection.prepare(sql)?;
                     let rows=statement.query_map(params![fts,agent_id,folder_id],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,i64>(3)?)))?.collect::<Result<Vec<_>,_>>()?;
@@ -2766,13 +2766,13 @@ impl Store {
                     }
                 }
                 if artifact=="episode" {
-                    let mut statement=connection.prepare("SELECT id,title,summary,ended_at_ms FROM memory_episodes WHERE agent_id=?1 AND folder_id=?2 AND cold_at_ms IS NULL ORDER BY ended_at_ms DESC,id LIMIT 64")?;
+                    let mut statement=connection.prepare("SELECT id,title,summary,ended_at_ms FROM memory_episodes WHERE agent_id=?1 AND folder_id=?2 AND cold_at_ms IS NULL AND retention_class IN ('hot','warm') ORDER BY ended_at_ms DESC,id LIMIT 64")?;
                     for row in statement.query_map(params![agent_id,folder_id],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,i64>(3)?)))? {
                         let (id,title,text,updated)=row?;
                         if seen.insert(id.clone()) { candidates.push(RankedContextCandidate{relevance:context_match_count(&terms,&title,&text),importance:1,item:AgentMemoryContextItem{id:format!("episode:{id}"),object_type:"episode".into(),title,text,updated_at_ms:updated}}); }
                     }
                 } else {
-                    let mut statement=connection.prepare("SELECT id,title,summary,updated_at_ms FROM memory_summary_nodes WHERE agent_id=?1 AND folder_id=?2 AND cold_at_ms IS NULL ORDER BY level DESC,updated_at_ms DESC,id LIMIT 64")?;
+                    let mut statement=connection.prepare("SELECT id,title,summary,updated_at_ms FROM memory_summary_nodes WHERE agent_id=?1 AND folder_id=?2 AND cold_at_ms IS NULL AND retention_class IN ('hot','warm') ORDER BY level DESC,updated_at_ms DESC,id LIMIT 64")?;
                     for row in statement.query_map(params![agent_id,folder_id],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,i64>(3)?)))? {
                         let (id,title,text,updated)=row?;
                         if seen.insert(id.clone()) { candidates.push(RankedContextCandidate{relevance:context_match_count(&terms,&title,&text),importance:2,item:AgentMemoryContextItem{id:format!("summary:{id}"),object_type:"summary".into(),title,text,updated_at_ms:updated}}); }
@@ -4265,5 +4265,84 @@ mod tests {
             render_bot_wake_tool_labels(Err(rusqlite::Error::InvalidQuery)),
             "Tools: not recorded."
         );
+    }
+
+    #[tokio::test]
+    async fn prompt_context_excludes_cold_and_archived_rows_with_null_cold_timestamp() {
+        let (_directory, store, _root, lead, _ephemeral) = agents().await;
+        let folder_id = lead.folder_id.clone().unwrap();
+        for (id, retention) in [
+            ("context-episode-hot", "hot"),
+            ("context-episode-warm", "warm"),
+            ("context-episode-cold", "cold"),
+            ("context-episode-archive", "archive"),
+        ] {
+            insert_episode(
+                &store,
+                &lead.id,
+                &folder_id,
+                id,
+                &format!("{retention} harbour episode"),
+                "A retention-classified episode about the harbour.",
+                retention,
+                10_000,
+            )
+            .await;
+        }
+        let agent_id = lead.id.clone();
+        let folder_id = folder_id.clone();
+        store
+            .call(move |connection| {
+                for (id, retention) in [
+                    ("context-summary-hot", "hot"),
+                    ("context-summary-warm", "warm"),
+                    ("context-summary-cold", "cold"),
+                    ("context-summary-archive", "archive"),
+                ] {
+                    connection.execute(
+                        "INSERT INTO memory_summary_nodes(id,agent_id,scope,folder_id,level,title,summary,version,updated_at_ms,retention_class) VALUES(?1,?2,'project',?3,1,?4,'A retention-classified summary about the harbour.',1,?5,?6)",
+                        params![id, &agent_id, &folder_id, format!("{retention} harbour summary"), 10_000_i64, retention],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        // Every row above has cold_at_ms NULL, so the retention filter alone
+        // must exclude cold/archive rows on both the FTS and fallback paths.
+        for terms in [vec!["harbour".to_owned()], Vec::new()] {
+            let context = store
+                .agent_memory_context(
+                    MemorySubject::Agent {
+                        agent_id: lead.id.clone(),
+                    },
+                    terms,
+                    8 * 1024,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let ids = context
+                .items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>();
+            for expected in [
+                "episode:context-episode-hot",
+                "episode:context-episode-warm",
+                "summary:context-summary-hot",
+                "summary:context-summary-warm",
+            ] {
+                assert!(ids.contains(&expected), "missing {expected}: {ids:?}");
+            }
+            for excluded in [
+                "episode:context-episode-cold",
+                "episode:context-episode-archive",
+                "summary:context-summary-cold",
+                "summary:context-summary-archive",
+            ] {
+                assert!(!ids.contains(&excluded), "unexpected {excluded}: {ids:?}");
+            }
+        }
     }
 }

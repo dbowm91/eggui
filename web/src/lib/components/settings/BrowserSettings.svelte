@@ -9,9 +9,15 @@
   // owner's own browser profile and is the only durable credential here.
   let hostsText = $state('');
   let hostsError = $state('');
+  let hostsDirty = $state(false);
+  let syncedHosts = $state('');
 
   $effect(() => {
-    hostsText = app.browserAllowedHosts.join('\n');
+    const next = app.browserAllowedHosts.join('\n');
+    if (!hostsDirty && next !== syncedHosts) {
+      hostsText = next;
+      syncedHosts = next;
+    }
   });
 
   /** Mirrors the server's parser: `host` or `host:port`, nothing else. */
@@ -38,12 +44,19 @@
     return { entries, error: '' };
   }
 
-  function saveHosts(event: SubmitEvent) {
+  async function saveHosts(event: SubmitEvent) {
     event.preventDefault();
     const parsed = normalizeHosts(hostsText);
     hostsError = parsed.error;
     if (parsed.error) return;
-    void app.setBrowserAllowedHosts(parsed.entries);
+    hostsDirty = true;
+    await app.setBrowserAllowedHosts(parsed.entries);
+    const saved = app.browserAllowedHosts;
+    if (saved.length === parsed.entries.length && saved.every((entry, index) => entry === parsed.entries[index])) {
+      hostsDirty = false;
+      hostsText = saved.join('\n');
+      syncedHosts = hostsText;
+    }
   }
 
   async function resetProfile() {
@@ -127,7 +140,7 @@
     </label>
   </div>
 
-  <form class="settings-subsection" aria-labelledby="browser-hosts-title" onsubmit={saveHosts}>
+  <form class="settings-subsection" aria-labelledby="browser-hosts-title" onsubmit={(event) => void saveHosts(event)}>
     <div class="settings-row" id="settings-row-browser-hosts">
       <div class="settings-row-label">
         <h3 id="browser-hosts-title">Allowed hosts</h3>
@@ -144,6 +157,7 @@
           spellcheck="false"
           bind:value={hostsText}
           disabled={app.browserSettingBusy}
+          oninput={() => { hostsDirty = true; hostsError = ''; }}
         ></textarea>
         <Button variant="ghost" size="sm" type="submit" disabled={app.browserSettingBusy}>Save allowlist</Button>
       </div>

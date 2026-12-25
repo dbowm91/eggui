@@ -61,7 +61,7 @@ test('the manager opens and closes entirely from the keyboard', async ({ page, r
 
   await page.locator('.profile-trigger').focus();
   await page.keyboard.press('Enter');
-  await expect(page.getByRole('menuitem', { name: 'Settings' })).toBeVisible();
+  await expect(page.getByRole('menuitem', { name: /Connections/ })).toBeVisible();
   const workspacesItem = page.getByRole('menuitem', { name: /Workspaces/ });
   for (let step = 0; step < 4; step += 1) {
     const focused = await workspacesItem.evaluate(element => element === document.activeElement);

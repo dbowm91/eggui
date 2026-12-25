@@ -12,6 +12,7 @@
   let newPassword = $state('');
   let confirmation = $state('');
   let confirmationMatches = $derived(newPassword === confirmation);
+  let confirmationMismatch = $derived(confirmation.length > 0 && !confirmationMatches);
 
   function handleSubmit(event: SubmitEvent): void {
     event.preventDefault();
@@ -61,9 +62,14 @@
           type="password"
           name="confirm-password"
           autocomplete="new-password"
+          aria-invalid={confirmationMismatch ? 'true' : undefined}
+          aria-describedby={confirmationMismatch ? 'password-confirm-error' : undefined}
           bind:value={confirmation}
           required
         />
+        {#if confirmationMismatch}
+          <span class="hint hint-error" id="password-confirm-error" role="alert">Passwords do not match.</span>
+        {/if}
       </label>
 
       {#if error}

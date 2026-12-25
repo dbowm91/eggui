@@ -14,6 +14,13 @@
 //! transfer, import and place procedure, and doing it quietly from an
 //! HTTP call would put two writers on one account. A drain therefore
 //! reports the accounts that still need moving.
+//!
+//! For the same reason the HTTP placement endpoint only creates an
+//! initial placement or re-places an account on the node that already
+//! owns it. A request to change `node_id` while the account is placed
+//! on another node is refused with HTTP 409 `account_move_required`
+//! before anything is written, so the target cannot become ready with
+//! stale bytes and the move journal / `complete_move` is not bypassed.
 
 use axum::{
     Json,
@@ -336,11 +343,13 @@ pub async fn drain_node(
         .into_response()
 }
 
-/// Move one account to a node.
+/// Place an account on a node, or re-place it on its current node.
 ///
 /// The write is a compare-and-swap on the placement generation, so a
 /// caller working from a stale view is refused instead of putting the
-/// account on two nodes.
+/// account on two nodes. A placement that already exists on a different
+/// node is refused with `409 account_move_required`: moving bytes is the
+/// operator export/import/place procedure, not an HTTP placement write.
 pub async fn move_account(
     state: AppState,
     Extension(context): Extension<auth::AccountContext>,
@@ -361,6 +370,18 @@ pub async fn move_account(
             return admin::not_found("unknown_node", "No node with that id is registered.");
         }
         Err(error) => return admin::control_failure(&error),
+    }
+    let current = match control.placement_for(&account_id).await {
+        Ok(current) => current,
+        Err(error) => return admin::control_failure(&error),
+    };
+    if let PlacementMove::CrossNode { current_node } = placement_move(current.as_ref(), &node_id) {
+        return admin::conflict(
+            "account_move_required",
+            &format!(
+                "Account {account_id} is placed on node {current_node}, not {node_id}. Moving an account between nodes requires the operator account export, import and place procedure (or the CLI account place command); HTTP placement only creates an initial placement or re-places an account on its current node."
+            ),
+        );
     }
     match account_move::place_account(control, &account_id, &node_id, payload.expected_generation)
         .await
@@ -384,6 +405,31 @@ pub async fn move_account(
                 .into_response()
         }
         Err(error) => admin::control_failure(&error),
+    }
+}
+
+/// What an HTTP placement may do with an account's current placement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PlacementMove {
+    /// No placement exists yet; an initial placement is allowed.
+    Initial,
+    /// The account already lives on the target node; re-placement is allowed.
+    SameNode,
+    /// The account lives on another node; only the operator move procedure may move it.
+    CrossNode { current_node: String },
+}
+
+/// Decide whether the HTTP placement endpoint may write for this placement.
+fn placement_move(
+    current: Option<&eggui_control::AccountPlacement>,
+    target_node: &str,
+) -> PlacementMove {
+    match current {
+        None => PlacementMove::Initial,
+        Some(placement) if placement.node_id == target_node => PlacementMove::SameNode,
+        Some(placement) => PlacementMove::CrossNode {
+            current_node: placement.node_id.clone(),
+        },
     }
 }
 
@@ -479,6 +525,184 @@ mod tests {
         now_ms: i64,
     ) -> Option<String> {
         explain_placement(placement, node, now_ms).map(|unplaceable| unplaceable.code)
+    }
+
+    async fn fixture() -> (tempfile::TempDir, AppState) {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path();
+        let providers = eggui_integrations::ProviderManager::open(data.join("providers.toml"))
+            .await
+            .unwrap();
+        let store = eggui_store::Store::open(data.join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let state = AppState::new("127.0.0.1:1", providers, store);
+        (directory, state)
+    }
+
+    fn manage_context() -> auth::AccountContext {
+        auth::AccountContext {
+            account_id: "account-1".into(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            role: "admin".into(),
+            must_change_password: false,
+            session_id: "session-1".into(),
+            session_expires_at_ms: i64::MAX,
+            permissions: vec!["server.manage".into(), "server.read".into()],
+            runtime: None,
+        }
+    }
+
+    async fn add_account(state: &AppState, account_id: &str) {
+        let now = now_ms();
+        state
+            .auth
+            .control
+            .insert_account(&eggui_control::Account {
+                id: account_id.to_owned(),
+                username: account_id.to_owned(),
+                display_name: account_id.to_owned(),
+                password_hash: "test-hash".into(),
+                role: "admin".into(),
+                role_id: "admin".into(),
+                state: "active".into(),
+                data_root: String::new(),
+                disabled_at_ms: None,
+                must_change_password: false,
+                created_at_ms: now,
+                updated_at_ms: now,
+                last_login_at_ms: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn register_node(state: &AppState, node_id: &str) {
+        state
+            .auth
+            .control
+            .register_node(&eggui_control::Node {
+                node_id: node_id.to_owned(),
+                endpoint: format!("http://127.0.0.1/{node_id}"),
+                node_role: "content".into(),
+                generation: 1,
+                capacity_runtimes: 32,
+                capacity_streams: 16,
+                open_runtimes: 0,
+                active_streams: 0,
+                state: "ready".into(),
+                heartbeat_at_ms: 0,
+                release: "test".into(),
+            })
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn placement_move_distinguishes_initial_same_node_and_cross_node() {
+        let current = placement("ready");
+        assert_eq!(placement_move(None, "node-a"), PlacementMove::Initial);
+        assert_eq!(
+            placement_move(Some(&current), "node-a"),
+            PlacementMove::SameNode
+        );
+        assert_eq!(
+            placement_move(Some(&current), "node-b"),
+            PlacementMove::CrossNode {
+                current_node: "node-a".to_owned()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn move_account_refuses_a_cross_node_move_without_writing() {
+        let (_directory, state) = fixture().await;
+        add_account(&state, "acct-move").await;
+        register_node(&state, "node-a").await;
+        register_node(&state, "node-b").await;
+        let initial = account_move::place_account(&state.auth.control, "acct-move", "node-a", None)
+            .await
+            .unwrap();
+
+        let response = move_account(
+            state.clone(),
+            Extension(manage_context()),
+            AxumPath("acct-move".to_owned()),
+            Json(MoveAccountRequest {
+                node_id: "node-b".into(),
+                expected_generation: Some(initial.generation),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            text.contains("account_move_required"),
+            "the refusal names the stable code: {text}"
+        );
+
+        let unchanged = state
+            .auth
+            .control
+            .placement_for("acct-move")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged, initial);
+    }
+
+    #[tokio::test]
+    async fn move_account_allows_initial_and_same_node_placement() {
+        let (_directory, state) = fixture().await;
+        add_account(&state, "acct-move").await;
+        register_node(&state, "node-a").await;
+        register_node(&state, "node-b").await;
+
+        let response = move_account(
+            state.clone(),
+            Extension(manage_context()),
+            AxumPath("acct-move".to_owned()),
+            Json(MoveAccountRequest {
+                node_id: "node-a".into(),
+                expected_generation: None,
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let placed = state
+            .auth
+            .control
+            .placement_for("acct-move")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(placed.node_id, "node-a");
+        assert_eq!(placed.generation, 1);
+
+        let response = move_account(
+            state.clone(),
+            Extension(manage_context()),
+            AxumPath("acct-move".to_owned()),
+            Json(MoveAccountRequest {
+                node_id: "node-a".into(),
+                expected_generation: Some(placed.generation),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let replaced = state
+            .auth
+            .control
+            .placement_for("acct-move")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(replaced.node_id, "node-a");
+        assert_eq!(replaced.generation, 2);
     }
 
     #[test]

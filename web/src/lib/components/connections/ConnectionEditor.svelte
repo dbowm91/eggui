@@ -15,7 +15,7 @@
 
 <Dialog.Root
   open={app.connectionEditorOpen}
-  onOpenChange={(open) => { if (!open) app.closeConnectionEditor(); }}
+  onOpenChange={(open) => { if (!open && !app.connectionSaving) app.closeConnectionEditor(); }}
 >
   <Dialog.Overlay>
     {#snippet child({ props })}
@@ -35,7 +35,7 @@
                 Connect a local or OpenAI-compatible endpoint. Keys are stored server-side and never returned to this page.
               </Dialog.Description>
             </div>
-            <button class="btn btn--ghost btn--icon btn--sm" type="button" aria-label="Close connection editor" onclick={() => app.closeConnectionEditor()}>
+            <button class="btn btn--ghost btn--icon btn--sm" type="button" aria-label="Close connection editor" disabled={app.connectionSaving} onclick={() => app.closeConnectionEditor()}>
               <X class="icon-sm" aria-hidden="true" />
             </button>
           </div>
@@ -46,7 +46,7 @@
                 <span>Start from a provider</span>
                 <div class="inline-actions">
                   {#each presets as preset (preset.value)}
-                    <Button variant="secondary" size="sm" onclick={() => app.applyProviderPreset(preset.value)}>{preset.label}</Button>
+                    <Button variant="secondary" size="sm" disabled={app.connectionSaving} onclick={() => app.applyProviderPreset(preset.value)}>{preset.label}</Button>
                   {/each}
                 </div>
                 <span class="hint">Presets fill the endpoint fields. You can change every value before saving.</span>
@@ -56,16 +56,16 @@
             <div class="connection-form-grid">
               <label class="field">
                 <span>Connection name</span>
-                <input class="input" bind:value={app.connectionForm.name} maxlength="80" placeholder="Local model" required />
+                <input class="input" bind:value={app.connectionForm.name} maxlength="80" placeholder="Local model" required disabled={app.connectionSaving} />
               </label>
               <label class="field">
                 <span>API base URL</span>
-                <input class="input" bind:value={app.connectionForm.base_url} type="url" maxlength="2048" spellcheck="false" placeholder="http://127.0.0.1:11434/v1" required />
+                <input class="input" bind:value={app.connectionForm.base_url} type="url" maxlength="2048" spellcheck="false" placeholder="http://127.0.0.1:11434/v1" required disabled={app.connectionSaving} />
                 <span class="hint">OpenAI-compatible API base URL.</span>
               </label>
               <label class="field">
                 <span>Model discovery URL <span class="hint">optional</span></span>
-                <input class="input" bind:value={app.connectionForm.models_url} type="url" maxlength="2048" spellcheck="false" placeholder="https://api.example/v1/models" />
+                <input class="input" bind:value={app.connectionForm.models_url} type="url" maxlength="2048" spellcheck="false" placeholder="https://api.example/v1/models" disabled={app.connectionSaving} />
                 <span class="hint">Use when models are listed somewhere other than the API base plus <code>/models</code>.</span>
               </label>
               <label class="field">
@@ -73,6 +73,7 @@
                 <input
                   class="input"
                   bind:value={app.connectionForm.api_key}
+                  disabled={app.connectionSaving}
                   type="password"
                   maxlength="4096"
                   spellcheck="false"
@@ -84,18 +85,18 @@
               </label>
               <label class="field">
                 <span>API key environment variable <span class="hint">optional</span></span>
-                <input class="input" bind:value={app.connectionForm.api_key_env} maxlength="128" spellcheck="false" autocomplete="off" placeholder="OPENAI_API_KEY" oninput={() => { app.connectionForm.clear_credentials = false; }} />
+                <input class="input" bind:value={app.connectionForm.api_key_env} maxlength="128" spellcheck="false" autocomplete="off" placeholder="OPENAI_API_KEY" disabled={app.connectionSaving} oninput={() => { app.connectionForm.clear_credentials = false; }} />
                 <span class="hint">Alternative to saving a key here. Set it before starting EggUI.</span>
               </label>
             </div>
 
             <label class="check-row">
-              <input type="checkbox" bind:checked={app.connectionForm.send_opencode_session} />
+              <input type="checkbox" bind:checked={app.connectionForm.send_opencode_session} disabled={app.connectionSaving} />
               <span>Send this conversation's OpenCode session id with chat requests</span>
             </label>
             {#if app.connectionEditorId && app.connectionHasCredentials}
               <label class="check-row">
-                <input type="checkbox" bind:checked={app.connectionForm.clear_credentials} />
+                <input type="checkbox" bind:checked={app.connectionForm.clear_credentials} disabled={app.connectionSaving} />
                 <span>Remove the saved key or environment reference</span>
               </label>
             {/if}
@@ -106,8 +107,8 @@
           </div>
 
           <div class="dialog-footer">
-            <Button variant="secondary" onclick={() => app.closeConnectionEditor()}>Cancel</Button>
-            <Button variant="primary" type="submit" disabled={!app.online}>{app.connectionEditorId ? 'Save changes' : 'Add connection'}</Button>
+            <Button variant="secondary" disabled={app.connectionSaving} onclick={() => app.closeConnectionEditor()}>Cancel</Button>
+            <Button variant="primary" type="submit" disabled={!app.online || app.connectionSaving}>{app.connectionSaving ? 'Saving…' : app.connectionEditorId ? 'Save changes' : 'Add connection'}</Button>
           </div>
         </form>
       </div>

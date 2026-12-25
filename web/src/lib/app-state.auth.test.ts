@@ -31,6 +31,9 @@ import { app } from './app-state.svelte';
 import { router } from './router.svelte';
 import { scheduledState } from './scheduled-state.svelte';
 import { botsState } from './bots-state.svelte';
+import { ownerQueueState } from './owner-queue-state.svelte';
+import { agentsState } from './agents-state.svelte';
+import { spaceState } from './space-state.svelte';
 import type { AuthSession } from './client-api.generated';
 
 function session(mustChangePassword = false): AuthSession {
@@ -74,6 +77,9 @@ beforeEach(() => {
   app.effectiveContext = null;
   scheduledState.reset();
   botsState.reset();
+  ownerQueueState.reset();
+  agentsState.reset();
+  spaceState.reset();
 });
 
 afterEach(async () => {
@@ -129,6 +135,29 @@ describe('sign-out teardown', () => {
 
     scheduledState.tasks = [{ id: 'task-1' } as never];
     botsState.bots = [{ id: 'bot-1' } as never];
+    ownerQueueState.roots = [{ id: 'root' } as never];
+    ownerQueueState.rows = [{ rootAgentId: 'root', item: { id: 'q1' } } as never];
+    ownerQueueState.quarantine = [{ id: 'm1' } as never];
+    ownerQueueState.loading = true;
+    ownerQueueState.quarantineLoading = true;
+    agentsState.tree = [{ id: 'a1' } as never];
+    agentsState.detail = { agent: { id: 'a1' } } as never;
+    agentsState.currentAgentId = 'a1';
+    agentsState.actionPending = true;
+    agentsState.loading = true;
+    agentsState.error = 'stale';
+    spaceState.pages = [{ id: 'p1' } as never];
+    spaceState.current = { id: 'p1', title: 'Page', body_md: 'Body', assets: [] } as never;
+    spaceState.draftTitle = 'Draft';
+    spaceState.draftBody = 'Body';
+    spaceState.revisions = [{ page_id: 'p1', revision: 1 } as never];
+    spaceState.saving = true;
+    spaceState.loadingRevisions = true;
+    spaceState.conflict = { currentRevision: 2, currentBodySha256: 'hash' };
+    spaceState.checklistNotice = 'Checked.';
+    spaceState.error = 'stale';
+    spaceState.showArchived = true;
+    spaceState.expandedPageIds = ['p1'];
     await app.signOut();
 
     expect(app.session).toBeNull();
@@ -139,6 +168,30 @@ describe('sign-out teardown', () => {
     expect(internal.workspaceSubscription).toBeNull();
     expect(scheduledState.tasks).toEqual([]);
     expect(botsState.bots).toEqual([]);
+    expect(ownerQueueState.roots).toEqual([]);
+    expect(ownerQueueState.rows).toEqual([]);
+    expect(ownerQueueState.quarantine).toEqual([]);
+    expect(ownerQueueState.loading).toBe(false);
+    expect(ownerQueueState.quarantineLoading).toBe(false);
+    expect(agentsState.tree).toEqual([]);
+    expect(agentsState.detail).toBeNull();
+    expect(agentsState.groupDetails).toEqual([]);
+    expect(agentsState.currentAgentId).toBeNull();
+    expect(agentsState.actionPending).toBe(false);
+    expect(agentsState.loading).toBe(false);
+    expect(agentsState.error).toBe('');
+    expect(spaceState.pages).toEqual([]);
+    expect(spaceState.current).toBeNull();
+    expect(spaceState.draftTitle).toBe('');
+    expect(spaceState.draftBody).toBe('');
+    expect(spaceState.revisions).toEqual([]);
+    expect(spaceState.saving).toBe(false);
+    expect(spaceState.loadingRevisions).toBe(false);
+    expect(spaceState.conflict).toBeNull();
+    expect(spaceState.checklistNotice).toBe('');
+    expect(spaceState.error).toBe('');
+    expect(spaceState.showArchived).toBe(false);
+    expect(spaceState.expandedPageIds).toEqual([]);
 
     const afterSignOut = vi.mocked(api.conversations).mock.calls.length;
     await vi.advanceTimersByTimeAsync(6_100);

@@ -11,6 +11,7 @@ pub mod cache;
 pub mod doctor;
 pub mod gc;
 pub mod migrate;
+pub mod pending;
 
 #[cfg(test)]
 mod gate;

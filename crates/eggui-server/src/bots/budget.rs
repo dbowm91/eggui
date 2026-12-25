@@ -6,7 +6,7 @@
 use chrono::{Duration as ChronoDuration, Local, LocalResult, TimeZone, Utc};
 use chrono_tz::Tz;
 
-use eggui_store::{BotBudget, BotRecord, BotUsageCharge, NewNotification};
+use eggui_store::{BotBudget, BotRecord, BotUsageCharge, NewNotification, StoreError};
 
 use crate::{AppState, now_ms};
 
@@ -377,6 +377,9 @@ async fn reconcile_run_with_zone(state: &AppState, run_id: &str, zone: LocalDay)
 }
 
 /// Whether the bot has room for another provider call today.
+///
+/// Fails closed: a missing budget row or a ledger read error counts as
+/// exhausted so a bot-owned run cannot spend past an unreadable budget.
 pub(crate) async fn budget_exhausted(
     state: &AppState,
     context: &BotChargeContext,
@@ -385,12 +388,27 @@ pub(crate) async fn budget_exhausted(
     let day = context.day(now);
     match state
         .store
-        .bot_budget(context.bot_id.clone(), day, now)
+        .bot_budget(context.bot_id.clone(), day.clone(), now)
         .await
     {
         Ok(Some(budget)) => budget.remaining_today <= 0,
-        Ok(None) => false,
-        Err(_) => false,
+        Ok(None) => {
+            tracing::warn!(
+                bot_id = %context.bot_id,
+                day = %day,
+                "bot budget row is missing; treating the budget as exhausted"
+            );
+            true
+        }
+        Err(error) => {
+            tracing::error!(
+                bot_id = %context.bot_id,
+                day = %day,
+                error = %error.0,
+                "bot budget lookup failed; treating the budget as exhausted"
+            );
+            true
+        }
     }
 }
 
@@ -492,14 +510,22 @@ async fn notify_budget_resumed(state: &AppState, bot: &BotRecord, day: &str) {
         .await;
 }
 
+/// The budget numbers for one bot on the owner's current local day, preserving
+/// store errors so a fail-closed gate can refuse rather than allow.
+pub(crate) async fn current_budget_result(
+    state: &AppState,
+    bot_id: &str,
+    now: i64,
+) -> Result<Option<BotBudget>, StoreError> {
+    let zone = LocalDay::for_state(state).await;
+    let day = zone.day_key(now);
+    state.store.bot_budget(bot_id.to_owned(), day, now).await
+}
+
 /// The budget numbers for one bot on the owner's current local day. Used by the
 /// HTTP layer to fill `BotRecord`'s computed fields.
 pub(crate) async fn current_budget(state: &AppState, bot_id: &str, now: i64) -> Option<BotBudget> {
-    let zone = LocalDay::for_state(state).await;
-    let day = zone.day_key(now);
-    state
-        .store
-        .bot_budget(bot_id.to_owned(), day, now)
+    current_budget_result(state, bot_id, now)
         .await
         .ok()
         .flatten()
@@ -1210,5 +1236,61 @@ mod tests {
             2
         );
         assert_eq!(usage_events(&restarted, &run_id).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn budget_gate_fails_closed_when_the_bot_row_is_missing_or_deleted() {
+        let (_directory, state) = test_state().await;
+        let bot = state.store.create_bot(Some("Scout".into())).await.unwrap();
+        let context = BotChargeContext::for_bot(&state, &bot).await;
+        let now = now_ms();
+        // A positive allowance still allows the run.
+        assert!(!budget_exhausted(&state, &context, now).await);
+        let budget = current_budget_result(&state, &bot.id, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(budget.remaining_today > 0);
+
+        // A row deleted out from under a live context fails closed.
+        let bot_id = bot.id.clone();
+        let db = rusqlite::Connection::open(state.store.path()).unwrap();
+        db.execute("DELETE FROM bots WHERE id=?1", [&bot_id])
+            .unwrap();
+        drop(db);
+        assert!(budget_exhausted(&state, &context, now).await);
+        assert!(
+            current_budget_result(&state, &context.bot_id, now)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // A bot id that never existed behaves the same way instead of being
+        // treated as an unlimited bot.
+        let missing = BotChargeContext {
+            bot_id: "missing-bot".into(),
+            conversation_id: "missing-conversation".into(),
+            zone: context.zone,
+        };
+        assert!(budget_exhausted(&state, &missing, now).await);
+    }
+
+    #[tokio::test]
+    async fn budget_gate_fails_closed_when_the_budget_store_errors() {
+        let (_directory, state) = test_state().await;
+        let bot = state.store.create_bot(Some("Scout".into())).await.unwrap();
+        let context = BotChargeContext::for_bot(&state, &bot).await;
+        let now = now_ms();
+        assert!(!budget_exhausted(&state, &context, now).await);
+
+        // Drop a table the budget query reads so the next lookup is a store
+        // error rather than a missing row.
+        let db = rusqlite::Connection::open(state.store.path()).unwrap();
+        db.execute_batch("DROP TABLE bot_usage_days").unwrap();
+        drop(db);
+        assert!(budget_exhausted(&state, &context, now).await);
+        assert!(current_budget_result(&state, &bot.id, now).await.is_err());
+        assert!(current_budget(&state, &bot.id, now).await.is_none());
     }
 }

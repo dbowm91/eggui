@@ -35,6 +35,8 @@ class OwnerQueueState {
   private references = 0;
   private timer: ReturnType<typeof setInterval> | null = null;
   private inFlight: Promise<void> | null = null;
+  private generation = 0;
+  private quarantineToken = 0;
   private readonly refreshMs = 60_000;
 
   attach(): () => void {
@@ -54,20 +56,29 @@ class OwnerQueueState {
     };
   }
 
-  async refresh(): Promise<void> {
-    if (this.inFlight) return this.inFlight;
+  /**
+   * Read the queue. A forced refresh starts a new generation even while an
+   * older fetch is pending, so a post-mutation read never reuses a snapshot
+   * taken before the mutation.
+   */
+  async refresh(force = false): Promise<void> {
+    if (this.inFlight && !force) return this.inFlight;
+    const generation = ++this.generation;
     this.loading = true;
     this.error = '';
     this.unavailable = false;
     const work = (async () => {
       try {
         const roots = await agentTree();
+        if (generation !== this.generation) return;
         const grouped = await Promise.all(roots.map(async root =>
           (await ownerQueue(root.id)).map(item => ({ rootAgentId: root.id, item }))
         ));
+        if (generation !== this.generation) return;
         this.roots = roots;
         this.rows = queueDecisionRows(grouped.flat());
       } catch (cause) {
+        if (generation !== this.generation) return;
         if (missingRoute(cause)) {
           this.unavailable = true;
           this.error = 'Owner queue is not available yet.';
@@ -75,8 +86,10 @@ class OwnerQueueState {
           this.error = cause instanceof Error ? cause.message : 'The owner queue could not be loaded.';
         }
       } finally {
-        this.loading = false;
-        this.inFlight = null;
+        if (generation === this.generation) {
+          this.loading = false;
+          this.inFlight = null;
+        }
       }
     })();
     this.inFlight = work;
@@ -84,12 +97,16 @@ class OwnerQueueState {
   }
 
   async loadQuarantine(): Promise<void> {
+    const token = ++this.quarantineToken;
     this.quarantineLoading = true;
     this.quarantineError = '';
     this.quarantineUnavailable = false;
     try {
-      this.quarantine = await memoryQuarantine();
+      const quarantine = await memoryQuarantine();
+      if (token !== this.quarantineToken) return;
+      this.quarantine = quarantine;
     } catch (cause) {
+      if (token !== this.quarantineToken) return;
       if (missingRoute(cause)) {
         this.quarantineUnavailable = true;
         this.quarantineError = 'Quarantined memory review is not available yet.';
@@ -97,7 +114,7 @@ class OwnerQueueState {
         this.quarantineError = cause instanceof Error ? cause.message : 'Quarantined memory could not be loaded.';
       }
     } finally {
-      this.quarantineLoading = false;
+      if (token === this.quarantineToken) this.quarantineLoading = false;
     }
   }
 
@@ -105,24 +122,24 @@ class OwnerQueueState {
    * console answers it directly instead of through the structured question set. */
   async answerRootQuestion(rootAgentId: string, messageId: string, answer: string): Promise<void> {
     await sendRootAnswer(rootAgentId, messageId, answer);
-    await this.refresh();
+    await this.refresh(true);
   }
 
   async answer(questionId: string, answers: QuestionAnswer[]): Promise<void> {
     await sendQuestionAnswer(questionId, answers);
-    await this.refresh();
+    await this.refresh(true);
   }
 
   async promote(id: string, expectedUpdatedAtMs: number): Promise<void> {
     await promoteMemoryQuarantine(id, expectedUpdatedAtMs);
     await this.loadQuarantine();
-    await this.refresh();
+    await this.refresh(true);
   }
 
   async reject(id: string, reason: string): Promise<void> {
     await rejectMemoryQuarantine(id, reason);
     await this.loadQuarantine();
-    await this.refresh();
+    await this.refresh(true);
   }
 
   async editQuarantine(id: string, title: string, content: string): Promise<void> {
@@ -131,6 +148,10 @@ class OwnerQueueState {
   }
 
   reset(): void {
+    // Invalidate every in-flight fetch before clearing what is visible.
+    this.generation += 1;
+    this.quarantineToken += 1;
+    this.inFlight = null;
     this.rows = [];
     this.roots = [];
     this.quarantine = [];

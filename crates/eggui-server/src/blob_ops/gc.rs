@@ -5,6 +5,7 @@ use eggui_store::Store;
 
 use crate::blob::{BlobStore, object_key};
 use crate::blob_ops::cache::BlobReadCache;
+use crate::blob_ops::pending::PendingPublications;
 
 /// Result of an object/metadata deletion attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,6 +13,11 @@ pub struct DeleteObjectReport {
     pub object_deleted: bool,
     pub row_deleted: bool,
     pub skipped_referenced: bool,
+    /// True when the object still has an in-flight publication and was kept.
+    pub skipped_pending: bool,
+    /// True when the catalogue row was replaced by a fresh publication after
+    /// the sweep listed it, so the old snapshot must not collect the object.
+    pub skipped_fresh: bool,
     pub failure: Option<String>,
 }
 
@@ -72,7 +78,7 @@ async fn attachment_reference_status(
 ///
 /// The content database is authoritative for references. If its account or
 /// database cannot be resolved, deletion is refused rather than guessed.
-pub async fn delete_object(
+async fn delete_object_inner(
     store: &dyn BlobStore,
     control: &ControlStore,
     account_id: &str,
@@ -92,6 +98,8 @@ pub async fn delete_object(
             object_deleted: false,
             row_deleted: false,
             skipped_referenced: true,
+            skipped_pending: false,
+            skipped_fresh: false,
             failure: None,
         });
     }
@@ -110,6 +118,8 @@ pub async fn delete_object(
                 object_deleted: false,
                 row_deleted: false,
                 skipped_referenced: false,
+                skipped_pending: false,
+                skipped_fresh: false,
                 failure: Some(format!("object {sha256} delete failed: {error}")),
             });
         }
@@ -121,6 +131,8 @@ pub async fn delete_object(
                 object_deleted,
                 row_deleted: false,
                 skipped_referenced: false,
+                skipped_pending: false,
+                skipped_fresh: false,
                 failure: Some(format!("object {sha256} row delete failed: {error}")),
             });
         }
@@ -129,6 +141,76 @@ pub async fn delete_object(
         object_deleted,
         row_deleted,
         skipped_referenced: false,
+        skipped_pending: false,
+        skipped_fresh: false,
         failure: None,
     })
+}
+
+/// Delete one unreferenced object and its control-plane row.
+pub async fn delete_object(
+    store: &dyn BlobStore,
+    control: &ControlStore,
+    account_id: &str,
+    sha256: &str,
+    cache: &BlobReadCache,
+) -> Result<DeleteObjectReport, String> {
+    delete_object_inner(store, control, account_id, sha256, cache).await
+}
+
+/// Delete one unreferenced object without racing an in-flight publication.
+///
+/// The pending check and the deletion run under the registry's exclusive
+/// gate, so a writer that marks the object after the check waits until the
+/// delete finishes before it PUTs fresh bytes. While holding the gate the
+/// catalogue row is re-read: a publication that upserted a fresh row after
+/// the sweep listed its stale snapshot keeps the object.
+pub async fn delete_object_with_pending(
+    store: &dyn BlobStore,
+    control: &ControlStore,
+    account_id: &str,
+    sha256: &str,
+    cache: &BlobReadCache,
+    pending: &PendingPublications,
+    cutoff_ms: i64,
+) -> Result<DeleteObjectReport, String> {
+    let _gate = pending.exclusive().await;
+    if pending.is_pending(account_id, sha256) {
+        return Ok(DeleteObjectReport {
+            object_deleted: false,
+            row_deleted: false,
+            skipped_referenced: false,
+            skipped_pending: true,
+            skipped_fresh: false,
+            failure: None,
+        });
+    }
+    let current = control
+        .attachment_object(account_id, sha256)
+        .await
+        .map_err(|error| error.to_string())?;
+    match current {
+        Some(object) if object.created_at_ms > cutoff_ms => {
+            return Ok(DeleteObjectReport {
+                object_deleted: false,
+                row_deleted: false,
+                skipped_referenced: false,
+                skipped_pending: false,
+                skipped_fresh: true,
+                failure: None,
+            });
+        }
+        None => {
+            return Ok(DeleteObjectReport {
+                object_deleted: false,
+                row_deleted: false,
+                skipped_referenced: false,
+                skipped_pending: false,
+                skipped_fresh: true,
+                failure: None,
+            });
+        }
+        Some(_) => {}
+    }
+    delete_object_inner(store, control, account_id, sha256, cache).await
 }

@@ -6,7 +6,7 @@ Provider settings live in `providers.toml` under the configured local settings d
 
 HTTP is accepted only for loopback provider hosts; all remote endpoints must use HTTPS. URLs with user info, query strings or fragments are rejected. Redirect following, automatic decompression and canceled-request retries are disabled. Provider input and model responses are bounded. Model IDs include their connection identity at the API/UI boundary; duplicate upstream model names remain separate entries.
 
-`SseDecoder` handles CRLF, multiline data, arbitrary byte splits including split UTF-8, and a 64 KiB maximum event. Unknown fields are ignored; unknown vendor payloads are never treated as assistant text. The OpenAI-compatible adapter emits only observed text, reasoning and usage fields. A `[DONE]` frame is required for `completed`; EOF after `finish_reason` is `interrupted`. HTTP 401, 403, 429, other upstream statuses, timeouts, transport failures, malformed responses and response-size failures have distinct error codes. The event envelope is shared and versioned in `generation-event-v1.md`.
+`SseDecoder` normalizes CR, LF and CRLF line endings, handles multiline data and arbitrary byte splits including a CRLF split across chunks and split UTF-8, and enforces a 64 KiB event cap that counts comment and blank lines. Unknown fields are ignored; unknown vendor payloads are never treated as assistant text. The OpenAI-compatible adapter emits only observed text, reasoning and usage fields. A `[DONE]` frame is required for `completed` and is recognized after trimming surrounding whitespace, including multiline `data:` framing; EOF after `finish_reason` is `interrupted`. HTTP 401, 403, 429, other upstream statuses, timeouts, transport failures, malformed responses and response-size failures have distinct error codes. The event envelope is shared and versioned in `generation-event-v1.md`.
 
 `ModelBackend` isolates provider protocol from run management. Its OpenAI-compatible implementation's `stream_chat` returns a bounded event receiver; dropping it stops polling the Eggfetch body stream and releases upstream work. The run service first commits the user message and queued run, then passes the selected connection-scoped model to the backend. Each event is committed to SQLite before the replay route sends it to a browser. The browser reconnects with an explicit sequence cursor and only explicit Stop cancels upstream work.
 
@@ -93,11 +93,14 @@ The outbound `User-Agent` is `EggUI/0.1`. The session header value is the conver
 `eggui-integrations::images` is a bounded OpenAI-compatible image-generation
 adapter. `generate_image` uses the explicitly saved connection and model and
 asks for one image (`model`, `prompt`, `n: 1`, optional `size`). It reads only
-base64 `data[0].b64_json`, enforces the connection's timeout and response cap
-plus a 12 MiB decoded-image cap, and sniffs the actual PNG/JPEG/GIF/WebP
-signature; a URL-only, empty, malformed or non-image response is refused and
-provider URLs are never fetched. Errors map to fixed safe classes, and neither
-prompts, image bytes, provider URLs nor credentials are logged.
+base64 `data[0].b64_json`, enforces the connection's timeout, an
+image-specific response-body cap sized for a 12 MiB decoded image plus base64
+and JSON overhead (16 MiB + 64 KiB, independent of the 2 MiB default text
+response cap), and a 12 MiB decoded-image cap, and sniffs the actual
+PNG/JPEG/GIF/WebP signature; a URL-only, empty, malformed or non-image response
+is refused and provider URLs are never fetched. Errors map to fixed safe
+classes, and neither prompts, image bytes, provider URLs nor credentials are
+logged.
 
 `eggui-integrations::speech` is the read-aloud adapter. It uses the explicitly
 configured `tts_connection_id`, `tts_model` and `tts_voice` settings (no

@@ -163,6 +163,22 @@ describe('page section folds and actions', () => {
     expect(document.activeElement).not.toBe(editor);
   });
 
+  it('restores the original block and suppresses the blur commit on Escape', async () => {
+    const onBodyChange = vi.fn();
+    const view = render(PageEditor, { props: props({ body: 'Original', onBodyChange }) });
+    const editable = screen.getByRole('textbox', { name: 'Original' }) as HTMLElement;
+    await fireEvent.focus(editable);
+    editable.innerHTML = 'Edited';
+    await fireEvent.input(editable);
+    expect(onBodyChange).toHaveBeenLastCalledWith('Edited');
+    await view.rerender(props({ body: 'Edited', onBodyChange }));
+
+    await fireEvent.keyDown(editable, { key: 'Escape' });
+    expect(onBodyChange).toHaveBeenLastCalledWith('Original');
+    expect(onBodyChange).toHaveBeenCalledTimes(2);
+    expect(editable.textContent).toBe('Original');
+  });
+
   it('leaves a read-only page without content mutation controls enabled', () => {
     render(PageEditor, { props: props({ body: '# Locked\nText', disabled: true }) });
     expect((screen.getByRole('button', { name: 'Actions for section Locked' }) as HTMLButtonElement).disabled).toBe(true);

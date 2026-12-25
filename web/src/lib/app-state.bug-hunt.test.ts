@@ -20,13 +20,17 @@ vi.mock('./api', async importOriginal => {
     searchMessages: vi.fn(),
     searchWeb: vi.fn(),
     fetchEvidence: vi.fn(),
-    attachmentMeta: vi.fn()
+    attachmentMeta: vi.fn(),
+    uploadAttachment: vi.fn(),
+    retryRun: vi.fn(),
+    regenerateMessage: vi.fn()
   };
 });
 
 import * as api from './api';
 import { app } from './app-state.svelte';
 import { router } from './router.svelte';
+import { confirmDialog } from './confirm.svelte';
 import type {
   Attachment,
   Conversation,
@@ -352,6 +356,144 @@ describe('WB-05 web evidence request ownership', () => {
     expect(app.selectedConversationId).toBe('c2');
     expect(app.webEvidence).toEqual([]);
     expect(app.webSearchBusy).toBe(false);
+  });
+});
+
+describe('WEB-01 upload owner snapshots', () => {
+  it('keeps a finished upload for its own chat while another chat is selected', async () => {
+    readyToSend('c1', 'Draft A');
+    localStorage.setItem('eggui.attachments.c2', JSON.stringify([attachment('att-b')]));
+    localStorage.setItem('eggui.draft.c2', 'Draft B');
+    app.attachmentUploads = [];
+    const pending = deferred<Attachment>();
+    vi.mocked(api.uploadAttachment).mockReturnValue(pending.promise);
+
+    const uploading = app.uploadFiles([new File(['hello'], 'a.txt', { type: 'text/plain' })]);
+    await vi.waitFor(() => expect(api.uploadAttachment).toHaveBeenCalledTimes(1));
+    await app.selectConversation('c2');
+    expect(app.pendingAttachments.map(item => item.id)).toEqual(['att-b']);
+
+    pending.resolve(attachment('att-a'));
+    await uploading;
+
+    expect(app.selectedConversationId).toBe('c2');
+    expect(app.pendingAttachments.map(item => item.id)).toEqual(['att-b']);
+    expect(app.attachmentUploads).toEqual([]);
+    expect(localStorage.getItem('eggui.attachments.c1')).toContain('att-a');
+
+    await app.selectConversation('c1');
+    expect(app.pendingAttachments.map(item => item.id)).toEqual(['att-a']);
+  });
+
+  it('does not leave a failed upload row in the newly selected chat', async () => {
+    readyToSend('c1', 'Draft A');
+    localStorage.setItem('eggui.attachments.c2', JSON.stringify([attachment('att-b')]));
+    app.attachmentUploads = [];
+    const pending = deferred<Attachment>();
+    vi.mocked(api.uploadAttachment).mockReturnValue(pending.promise);
+
+    const uploading = app.uploadFiles([new File(['hello'], 'a.txt', { type: 'text/plain' })]);
+    await vi.waitFor(() => expect(api.uploadAttachment).toHaveBeenCalledTimes(1));
+    await app.selectConversation('c2');
+    pending.reject(new Error('disk full'));
+    await uploading;
+
+    expect(app.selectedConversationId).toBe('c2');
+    expect(app.pendingAttachments.map(item => item.id)).toEqual(['att-b']);
+    expect(app.attachmentUploads).toEqual([]);
+    expect(app.runError).toBe('');
+  });
+});
+
+describe('WEB-03 retry and regenerate ownership', () => {
+  it('dedupes a double-clicked retry and ignores a late response from another chat', async () => {
+    readyToSend('c1', 'Draft A');
+    app.activeRun = run('c1', 'failed');
+    const pending = deferred<Run>();
+    vi.mocked(api.retryRun).mockReturnValue(pending.promise);
+
+    const retrying = app.retryLastRun();
+    expect(app.submitting).toBe(true);
+    await expect(app.retryLastRun()).resolves.toBeUndefined();
+    expect(api.retryRun).toHaveBeenCalledTimes(1);
+    expect(api.retryRun).toHaveBeenCalledWith('run-1');
+
+    await app.selectConversation('c2');
+    pending.resolve({ ...run('c1', 'streaming'), id: 'run-2' });
+    await retrying;
+
+    expect(app.selectedConversationId).toBe('c2');
+    expect(app.activeRun).toBeNull();
+    expect(app.submitting).toBe(false);
+  });
+
+  it('dedupes a double-clicked regenerate and keeps the new chat state on a late response', async () => {
+    readyToSend('c1', 'Draft A');
+    const pending = deferred<Run>();
+    vi.mocked(api.regenerateMessage).mockReturnValue(pending.promise);
+
+    const regenerating = app.regenerate('m-user');
+    await expect(app.regenerate('m-user')).resolves.toBeUndefined();
+    expect(api.regenerateMessage).toHaveBeenCalledTimes(1);
+    expect(app.submitting).toBe(true);
+
+    await app.selectConversation('c2');
+    pending.resolve({ ...run('c1', 'streaming'), id: 'run-3' });
+    await regenerating;
+
+    expect(app.selectedConversationId).toBe('c2');
+    expect(app.activeRun).toBeNull();
+    expect(app.submitting).toBe(false);
+  });
+});
+
+describe('WEB-08 widget send drafts and owner', () => {
+  it('warns that the widget message replaces an existing draft', async () => {
+    readyToSend('c1', 'My unfinished draft');
+    const confirm = deferred<boolean>();
+    const ask = vi.spyOn(confirmDialog, 'ask').mockReturnValue(confirm.promise);
+    const pending = deferred<Run>();
+    vi.mocked(api.startRun).mockReturnValue(pending.promise);
+
+    const sending = app.sendWidgetText('Widget message');
+    await vi.waitFor(() => expect(ask).toHaveBeenCalledTimes(1));
+    expect(ask.mock.calls[0][0].message).toContain('replaces the draft already in the composer');
+    expect(ask.mock.calls[0][0].message).toContain('Widget message');
+    confirm.resolve(true);
+    await vi.waitFor(() => expect(api.startRun).toHaveBeenCalledTimes(1));
+    pending.resolve(run('c1'));
+    await expect(sending).resolves.toBe(true);
+    expect(app.messageDraft).toBe('');
+  });
+
+  it('does not overwrite the new chat when the owner switches during confirmation', async () => {
+    readyToSend('c1', 'Draft A');
+    localStorage.setItem('eggui.draft.c2', 'Draft B');
+    const confirm = deferred<boolean>();
+    vi.spyOn(confirmDialog, 'ask').mockReturnValue(confirm.promise);
+
+    const sending = app.sendWidgetText('Widget message');
+    await app.selectConversation('c2');
+    const ownerAfterSwitch = app.draftOwnerId;
+    confirm.resolve(true);
+    await expect(sending).resolves.toBe(false);
+
+    expect(api.startRun).not.toHaveBeenCalled();
+    expect(app.selectedConversationId).toBe('c2');
+    expect(app.messageDraft).toBe('Draft B');
+    expect(app.draftOwnerId).toBe(ownerAfterSwitch);
+  });
+
+  it('restores the typed draft when the widget send fails', async () => {
+    readyToSend('c1', 'Keep this text');
+    vi.spyOn(confirmDialog, 'ask').mockResolvedValue(true);
+    vi.mocked(api.startRun).mockRejectedValueOnce(new Error('server offline'));
+
+    await expect(app.sendWidgetText('Widget message')).resolves.toBe(false);
+
+    expect(app.messageDraft).toBe('Keep this text');
+    expect(app.draftOwnerId).toBe('c1');
+    expect(app.runError).toContain('server offline');
   });
 });
 

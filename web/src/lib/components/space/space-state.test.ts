@@ -7,13 +7,18 @@ vi.mock('../../space-api', async importOriginal => {
     ...actual,
     archivePage: vi.fn(),
     attachPageAsset: vi.fn(),
+    detachPageAsset: vi.fn(),
     getPage: vi.fn(),
+    listPageChats: vi.fn(),
+    listPageProposals: vi.fn(),
     listPageRevisions: vi.fn(),
+    listPageSources: vi.fn(),
     listPageWatches: vi.fn(),
     listPages: vi.fn(),
     reorderPage: vi.fn(),
     restorePage: vi.fn(),
     restorePageRevision: vi.fn(),
+    togglePageChecklist: vi.fn(),
     updatePage: vi.fn()
   };
 });
@@ -22,7 +27,7 @@ import * as api from '../../space-api';
 import { spaceState, buildPageTree } from '../../space-state.svelte';
 import PageEditor from './PageEditor.svelte';
 import PageTree from './PageTree.svelte';
-import type { PageDetail, PageSummary } from '../../space-api';
+import type { Page, PageAsset, PageDetail, PageRevision, PageSummary } from '../../space-api';
 
 const page: PageDetail = {
   id: 'p1', parent_id: null, title: 'Page one', body_md: 'Original', revision: 1,
@@ -46,7 +51,12 @@ beforeEach(() => {
   spaceState.showArchived = false;
   vi.mocked(api.archivePage).mockReset().mockResolvedValue(undefined);
   vi.mocked(api.attachPageAsset).mockReset();
+  vi.mocked(api.detachPageAsset).mockReset().mockResolvedValue(undefined);
   vi.mocked(api.getPage).mockReset().mockResolvedValue({ ...page });
+  vi.mocked(api.listPageChats).mockReset().mockResolvedValue([]);
+  vi.mocked(api.listPageProposals).mockReset().mockResolvedValue([]);
+  vi.mocked(api.listPageSources).mockReset().mockResolvedValue([]);
+  vi.mocked(api.togglePageChecklist).mockReset();
   vi.mocked(api.listPageRevisions).mockReset().mockResolvedValue([]);
   vi.mocked(api.listPageWatches).mockReset().mockResolvedValue([]);
   vi.mocked(api.listPages).mockReset().mockResolvedValue([page, child, grandchild]);
@@ -342,3 +352,211 @@ describe('Space M007 live head', () => {
     expect(spaceState.current?.body_md).toBe('Current');
   });
 });
+
+describe('Space page ownership', () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  }
+
+  const pageTwo: PageDetail = { ...page, id: 'p2', title: 'Page two', body_md: 'Second' };
+  const attachmentId = '123e4567-e89b-42d3-a456-426614174000';
+  const p1Asset: PageAsset = { page_id: 'p1', attachment_id: attachmentId, position: 0, caption: null, created_at_ms: 2 };
+  const revision: PageRevision = {
+    page_id: 'p1', revision: 1, title: 'Page one', body_md: 'Original',
+    author_kind: 'owner', author_id: null, note: null, source_run_id: null, created_at_ms: 1
+  };
+
+  async function openSecondPage(assets: PageAsset[] = []): Promise<void> {
+    vi.mocked(api.getPage).mockResolvedValue({ ...pageTwo, assets });
+    await expect(spaceState.openPage('p2', false)).resolves.toBe('opened');
+    expect(spaceState.current?.id).toBe('p2');
+  }
+
+  it('does not paint a save that lands after the owner opened another page', async () => {
+    spaceState.draftBody = 'My draft';
+    const saved = deferred<Page>();
+    vi.mocked(api.updatePage).mockReturnValueOnce(saved.promise);
+    const saving = spaceState.save();
+    await vi.waitFor(() => expect(api.updatePage).toHaveBeenCalledTimes(1));
+
+    await openSecondPage();
+    saved.resolve({ ...page, revision: 2, body_md: 'My draft' });
+
+    await expect(saving).resolves.toBe(true);
+    expect(spaceState.current?.id).toBe('p2');
+    expect(spaceState.draftTitle).toBe('Page two');
+    expect(spaceState.draftBody).toBe('Second');
+    expect(spaceState.error).toBe('');
+    expect(spaceState.saving).toBe(false);
+  });
+
+  it('keeps a stale save failure out of the page opened next', async () => {
+    spaceState.draftBody = 'My draft';
+    const saved = deferred<Page>();
+    vi.mocked(api.updatePage).mockReturnValueOnce(saved.promise);
+    const saving = spaceState.save();
+    await vi.waitFor(() => expect(api.updatePage).toHaveBeenCalledTimes(1));
+
+    await openSecondPage();
+    saved.reject(new Error('offline'));
+
+    await expect(saving).resolves.toBe(false);
+    expect(spaceState.error).toBe('');
+    expect(spaceState.current?.id).toBe('p2');
+    expect(spaceState.draftBody).toBe('Second');
+  });
+
+  it('does not write a checklist result into the page opened next', async () => {
+    const toggled = deferred<Page>();
+    vi.mocked(api.togglePageChecklist).mockReturnValueOnce(toggled.promise);
+    const pending = spaceState.toggleChecklist(1, true, 'Task');
+    await vi.waitFor(() => expect(api.togglePageChecklist).toHaveBeenCalledTimes(1));
+
+    await openSecondPage();
+    toggled.resolve({ ...page, revision: 2, body_md: 'Task done' });
+
+    await expect(pending).resolves.toBe(true);
+    expect(spaceState.current?.id).toBe('p2');
+    expect(spaceState.draftBody).toBe('Second');
+    expect(spaceState.checklistNotice).toBe('');
+    expect(spaceState.error).toBe('');
+  });
+
+  it('keeps a stale checklist conflict out of the page opened next', async () => {
+    const toggled = deferred<Page>();
+    vi.mocked(api.togglePageChecklist).mockReturnValueOnce(toggled.promise);
+    const pending = spaceState.toggleChecklist(1, true, 'Task');
+    await vi.waitFor(() => expect(api.togglePageChecklist).toHaveBeenCalledTimes(1));
+
+    await openSecondPage();
+    toggled.reject(new api.SpaceApiError(409, 'page_revision_conflict', 'Stale revision.', 3, 'hash'));
+
+    await expect(pending).resolves.toBe(false);
+    expect(spaceState.error).toBe('');
+    expect(spaceState.conflict).toBeNull();
+    expect(spaceState.current?.id).toBe('p2');
+  });
+
+  it('drops page revisions that arrive after the owner switched pages', async () => {
+    const older = deferred<PageRevision[]>();
+    vi.mocked(api.listPageRevisions).mockReturnValueOnce(older.promise);
+    const loading = spaceState.loadRevisions();
+    await vi.waitFor(() => expect(api.listPageRevisions).toHaveBeenCalledTimes(1));
+    expect(spaceState.loadingRevisions).toBe(true);
+
+    await openSecondPage();
+    older.resolve([revision]);
+
+    await loading;
+    expect(spaceState.revisions).toEqual([]);
+    expect(spaceState.loadingRevisions).toBe(false);
+    expect(spaceState.current?.id).toBe('p2');
+  });
+
+  it('does not attach an asset response to the page opened next', async () => {
+    const attached = deferred<PageAsset>();
+    vi.mocked(api.attachPageAsset).mockReturnValueOnce(attached.promise);
+    const pending = spaceState.createAssetReference({ attachment_id: attachmentId, name: 'diagram.png', media_type: 'image/png' });
+    await vi.waitFor(() => expect(api.attachPageAsset).toHaveBeenCalledTimes(1));
+
+    await openSecondPage();
+    attached.resolve(p1Asset);
+
+    await expect(pending).resolves.toMatchObject({ attachment_id: attachmentId });
+    expect(spaceState.current?.assets).toEqual([]);
+    expect(spaceState.error).toBe('');
+  });
+
+  it('does not append a file reference to the draft of the page opened next', async () => {
+    const attached = deferred<PageAsset>();
+    vi.mocked(api.attachPageAsset).mockReturnValueOnce(attached.promise);
+    const pending = spaceState.addAssetReference({ attachment_id: attachmentId, name: 'diagram.png', media_type: 'image/png' });
+    await vi.waitFor(() => expect(api.attachPageAsset).toHaveBeenCalledTimes(1));
+
+    await openSecondPage();
+    attached.resolve(p1Asset);
+
+    await expect(pending).resolves.toBe(false);
+    expect(spaceState.current?.id).toBe('p2');
+    expect(spaceState.draftBody).toBe('Second');
+  });
+
+  it('does not remove an asset from the page opened next', async () => {
+    spaceState.current = { ...page, assets: [p1Asset] };
+    const detached = deferred<void>();
+    vi.mocked(api.detachPageAsset).mockReturnValueOnce(detached.promise);
+    const pending = spaceState.removeAsset(attachmentId);
+    await vi.waitFor(() => expect(api.detachPageAsset).toHaveBeenCalledWith('p1', attachmentId));
+
+    await openSecondPage([{ ...p1Asset, page_id: 'p2' }]);
+    detached.resolve();
+
+    await pending;
+    expect(spaceState.current?.id).toBe('p2');
+    expect(spaceState.current?.assets.map(asset => asset.attachment_id)).toEqual([attachmentId]);
+    expect(spaceState.error).toBe('');
+  });
+
+  it('keeps a stale asset removal failure out of the page opened next', async () => {
+    spaceState.current = { ...page, assets: [p1Asset] };
+    const detached = deferred<void>();
+    vi.mocked(api.detachPageAsset).mockReturnValueOnce(detached.promise);
+    const pending = spaceState.removeAsset(attachmentId);
+    await vi.waitFor(() => expect(api.detachPageAsset).toHaveBeenCalledWith('p1', attachmentId));
+
+    await openSecondPage();
+    detached.reject(new Error('offline'));
+
+    await pending;
+    expect(spaceState.error).toBe('');
+    expect(spaceState.current?.id).toBe('p2');
+  });
+
+  it('reset clears the workspace and ignores an open that was already in flight', async () => {
+    const opening = deferred<PageDetail>();
+    vi.mocked(api.getPage).mockReturnValueOnce(opening.promise);
+    const pending = spaceState.openPage('p2', false);
+    await vi.waitFor(() => expect(api.getPage).toHaveBeenCalledTimes(1));
+
+    spaceState.pages = [page, child, grandchild];
+    spaceState.current = { ...page };
+    spaceState.draftTitle = 'Unsaved title';
+    spaceState.draftBody = 'Unsaved body';
+    spaceState.revisions = [revision];
+    spaceState.loading = true;
+    spaceState.saving = true;
+    spaceState.loadingRevisions = true;
+    spaceState.conflict = { currentRevision: 2, currentBodySha256: 'hash' };
+    spaceState.error = 'old error';
+    spaceState.checklistNotice = 'Checked.';
+    spaceState.showArchived = true;
+    spaceState.expandedPageIds = ['p1'];
+
+    spaceState.reset();
+
+    expect(spaceState.pages).toEqual([]);
+    expect(spaceState.current).toBeNull();
+    expect(spaceState.draftTitle).toBe('');
+    expect(spaceState.draftBody).toBe('');
+    expect(spaceState.revisions).toEqual([]);
+    expect(spaceState.loading).toBe(false);
+    expect(spaceState.saving).toBe(false);
+    expect(spaceState.loadingRevisions).toBe(false);
+    expect(spaceState.conflict).toBeNull();
+    expect(spaceState.error).toBe('');
+    expect(spaceState.checklistNotice).toBe('');
+    expect(spaceState.showArchived).toBe(false);
+    expect(spaceState.expandedPageIds).toEqual([]);
+
+    opening.resolve({ ...pageTwo });
+    await expect(pending).resolves.toBe('superseded');
+    expect(spaceState.current).toBeNull();
+    expect(spaceState.draftTitle).toBe('');
+    expect(spaceState.draftBody).toBe('');
+    expect(spaceState.loading).toBe(false);
+  });
+});
+

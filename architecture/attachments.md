@@ -82,10 +82,12 @@ tool.
 The `eggui-integrations` image adapter posts one request (`model`, `prompt`,
 `n: 1`, optional `size`) to the configured connection's
 `/images/generations` endpoint with the server-resolved secret and the
-connection's timeout/response caps. It accepts only base64
-`data[0].b64_json`, decodes with a 12 MiB cap, sniffs PNG/JPEG/GIF/WebP bytes,
-and never fetches a provider-returned URL. Prompt, bytes, credentials and
-URL-only responses are never logged.
+connection's timeout. The response body is bounded by an image-specific cap
+sized for a 12 MiB decoded image plus base64 and JSON overhead (16 MiB +
+64 KiB, independent of the 2 MiB default text response cap), and the decoded
+bytes are capped at 12 MiB. It accepts only base64 `data[0].b64_json`, sniffs
+PNG/JPEG/GIF/WebP bytes, and never fetches a provider-returned URL. Prompt,
+bytes, credentials and URL-only responses are never logged.
 
 Delivery follows the generated-document pattern: after the provider returns,
 storage quota is reserved for the decoded bytes plus 16 KiB, then the bytes are

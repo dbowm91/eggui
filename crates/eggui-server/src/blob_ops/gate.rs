@@ -572,6 +572,7 @@ async fn blob_ops_bucket_account_keeps_its_bytes_out_of_the_node_directory() {
             content: content.clone(),
             control: control.clone().into(),
             cache: Arc::new(crate::blob_ops::cache::BlobReadCache::default()),
+            pending: Arc::new(crate::blob_ops::pending::PendingPublications::new()),
         },
     );
 
@@ -685,6 +686,7 @@ async fn blob_ops_backend_refuses_a_corrupted_object() {
             content: content.clone(),
             control: control.clone().into(),
             cache: Arc::new(crate::blob_ops::cache::BlobReadCache::default()),
+            pending: Arc::new(crate::blob_ops::pending::PendingPublications::new()),
         },
     );
     let record = attachments
@@ -795,6 +797,7 @@ async fn blob_ops_backend_reads_a_pre_migration_attachment_from_the_node() {
             content: content.clone(),
             control: control.clone().into(),
             cache: Arc::new(crate::blob_ops::cache::BlobReadCache::default()),
+            pending: Arc::new(crate::blob_ops::pending::PendingPublications::new()),
         },
     );
 
@@ -849,6 +852,7 @@ async fn h020_bucket_state_with_cache(
             content: state.store.clone(),
             control: state.auth.control.clone(),
             cache,
+            pending: Arc::new(crate::blob_ops::pending::PendingPublications::new()),
         },
     );
     (directory, state)
@@ -2305,12 +2309,21 @@ async fn h033_explicit_cleanup_removes_unregistered_object_row_and_cache() {
     let staged =
         crate::upload_staging::StagedUpload::for_test(staged_path, bytes.len(), hash.clone())
             .expect("wrap staged upload");
-    let record = state
+    let (record, pending) = state
         .attachments
         .prepare_staged("cleanup.txt".into(), "text/plain".into(), &staged)
         .await
         .expect("prepare staged publication");
     assert!(bucket.get(&key).await.is_ok());
+    assert!(
+        state
+            .attachments
+            .blob_backend()
+            .expect("bucket backend")
+            .pending
+            .is_pending("local", &hash),
+        "the staged object stays pending until publication is cleaned up"
+    );
     assert!(
         cache
             .put("local", &hash, bytes::Bytes::from_static(bytes))
@@ -2320,8 +2333,18 @@ async fn h033_explicit_cleanup_removes_unregistered_object_row_and_cache() {
         state.attachments.clone(),
         record.clone(),
         state.attachment_barrier_root(),
+        pending,
     );
     guard.cleanup().await;
+    assert!(
+        !state
+            .attachments
+            .blob_backend()
+            .expect("bucket backend")
+            .pending
+            .is_pending("local", &hash),
+        "cleanup releases the pending mark"
+    );
     assert!(matches!(
         bucket.get(&key).await,
         Err(BlobError::NotFound(_))
@@ -2352,7 +2375,7 @@ async fn h033_cleanup_preserves_bytes_registered_by_another_upload() {
     let staged =
         crate::upload_staging::StagedUpload::for_test(staged_path, bytes.len(), hash.clone())
             .expect("wrap staged upload");
-    let record = state
+    let (record, pending) = state
         .attachments
         .prepare_staged("shared.txt".into(), "text/plain".into(), &staged)
         .await
@@ -2362,10 +2385,20 @@ async fn h033_cleanup_preserves_bytes_registered_by_another_upload() {
         .publish_staged(&record, &staged)
         .await
         .expect("publish staged catalogue row");
+    assert!(
+        state
+            .attachments
+            .blob_backend()
+            .expect("bucket backend")
+            .pending
+            .is_pending("local", &hash),
+        "publishing the catalogue row keeps the mark until cleanup disarms"
+    );
     let guard = crate::PublicationGuard::arm(
         state.attachments.clone(),
         record.clone(),
         state.attachment_barrier_root(),
+        pending,
     );
     let other_id = uuid::Uuid::new_v4().to_string();
     state
@@ -2480,5 +2513,401 @@ async fn h033_sweep_invalidates_shared_cache() {
             .await
             .unwrap()
             .is_none()
+    );
+}
+
+#[tokio::test]
+async fn blob_ops_migration_missing_legacy_records_refuses_without_flipping() {
+    let control_directory = tempfile::tempdir().expect("control directory");
+    let control = control_store(&control_directory).await;
+    let source_directory = tempfile::tempdir().expect("source attachments");
+    let target_directory = tempfile::tempdir().expect("target blobs");
+    let source = source_directory.path().join("attachments");
+    let target = LocalBlobStore::new(target_directory.path());
+    let account_id = "blob-ops-missing-legacy";
+    control
+        .set_server_setting("attachment_backend/blob-ops-missing-legacy", "local")
+        .await
+        .expect("select local backend");
+
+    let error = migrate::migrate_account(&control, account_id, &source, &target, "s3")
+        .await
+        .expect_err("a missing legacy directory must refuse migration");
+    assert!(error.contains("does not exist"), "{error}");
+    assert_eq!(
+        control
+            .server_setting("attachment_backend/blob-ops-missing-legacy")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("local"),
+        "a failed migration must leave the backend local"
+    );
+    assert!(
+        control
+            .list_attachment_objects(account_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        target
+            .list_prefix(&format!("accounts/{account_id}/attachments/"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn blob_ops_migration_empty_legacy_directory_refuses_without_flipping() {
+    let control_directory = tempfile::tempdir().expect("control directory");
+    let control = control_store(&control_directory).await;
+    let source_directory = tempfile::tempdir().expect("source attachments");
+    let target_directory = tempfile::tempdir().expect("target blobs");
+    let source = source_directory.path().join("attachments");
+    tokio::fs::create_dir_all(&source)
+        .await
+        .expect("create empty legacy directory");
+    let target = LocalBlobStore::new(target_directory.path());
+    let account_id = "blob-ops-empty-legacy";
+    control
+        .set_server_setting("attachment_backend/blob-ops-empty-legacy", "local")
+        .await
+        .expect("select local backend");
+
+    let error = migrate::migrate_account(&control, account_id, &source, &target, "s3")
+        .await
+        .expect_err("an empty legacy directory must not flip the backend");
+    assert!(error.contains("no legacy attachment records"), "{error}");
+    assert_eq!(
+        control
+            .server_setting("attachment_backend/blob-ops-empty-legacy")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("local")
+    );
+}
+
+#[tokio::test]
+async fn h033_gc_skips_a_pending_publication_and_collects_it_later() {
+    let directory = tempfile::tempdir().expect("state directory");
+    let bucket = h020_local_bucket_store(directory.path()).await;
+    let store: Arc<dyn BlobStore> = bucket.clone();
+    let (state_directory, state) = h020_bucket_state_with_cache(
+        Some(store),
+        Arc::new(crate::blob_ops::cache::BlobReadCache::default()),
+    )
+    .await;
+    h033_insert_local_account(&state.auth.control, state_directory.path()).await;
+    let backend = state
+        .attachments
+        .blob_backend()
+        .expect("bucket backend")
+        .clone();
+    let bytes = b"pending publication bytes";
+    let hash = sha256_hex(bytes);
+    let key = object_key("local", &hash);
+    bucket.put(&key, bytes, &hash).await.expect("put object");
+    state
+        .auth
+        .control
+        .record_attachment_object(&AttachmentObject {
+            account_id: "local".to_owned(),
+            sha256: hash.clone(),
+            bytes: bytes.len() as i64,
+            backend: "local".to_owned(),
+            created_at_ms: eggui_control::now_ms() - crate::ATTACHMENT_GC_TTL_MS - 1_000,
+        })
+        .await
+        .expect("record stale object");
+
+    let pending = backend.pending.mark("local", &hash).await;
+    let response = crate::attachment_gc(state.clone()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        bucket.get(&key).await.is_ok(),
+        "GC deleted an object with an in-flight publication"
+    );
+    assert!(
+        state
+            .auth
+            .control
+            .attachment_object("local", &hash)
+            .await
+            .unwrap()
+            .is_some(),
+        "GC deleted the row of an in-flight publication"
+    );
+
+    // A young catalogue row is kept by the 24h TTL even when not pending.
+    drop(pending);
+    let young = b"young publication bytes";
+    let young_hash = sha256_hex(young);
+    let young_key = object_key("local", &young_hash);
+    bucket
+        .put(&young_key, young, &young_hash)
+        .await
+        .expect("put young object");
+    state
+        .auth
+        .control
+        .record_attachment_object(&AttachmentObject {
+            account_id: "local".to_owned(),
+            sha256: young_hash.clone(),
+            bytes: young.len() as i64,
+            backend: "local".to_owned(),
+            created_at_ms: eggui_control::now_ms(),
+        })
+        .await
+        .expect("record young object");
+    let response = crate::attachment_gc(state.clone()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        bucket.get(&young_key).await.is_ok(),
+        "GC collected an object inside the 24h TTL"
+    );
+    assert!(
+        state
+            .auth
+            .control
+            .attachment_object("local", &young_hash)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Once the mark is cleared the stale object is collected normally.
+    let response = crate::attachment_gc(state.clone()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        matches!(bucket.get(&key).await, Err(BlobError::NotFound(_))),
+        "a completed publication was not collected after its TTL"
+    );
+    assert!(
+        state
+            .auth
+            .control
+            .attachment_object("local", &hash)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn h033_gc_waits_for_a_pending_mark_after_its_snapshot() {
+    let directory = tempfile::tempdir().expect("state directory");
+    let bucket = h020_local_bucket_store(directory.path()).await;
+    let store: Arc<dyn BlobStore> = bucket.clone();
+    let (state_directory, state) = h020_bucket_state(Some(store)).await;
+    h033_insert_local_account(&state.auth.control, state_directory.path()).await;
+    let backend = state
+        .attachments
+        .blob_backend()
+        .expect("bucket backend")
+        .clone();
+    let bytes = b"gated pending publication bytes";
+    let hash = sha256_hex(bytes);
+    let key = object_key("local", &hash);
+    bucket.put(&key, bytes, &hash).await.expect("put object");
+    state
+        .auth
+        .control
+        .record_attachment_object(&AttachmentObject {
+            account_id: "local".to_owned(),
+            sha256: hash.clone(),
+            bytes: bytes.len() as i64,
+            backend: "local".to_owned(),
+            created_at_ms: eggui_control::now_ms() - crate::ATTACHMENT_GC_TTL_MS - 1_000,
+        })
+        .await
+        .expect("record stale object");
+
+    let gate = backend.pending.exclusive().await;
+    let registry = backend.pending.clone();
+    let hash_for_mark = hash.clone();
+    let mark = tokio::spawn(async move { registry.mark("local", &hash_for_mark).await });
+    tokio::task::yield_now().await;
+    let gc_state = state.clone();
+    let gc = tokio::spawn(async move { crate::attachment_gc(gc_state).await });
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    assert!(
+        !gc.is_finished(),
+        "GC must wait for the pending gate before checking and deleting"
+    );
+    drop(gate);
+    let pending = mark.await.expect("mark task joins");
+    let response = gc.await.expect("gc task joins");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        bucket.get(&key).await.is_ok(),
+        "GC deleted an object marked while it waited for the gate"
+    );
+    drop(pending);
+}
+
+struct PendingObservingStore {
+    inner: LocalBlobStore,
+    registry: Arc<crate::blob_ops::pending::PendingPublications>,
+    account_id: String,
+    writes: std::sync::atomic::AtomicUsize,
+    pending_writes: std::sync::atomic::AtomicUsize,
+}
+
+impl PendingObservingStore {
+    fn observe(&self, sha256: &str) {
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.registry.is_pending(&self.account_id, sha256) {
+            self.pending_writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+#[async_trait]
+impl BlobStore for PendingObservingStore {
+    async fn put(&self, key: &str, bytes: &[u8], sha256: &str) -> Result<ObjectStat, BlobError> {
+        self.observe(sha256);
+        self.inner.put(key, bytes, sha256).await
+    }
+
+    async fn put_file(
+        &self,
+        key: &str,
+        path: &Path,
+        sha256: &str,
+        len: u64,
+    ) -> Result<ObjectStat, BlobError> {
+        self.observe(sha256);
+        self.inner.put_file(key, path, sha256, len).await
+    }
+
+    async fn get(&self, key: &str) -> Result<Vec<u8>, BlobError> {
+        self.inner.get(key).await
+    }
+
+    async fn get_verified(&self, key: &str) -> Result<Vec<u8>, BlobError> {
+        self.inner.get_verified(key).await
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        range: crate::blob::ByteRange,
+    ) -> Result<Vec<u8>, BlobError> {
+        self.inner.get_range(key, range).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<bool, BlobError> {
+        self.inner.delete(key).await
+    }
+
+    async fn stat(&self, key: &str) -> Result<ObjectStat, BlobError> {
+        self.inner.stat(key).await
+    }
+
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectStat>, BlobError> {
+        self.inner.list_prefix(prefix).await
+    }
+}
+
+#[tokio::test]
+async fn h033_bucket_writes_are_marked_pending_before_put_and_cleared_after_publication() {
+    let directory = tempfile::tempdir().expect("state directory");
+    let registry = Arc::new(crate::blob_ops::pending::PendingPublications::new());
+    let account_id = "pending-observe";
+    let observing = Arc::new(PendingObservingStore {
+        inner: LocalBlobStore::new(directory.path().join("blobs")),
+        registry: registry.clone(),
+        account_id: account_id.to_owned(),
+        writes: 0.into(),
+        pending_writes: 0.into(),
+    });
+    let control = Arc::new(control_store(&directory).await);
+    let content = eggui_store::Store::open(directory.path().join("content.sqlite3"))
+        .await
+        .expect("open content store");
+    let attachments = crate::AttachmentStore::with_backend(
+        directory.path().join("attachments"),
+        crate::AttachmentBackend {
+            name: "s3".to_owned(),
+            store: Some(observing.clone()),
+            account_id: account_id.to_owned(),
+            content,
+            control,
+            cache: Arc::new(crate::blob_ops::cache::BlobReadCache::default()),
+            pending: registry.clone(),
+        },
+    );
+
+    // Non-staged upload put.
+    let put = attachments
+        .put("note.txt".into(), "text/plain".into(), b"put bytes")
+        .await
+        .expect("non-staged put");
+    assert!(
+        !registry.is_pending(account_id, &put.sha256),
+        "put clears its mark after the catalogue row is recorded"
+    );
+
+    // Artifact and generated/deliverable persist paths.
+    let artifact = attachments
+        .put_artifact("artifact.html".into(), b"<html>artifact</html>")
+        .await
+        .expect("artifact put");
+    assert!(!registry.is_pending(account_id, &artifact.sha256));
+    let persisted = attachments
+        .persist(
+            "generated.bin".into(),
+            crate::StoredKind::Opaque,
+            b"generated bytes",
+        )
+        .await
+        .expect("persist");
+    assert!(!registry.is_pending(account_id, &persisted.sha256));
+
+    // Staged upload: mark survives the PUT and catalogue publish, and clears
+    // only when the publication guard is disarmed (after content registration).
+    let staged_path = directory.path().join("staged.txt");
+    std::fs::write(&staged_path, b"staged plain text").expect("write staged bytes");
+    let staged_hash = sha256_hex(b"staged plain text");
+    let staged = crate::upload_staging::StagedUpload::for_test(
+        staged_path,
+        b"staged plain text".len(),
+        staged_hash,
+    )
+    .expect("wrap staged upload");
+    let (record, pending) = attachments
+        .prepare_staged("staged.txt".into(), "text/plain".into(), &staged)
+        .await
+        .expect("prepare staged publication");
+    assert!(
+        registry.is_pending(account_id, &record.sha256),
+        "the staged object stays pending after its bucket PUT"
+    );
+    attachments
+        .publish_staged(&record, &staged)
+        .await
+        .expect("publish catalogue row");
+    assert!(
+        registry.is_pending(account_id, &record.sha256),
+        "the mark stays until content registration disarms the guard"
+    );
+    drop(pending);
+    assert!(!registry.is_pending(account_id, &record.sha256));
+
+    assert_eq!(
+        observing.writes.load(std::sync::atomic::Ordering::SeqCst),
+        4
+    );
+    assert_eq!(
+        observing
+            .pending_writes
+            .load(std::sync::atomic::Ordering::SeqCst),
+        4,
+        "every bucket PUT must see its pending mark before writing"
     );
 }

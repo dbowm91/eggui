@@ -856,8 +856,8 @@ impl Store {
             self.call(move |connection| {
                 Ok(connection
                     .query_row(
-                        "SELECT id,agent_id,capability,scope_json,granted_by_agent_id,granted_at_ms,expires_at_ms,revoked_at_ms FROM agent_grants WHERE agent_id=?1 AND capability=?2 AND revoked_at_ms IS NULL ORDER BY granted_at_ms DESC,id LIMIT 1",
-                        [&root_agent_id, &capability],
+                        "SELECT id,agent_id,capability,scope_json,granted_by_agent_id,granted_at_ms,expires_at_ms,revoked_at_ms FROM agent_grants WHERE agent_id=?1 AND capability=?2 AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?3) ORDER BY granted_at_ms DESC,id LIMIT 1",
+                        params![root_agent_id, capability, now],
                         row_grant,
                     )
                     .optional()?)
@@ -1884,5 +1884,56 @@ mod tests {
             .await
             .unwrap();
         assert!(!stale_reason.is_empty());
+    }
+
+    #[tokio::test]
+    async fn expired_autonomous_grant_is_renewed_while_an_active_grant_deduplicates() {
+        let (_directory, store, root_id, _lead) = persistent_lead().await;
+        let now = 30_000;
+        let expired = store
+            .create_agent_grant(AgentGrantRequest {
+                agent_id: root_id.clone(),
+                capability: "mcp_server:notes".into(),
+                scope: json!({}),
+                grantor_agent_id: None,
+                expires_at_ms: Some(now - 1),
+                owner_configured: true,
+                now: now - 100,
+            })
+            .await
+            .unwrap();
+        assert_eq!(expired.expires_at_ms, Some(now - 1));
+
+        // The expired row no longer satisfies the existing-grant probe, so the
+        // renewal writes a fresh active grant.
+        let renewed = store
+            .grant_autonomous_capability(root_id.clone(), "mcp_server:notes".into(), json!({}), now)
+            .await
+            .unwrap();
+        assert_ne!(renewed.id, expired.id);
+        assert!(renewed.expires_at_ms.is_none());
+        assert!(
+            store
+                .agent_has_capability(
+                    root_id.clone(),
+                    "mcp_tool:notes:search".into(),
+                    json!({"metadata_hash": "hash"}),
+                    now,
+                )
+                .await
+                .unwrap()
+        );
+
+        // An active existing grant still deduplicates.
+        let again = store
+            .grant_autonomous_capability(
+                root_id.clone(),
+                "mcp_server:notes".into(),
+                json!({}),
+                now + 1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(again.id, renewed.id);
     }
 }

@@ -680,7 +680,7 @@ async fn stream_chat_task(
             }
         };
         for frame in frames {
-            if frame.data == "[DONE]" {
+            if is_done_frame(&frame.data) {
                 if !send_usage_once(&sender, &run_id, &mut sequence, &mut usage_sent).await {
                     return;
                 }
@@ -856,6 +856,12 @@ where
     D: Deserializer<'de>,
 {
     Cow::<'de, str>::deserialize(deserializer).map(Some)
+}
+
+/// A terminal frame may carry surrounding whitespace or an empty trailing
+/// data line from multiline framing; compare after trimming.
+fn is_done_frame(data: &str) -> bool {
+    data.trim() == "[DONE]"
 }
 
 fn parse_chat_frame(data: &str) -> Result<ParsedFrame, ProviderError> {
@@ -1711,6 +1717,16 @@ mod tests {
         assert!(parse_chat_frame("[DONE]").is_err());
     }
 
+    #[test]
+    fn done_frame_accepts_whitespace_and_multiline_framing() {
+        for data in ["[DONE]", " [DONE] ", "[DONE]\n", "[DONE]\r\n", "\n[DONE]\n"] {
+            assert!(is_done_frame(data), "{data:?}");
+        }
+        for data in ["[DONE]x", "", "[done]", "{}"] {
+            assert!(!is_done_frame(data), "{data:?}");
+        }
+    }
+
     fn chat_frame_fixtures() -> Vec<&'static str> {
         vec![
             r#"{"choices":[{"delta":{"content":"hello"},"finish_reason":null}]}"#,
@@ -1914,6 +1930,15 @@ mod tests {
         }
         if model == "timeout" {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+        if model == "done-variant" {
+            return sse(vec![
+                br#"data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}"#,
+                b"\r",
+                b"\n\r",
+                b"\ndata: [DONE] \r\n",
+                b"data:\n\n",
+            ]);
         }
         if model == "reporting" {
             let chunks = vec![
@@ -2395,6 +2420,45 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn done_frame_accepts_trailing_whitespace_and_multiline_framing() {
+        let (address, server, _seen) = mock_provider().await;
+        let provider = OpenAiCompatible::default();
+        let mut events = provider
+            .stream_chat(
+                mock_connection(address, "DONE variant"),
+                ChatRequest::new(
+                    "done-variant".into(),
+                    vec![ChatMessage {
+                        role: "user".into(),
+                        content: serde_json::json!("say hello"),
+                        ..Default::default()
+                    }],
+                    None,
+                ),
+                "run-done-variant".into(),
+                "conversation-test".into(),
+            )
+            .unwrap();
+        let mut received = Vec::new();
+        while let Some(event) = events.recv().await {
+            received.push(event);
+        }
+        assert_eq!(usage_events(&received), vec![(None, None)]);
+        assert!(matches!(
+            received.last().unwrap().event,
+            GenerationEventKind::Completed { .. }
+        ));
+        assert_eq!(
+            received
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        server.abort();
     }
 
     #[tokio::test]

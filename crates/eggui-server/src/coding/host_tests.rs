@@ -1305,6 +1305,162 @@ async fn shutdown_closes_the_session_and_drops_the_pipe() {
 }
 
 // ---------------------------------------------------------------------------
+// Bounded guest notifications
+// ---------------------------------------------------------------------------
+
+/// An unopened session over a raw duplex, so the test can flood turn
+/// notifications without the scripted host answering any request.
+fn raw_session() -> (TestSession, DuplexStream) {
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (read_half, write_half) = tokio::io::split(client);
+    let session = HostSession::new(read_half, write_half, vec![SECRET.to_owned()]);
+    (session, server)
+}
+
+async fn write_turn_notifications(out: &mut DuplexStream, count: usize) {
+    for index in 0..count {
+        let frame = notification(
+            "turn/text",
+            json!({
+                "sessionId": "sess-1",
+                "turnId": "turn-1",
+                "delta": format!("event-{index:03}"),
+            }),
+        );
+        let mut line = frame.to_string();
+        line.push('\n');
+        out.write_all(line.as_bytes()).await.unwrap();
+    }
+    out.flush().await.unwrap();
+}
+
+fn queued_events(session: &TestSession) -> usize {
+    session
+        .receiver
+        .try_lock()
+        .map(|events| events.len())
+        .unwrap_or(0)
+}
+
+async fn wait_for_queue_len(session: &TestSession, expected: usize) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while queued_events(session) != expected {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the notification queue reaches its bound");
+}
+
+async fn wait_until_closed(session: &TestSession) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !session.is_closed() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the session closes after EOF");
+}
+
+/// Drains the notification queue until the close marker, proving the marker is
+/// delivered after every queued notification.
+async fn drain_until_closed(session: &TestSession) -> Vec<String> {
+    let mut events = session.receiver.lock().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut deltas = Vec::new();
+    loop {
+        let event = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("draining stays bounded")
+            .expect("the session keeps its queue open");
+        if event.get("__host_closed").is_some() {
+            return deltas;
+        }
+        deltas.push(
+            event["params"]["delta"]
+                .as_str()
+                .expect("a text notification carries its delta")
+                .to_owned(),
+        );
+    }
+}
+
+fn expected_deltas(count: usize) -> Vec<String> {
+    (0..count)
+        .map(|index| format!("event-{index:03}"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_guest_notification_flood_blocks_at_the_bounded_queue_and_drains_in_order() {
+    let (session, mut guest) = raw_session();
+    let total = EVENT_CHANNEL_CAPACITY + 64;
+    write_turn_notifications(&mut guest, total).await;
+    drop(guest);
+
+    // Without a consumer the reader stops at the channel bound; the remaining
+    // frames wait in the pipe instead of growing host memory.
+    wait_for_queue_len(&session, EVENT_CHANNEL_CAPACITY).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        queued_events(&session),
+        EVENT_CHANNEL_CAPACITY,
+        "a guest can enqueue only the bounded number of notifications without a consumer"
+    );
+    assert!(
+        !session.is_closed(),
+        "the reader is blocked on backpressure, not on EOF"
+    );
+
+    let deltas = drain_until_closed(&session).await;
+    assert_eq!(
+        deltas,
+        expected_deltas(total),
+        "backpressure preserves per-session notification order"
+    );
+    assert!(session.is_closed());
+}
+
+#[tokio::test]
+async fn a_close_marker_queues_behind_a_full_notification_queue() {
+    let (session, mut guest) = raw_session();
+    write_turn_notifications(&mut guest, EVENT_CHANNEL_CAPACITY).await;
+    drop(guest);
+
+    wait_for_queue_len(&session, EVENT_CHANNEL_CAPACITY).await;
+    wait_until_closed(&session).await;
+    assert_eq!(
+        queued_events(&session),
+        EVENT_CHANNEL_CAPACITY,
+        "the close marker waits for a free slot instead of exceeding the bound or being dropped"
+    );
+
+    let deltas = drain_until_closed(&session).await;
+    assert_eq!(
+        deltas,
+        expected_deltas(EVENT_CHANNEL_CAPACITY),
+        "the awaited close marker is enqueued after the backlog"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_releases_queued_notifications() {
+    let (session, mut guest) = raw_session();
+    write_turn_notifications(&mut guest, EVENT_CHANNEL_CAPACITY + 64).await;
+    wait_for_queue_len(&session, EVENT_CHANNEL_CAPACITY).await;
+    assert!(!session.is_closed());
+
+    // No session was opened, so shutdown goes straight to dropping the pipe.
+    session.shutdown().await;
+
+    let deltas = drain_until_closed(&session).await;
+    assert!(
+        deltas.is_empty(),
+        "a closed session releases queued notifications: {deltas:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Settings, brief and result
 // ---------------------------------------------------------------------------
 
@@ -1668,8 +1824,13 @@ fn artifact_manifest_reads_names_only() {
     assert_eq!(read_artifact_manifest(root, 20), None);
 }
 
+/// Serializes the tests that run git while one of them sets an inherited
+/// `GIT_*` variable for the current process.
+static GIT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn changed_paths_reads_git_status_without_touching_the_tree() {
+    let _git = GIT_TEST_LOCK.lock().await;
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     if std::process::Command::new("git")
@@ -1696,6 +1857,84 @@ async fn changed_paths_reads_git_status_without_touching_the_tree() {
 
     let unrelated = tempfile::tempdir().unwrap();
     assert!(!changed_paths(unrelated.path(), 50).await.available);
+}
+
+#[tokio::test]
+async fn changed_paths_ignores_guest_git_config_and_inherited_git_env() {
+    let _git = GIT_TEST_LOCK.lock().await;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    if std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .map(|output| !output.status.success())
+        .unwrap_or(true)
+    {
+        assert!(!changed_paths(root, 50).await.available);
+        return;
+    }
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["init", "-q"])
+        .status()
+        .unwrap();
+    std::fs::write(root.join("a.txt"), b"a").unwrap();
+
+    // A guest-controlled `.git/config` points `core.fsmonitor` at a script
+    // that leaves a sentinel when git executes it.
+    let script = root.join(".git/fsmonitor.sh");
+    let sentinel = root.join(".git/fsmonitor.sentinel");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\ntouch '{}'\nexit 0\n", sentinel.display()),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let config = root.join(".git/config");
+    let mut settings = std::fs::read_to_string(&config).unwrap();
+    settings.push_str(&format!("\n[core]\n\tfsmonitor = {}\n", script.display()));
+    std::fs::write(&config, settings).unwrap();
+
+    // The script is live for an ordinary git invocation, so this fails if git
+    // is ever run without the hardening.
+    let probe = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    assert!(
+        sentinel.exists(),
+        "the guest fsmonitor script runs without the hardened flags"
+    );
+    std::fs::remove_file(&sentinel).unwrap();
+
+    // An inherited `GIT_*` variable from the server must not reach git; this
+    // one would make git look at a missing repository and fail.
+    let inherited = root.join(".git/elsewhere");
+    let previous = std::env::var_os("GIT_DIR");
+    // Edition 2024: mutating the process environment is unsafe.
+    unsafe {
+        std::env::set_var("GIT_DIR", &inherited);
+    }
+    let changed = changed_paths(root, 50).await;
+    match previous {
+        Some(value) => unsafe { std::env::set_var("GIT_DIR", value) },
+        None => unsafe { std::env::remove_var("GIT_DIR") },
+    }
+
+    assert!(
+        !sentinel.exists(),
+        "changed_paths must not execute the guest core.fsmonitor script"
+    );
+    assert!(changed.available);
+    assert_eq!(changed.paths, vec!["a.txt".to_owned()]);
+    assert!(!changed.truncated);
 }
 
 #[test]

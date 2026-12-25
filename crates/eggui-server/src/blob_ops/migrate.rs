@@ -65,6 +65,12 @@ pub async fn migrate_account(
         .map_err(|error| error.to_string())?
         .unwrap_or_else(|| "local".to_owned());
     let records = read_legacy_records(source_directory).await?;
+    if records.is_empty() {
+        return Err(format!(
+            "no legacy attachment records were found in {}; the account stays on {previous_backend}",
+            source_directory.display()
+        ));
+    }
     let mut report = MigrationReport {
         account_id: account_id.to_owned(),
         previous_backend,
@@ -203,7 +209,12 @@ async fn read_legacy_records(
 ) -> Result<Vec<(LegacyAttachmentRecord, Result<Vec<u8>, String>)>, String> {
     let mut entries = match fs::read_dir(directory).await {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "legacy attachment directory {} does not exist",
+                directory.display()
+            ));
+        }
         Err(error) => return Err(format!("cannot scan attachment directory: {error}")),
     };
     let mut records = Vec::new();

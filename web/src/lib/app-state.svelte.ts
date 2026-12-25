@@ -183,6 +183,9 @@ import { toasts } from './toasts.svelte';
 import { scheduledState } from './scheduled-state.svelte';
 import { botsState } from './bots-state.svelte';
 import { petState } from './pets/pet-state.svelte';
+import { ownerQueueState } from './owner-queue-state.svelte';
+import { agentsState } from './agents-state.svelte';
+import { spaceState } from './space-state.svelte';
 import { confirmDialog } from './confirm.svelte';
 import { codingWorkspaceErrorMessage } from './coding-workspaces';
 import { codingResultFromContent } from './coding-delegation';
@@ -681,6 +684,7 @@ class AppState {
   commandOpen = $state(false);
   connectionEditorOpen = $state(false);
   connectionEditorId = $state('');
+  connectionSaving = $state(false);
   connectionHasCredentials = $state(false);
   connectionError = $state('');
   connectionForm = $state<ConnectionForm>(emptyConnectionForm());
@@ -728,6 +732,11 @@ class AppState {
 
   get isGenerating(): boolean {
     return Boolean(this.activeRun && !terminalStatuses.includes(this.activeRun.status));
+  }
+
+  /** A send, retry or regenerate request is in flight; controls must not double-submit. */
+  get submitting(): boolean {
+    return this.submissionInFlight;
   }
 
   /** The live workspace count: the server summary when known, otherwise the loaded rows. */
@@ -2728,6 +2737,9 @@ class AppState {
     scheduledState.reset();
     botsState.reset();
     petState.reset();
+    ownerQueueState.reset();
+    agentsState.reset();
+    spaceState.reset();
     this.draftFolderId = null;
     this.projectHomeId = '';
     this.projectHomeChats = [];
@@ -2906,12 +2918,7 @@ class AppState {
         this.messageDraft = this.readStorage(`eggui.draft.${id}`) ?? '';
       }
     }
-    try {
-      const pending = this.readStorage(`eggui.attachments.${id}`);
-      this.pendingAttachments = pending ? JSON.parse(pending) as Attachment[] : [];
-    } catch {
-      this.pendingAttachments = [];
-    }
+    this.pendingAttachments = this.storedAttachments(`eggui.attachments.${id}`);
     await this.validatePendingAttachments();
     try {
       const [detail, snapshots] = await Promise.all([
@@ -4125,9 +4132,9 @@ class AppState {
       : [...this.selectedEvidenceIds, id].slice(0, 5);
   }
 
-  private pendingAttachmentsKey(): string {
-    return this.selectedConversationId
-      ? `eggui.attachments.${this.selectedConversationId}`
+  private pendingAttachmentsKey(ownerId = this.selectedConversationId): string {
+    return ownerId
+      ? `eggui.attachments.${ownerId}`
       : 'eggui.attachments.draft';
   }
 
@@ -4135,11 +4142,22 @@ class AppState {
     this.store(this.pendingAttachmentsKey(), JSON.stringify(this.pendingAttachments));
   }
 
+  private storedAttachments(key: string): Attachment[] {
+    try {
+      const raw = this.readStorage(key);
+      const parsed = raw ? JSON.parse(raw) as unknown : null;
+      return Array.isArray(parsed) ? parsed as Attachment[] : [];
+    } catch {
+      return [];
+    }
+  }
+
   private updateUpload(id: string, patch: Partial<AttachmentUpload>) {
     this.attachmentUploads = this.attachmentUploads.map(item => item.id === id ? { ...item, ...patch } : item);
   }
 
-  private async uploadOne(file: File) {
+  private async uploadOne(file: File, ownerId = this.selectedConversationId) {
+    const ownerKey = this.pendingAttachmentsKey(ownerId);
     const id = typeof crypto.randomUUID === 'function'
       ? crypto.randomUUID()
       : `upload-${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -4147,23 +4165,38 @@ class AppState {
     this.uploadFilesById.set(id, file);
     const controller = new AbortController();
     this.uploadControllers.set(id, controller);
+    const stillOwned = () => this.selectedConversationId === ownerId;
     try {
       const attachment = await uploadAttachment(file, {
         signal: controller.signal,
-        onProgress: (percent) => this.updateUpload(id, percent >= 100
-          ? { percent, status: 'reading' }
-          : { percent })
+        onProgress: (percent) => {
+          if (!stillOwned()) return;
+          this.updateUpload(id, percent >= 100 ? { percent, status: 'reading' } : { percent });
+        }
       });
-      this.pendingAttachments = [...this.pendingAttachments, attachment];
-      this.persistPendingAttachments();
+      if (stillOwned()) {
+        this.pendingAttachments = [...this.pendingAttachments, attachment];
+        this.persistPendingAttachments();
+      } else {
+        // The chat that started the upload owns the finished attachment even
+        // though another chat is on screen now.
+        const stored = this.storedAttachments(ownerKey);
+        if (!stored.some(item => item.id === attachment.id)) {
+          this.store(ownerKey, JSON.stringify([...stored, attachment]));
+        }
+      }
       this.attachmentUploads = this.attachmentUploads.filter(item => item.id !== id);
       this.uploadFilesById.delete(id);
     } catch (cause) {
       if (cause instanceof DOMException && cause.name === 'AbortError') {
         this.attachmentUploads = this.attachmentUploads.filter(item => item.id !== id);
         this.uploadFilesById.delete(id);
-      } else {
+      } else if (stillOwned()) {
         this.updateUpload(id, { status: 'failed', error: this.message(cause) });
+      } else {
+        // Do not leave one chat's failed upload row in another chat's composer.
+        this.attachmentUploads = this.attachmentUploads.filter(item => item.id !== id);
+        this.uploadFilesById.delete(id);
       }
     } finally {
       this.uploadControllers.delete(id);
@@ -4192,6 +4225,9 @@ class AppState {
    * early explanation; the server remains authoritative.
    */
   async uploadFiles(files: FileList | File[]) {
+    // Every file in this batch belongs to the chat that accepted it, even if
+    // the owner switches while earlier files are still uploading.
+    const ownerId = this.selectedConversationId;
     const slots = Math.max(0, maxAttachmentsPerMessage - this.pendingAttachments.length - this.attachmentUploads.filter(item => item.status === 'uploading' || item.status === 'reading').length);
     const accepted: File[] = [];
     for (const file of Array.from(files)) {
@@ -4218,7 +4254,7 @@ class AppState {
       while (cursor < accepted.length) {
         const file = accepted[cursor];
         cursor += 1;
-        await this.uploadOne(file);
+        await this.uploadOne(file, ownerId);
       }
     });
     await Promise.all(workers);
@@ -4350,9 +4386,19 @@ class AppState {
 
   async retryLastRun() {
     if (!this.activeRun || this.activeRun.status !== 'failed') return;
+    if (this.submissionInFlight || this.isGenerating) return;
+    const ownerId = this.selectedConversationId;
+    const failedRunId = this.activeRun.id;
+    this.submissionInFlight = true;
     this.runError = '';
     try {
-      const run = await createRetryRun(this.activeRun.id);
+      const run = await createRetryRun(failedRunId);
+      if (this.selectedConversationId !== ownerId) {
+        // The owner moved on while the retry was starting; the run still
+        // exists for its own conversation and is picked up when they return.
+        void this.loadConversationList();
+        return;
+      }
       this.activeRun = run;
       this.liveText = '';
       this.liveReasoning = '';
@@ -4366,7 +4412,9 @@ class AppState {
       await tick();
       void this.monitorRun(run);
     } catch (cause) {
-      this.fail(cause);
+      if (this.selectedConversationId === ownerId) this.fail(cause);
+    } finally {
+      this.submissionInFlight = false;
     }
   }
 
@@ -4385,13 +4433,23 @@ class AppState {
   }
 
   async regenerate(id: string) {
+    if (this.submissionInFlight || this.isGenerating) return;
     if (!this.selectedConnectionId || !this.selectedModelId) {
       toasts.error('Choose a connection and model before regenerating.');
       return;
     }
+    const ownerId = this.selectedConversationId;
+    const connectionId = this.selectedConnectionId;
+    const modelId = this.selectedModelId;
+    const thinkingLevel = this.selectedThinkingLevel || null;
+    this.submissionInFlight = true;
     this.runError = '';
     try {
-      const run = await regenerateMessage(id, this.selectedConnectionId, this.selectedModelId, this.selectedThinkingLevel || null);
+      const run = await regenerateMessage(id, connectionId, modelId, thinkingLevel);
+      if (this.selectedConversationId !== ownerId) {
+        void this.loadConversationList();
+        return;
+      }
       this.activeRun = run;
       this.liveText = '';
       this.liveReasoning = '';
@@ -4403,10 +4461,13 @@ class AppState {
       this.setConversationGenerating(run.conversation_id, true);
       this.usage = { input: null, output: null };
       await this.refreshCurrentConversation();
+      if (this.selectedConversationId !== ownerId) return;
       await tick();
       void this.monitorRun(run);
     } catch (cause) {
-      this.fail(cause);
+      if (this.selectedConversationId === ownerId) this.fail(cause);
+    } finally {
+      this.submissionInFlight = false;
     }
   }
 
@@ -5062,7 +5123,8 @@ class AppState {
   async sendWidgetText(text: string, focusTarget?: HTMLElement | null): Promise<boolean> {
     const value = text;
     if (!value.trim()) return false;
-    if (!this.online || !this.selectedConversationId || !this.selectedConnectionId || !this.selectedModelId || this.isGenerating || this.submissionInFlight || this.editingMessageId) {
+    const ownerId = this.selectedConversationId;
+    if (!this.online || !ownerId || !this.selectedConnectionId || !this.selectedModelId || this.isGenerating || this.submissionInFlight || this.editingMessageId) {
       toasts.error('This widget message cannot be sent right now.');
       afterFrame(() => focusTarget?.focus());
       return false;
@@ -5073,14 +5135,18 @@ class AppState {
       return false;
     }
     const conversationTitle = this.conversationDetail?.conversation.title
-      ?? this.conversations.find(item => item.id === this.selectedConversationId)?.title
+      ?? this.conversations.find(item => item.id === ownerId)?.title
       ?? 'this conversation';
     const model = this.selectedModelId || 'no model';
+    const previousDraft = this.messageDraft;
+    const previousDraftOwner = this.draftOwnerId;
+    const replacesDraft = previousDraft.trim().length > 0;
+    const replacementNote = replacesDraft ? '\n\nThis replaces the draft already in the composer.' : '';
     let confirmed = false;
     try {
       confirmed = await confirmDialog.ask({
         title: 'Send widget message',
-        message: `Send to “${conversationTitle}” using ${model}?\n\n${value}`,
+        message: `Send to “${conversationTitle}” using ${model}?${replacementNote}\n\n${value}`,
         confirmLabel: 'Send message',
         cancelLabel: 'Cancel'
       });
@@ -5091,10 +5157,23 @@ class AppState {
       afterFrame(() => focusTarget?.focus());
       return false;
     }
+    // The owner can move to another chat while the confirmation is open; a
+    // widget message must never overwrite the new chat's draft or send there.
+    if (this.selectedConversationId !== ownerId) {
+      toasts.info('The conversation changed, so the widget message was not sent.');
+      afterFrame(() => focusTarget?.focus());
+      return false;
+    }
     this.messageDraft = value;
-    this.draftOwnerId = this.selectedConversationId;
+    this.draftOwnerId = ownerId;
     const sent = await this.sendMessage();
     if (sent === false) {
+      // Restore whatever the owner had typed; a failed widget message did not
+      // replace it.
+      if (this.selectedConversationId === ownerId && this.messageDraft === value) {
+        this.messageDraft = previousDraft;
+        this.draftOwnerId = previousDraftOwner;
+      }
       afterFrame(() => focusTarget?.focus());
       return false;
     }
@@ -5311,6 +5390,7 @@ class AppState {
   }
 
   closeConnectionEditor() {
+    if (this.connectionSaving) return;
     this.connectionEditorOpen = false;
     this.connectionError = '';
     this.restoreFocus();
@@ -5334,6 +5414,8 @@ class AppState {
 
   async saveConnection(event?: SubmitEvent) {
     event?.preventDefault();
+    if (this.connectionSaving) return;
+    this.connectionSaving = true;
     this.connectionError = '';
     try {
       if (this.connectionForm.api_key.trim() && !window.isSecureContext) {
@@ -5358,6 +5440,8 @@ class AppState {
       toasts.success(`${saved.name} saved.`);
     } catch (cause) {
       this.connectionError = this.message(cause);
+    } finally {
+      this.connectionSaving = false;
     }
   }
 

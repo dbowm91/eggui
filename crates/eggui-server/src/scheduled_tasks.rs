@@ -1448,6 +1448,8 @@ pub(crate) struct PatchTaskInput {
     #[serde(default)]
     pub(crate) day_of_month: Option<i64>,
     #[serde(default)]
+    pub(crate) in_minutes: Option<i64>,
+    #[serde(default)]
     pub(crate) start_date: Option<String>,
     #[serde(default)]
     pub(crate) end_date: Option<String>,
@@ -1549,6 +1551,7 @@ pub(crate) async fn patch_task(
         || input.time.is_some()
         || input.weekdays.is_some()
         || input.day_of_month.is_some()
+        || input.in_minutes.is_some()
         || input.start_date.is_some()
         || input.end_date.is_some();
     if schedule_fields_present {
@@ -1568,7 +1571,7 @@ pub(crate) async fn patch_task(
                     .map(|mask| (0..7u32).filter(|index| mask & (1 << index) != 0).collect())
             }),
             day_of_month: input.day_of_month.or(current.day_of_month),
-            in_minutes: None,
+            in_minutes: input.in_minutes,
             start_date: input.start_date.clone(),
             end_date: input.end_date.clone().or_else(|| {
                 current

@@ -5,7 +5,7 @@ vi.mock('./api', async importOriginal => {
   return { ...actual, agentTree: vi.fn(), getAgent: vi.fn(), getTaskGroup: vi.fn(), manageAgentLifecycle: vi.fn() };
 });
 
-import { agentTree, getAgent, getTaskGroup, manageAgentLifecycle, type TaskGroupDetail } from './api';
+import { agentTree, getAgent, getTaskGroup, manageAgentLifecycle, type AgentDetail, type AgentLifecycleResult, type TaskGroupDetail } from './api';
 import { agentsState } from './agents-state.svelte';
 import type { AgentTreeNode } from './api';
 
@@ -104,4 +104,117 @@ describe('agentsState', () => {
     expect(agentsState.error).toBe('Conflict');
     expect(agentsState.actionPending).toBe(false);
   });
+
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  }
+
+  function detail(agent: AgentTreeNode): AgentDetail {
+    return {
+      agent,
+      groups: [],
+      workspace: { mode: 'share', id: null, title: null, state: null },
+      tool_policy: { tools: [], removed: [] },
+      delegation_refusals: []
+    };
+  }
+
+  it('does not roll back an older action onto the agent opened next', async () => {
+    const lead = node('lead', 'Lead', 1);
+    const other = node('other', 'Other', 1);
+    vi.mocked(agentTree).mockResolvedValue([node('root', 'Root', 0, [lead, other])]);
+    vi.mocked(getAgent).mockImplementation(async id => detail(id === 'other' ? other : lead));
+    await agentsState.load('lead');
+
+    const pending = deferred<AgentLifecycleResult>();
+    vi.mocked(manageAgentLifecycle).mockReturnValueOnce(pending.promise);
+    const acting = agentsState.manageLifecycle('lead', { action: 'pause', reason: 'test' });
+    expect(agentsState.actionPending).toBe(true);
+    expect(agentsState.tree[0].children[0].state).toBe('paused');
+
+    vi.mocked(agentTree).mockResolvedValue([other]);
+    await agentsState.load('other');
+    expect(agentsState.currentAgentId).toBe('other');
+    expect(agentsState.detail?.agent.id).toBe('other');
+
+    pending.reject(new Error('Conflict'));
+    await acting;
+
+    expect(agentsState.currentAgentId).toBe('other');
+    expect(agentsState.detail?.agent.id).toBe('other');
+    expect(agentsState.tree.map(item => item.id)).toEqual(['other']);
+    expect(agentsState.error).toBe('');
+    expect(agentsState.actionPending).toBe(false);
+  });
+
+  it('does not reload the previous agent when an action completes after a route change', async () => {
+    const lead = node('lead', 'Lead', 1);
+    const other = node('other', 'Other', 1);
+    vi.mocked(agentTree).mockResolvedValue([node('root', 'Root', 0, [lead, other])]);
+    vi.mocked(getAgent).mockImplementation(async id => detail(id === 'other' ? other : lead));
+    await agentsState.load('lead');
+
+    const pending = deferred<AgentLifecycleResult>();
+    vi.mocked(manageAgentLifecycle).mockReturnValueOnce(pending.promise);
+    const acting = agentsState.manageLifecycle('lead', { action: 'pause', reason: 'test' });
+
+    vi.mocked(agentTree).mockResolvedValue([other]);
+    await agentsState.load('other');
+    pending.resolve({});
+    await acting;
+
+    expect(vi.mocked(getAgent).mock.calls.filter(([id]) => id === 'lead')).toHaveLength(1);
+    expect(agentsState.currentAgentId).toBe('other');
+    expect(agentsState.detail?.agent.id).toBe('other');
+    expect(agentsState.tree.map(item => item.id)).toEqual(['other']);
+    expect(agentsState.actionPending).toBe(false);
+  });
+
+  it('keeps the pending flag for a newer action when an older one fails late', async () => {
+    const lead = node('lead', 'Lead', 1);
+    vi.mocked(agentTree).mockResolvedValue([node('root', 'Root', 0, [lead])]);
+    vi.mocked(getAgent).mockResolvedValue(detail(lead));
+    await agentsState.load('lead');
+
+    const first = deferred<AgentLifecycleResult>();
+    const second = deferred<AgentLifecycleResult>();
+    vi.mocked(manageAgentLifecycle).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const older = agentsState.manageLifecycle('lead', { action: 'pause', reason: 'first' });
+    const newer = agentsState.manageLifecycle('lead', { action: 'pause', reason: 'second' });
+
+    first.reject(new Error('stale conflict'));
+    await older;
+
+    expect(agentsState.error).toBe('');
+    expect(agentsState.actionPending).toBe(true);
+
+    second.resolve({});
+    await newer;
+    expect(agentsState.actionPending).toBe(false);
+    expect(agentsState.error).toBe('');
+  });
+
+  it('ignores a late action failure after reset', async () => {
+    const lead = node('lead', 'Lead', 1);
+    vi.mocked(agentTree).mockResolvedValue([node('root', 'Root', 0, [lead])]);
+    vi.mocked(getAgent).mockResolvedValue(detail(lead));
+    await agentsState.load('lead');
+
+    const pending = deferred<AgentLifecycleResult>();
+    vi.mocked(manageAgentLifecycle).mockReturnValueOnce(pending.promise);
+    const acting = agentsState.manageLifecycle('lead', { action: 'pause', reason: 'test' });
+    agentsState.reset();
+    pending.reject(new Error('late failure'));
+    await acting;
+
+    expect(agentsState.tree).toEqual([]);
+    expect(agentsState.detail).toBeNull();
+    expect(agentsState.error).toBe('');
+    expect(agentsState.actionPending).toBe(false);
+    expect(agentsState.currentAgentId).toBeNull();
+  });
+
 });

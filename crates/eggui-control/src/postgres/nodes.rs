@@ -23,12 +23,15 @@ use crate::{
 /// placements for the same account serialize while writes for different
 /// accounts do not. It is taken before the row is read, which is what makes
 /// the compare-and-swap on the generation atomic.
-async fn lock_account(transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>, account_id: &str) {
+pub(super) async fn lock_account(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account_id: &str,
+) -> Result<(), ControlError> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(account_id)
         .execute(&mut **transaction)
-        .await
-        .expect("advisory lock acquisition does not fail");
+        .await?;
+    Ok(())
 }
 
 fn node_from_row(row: &sqlx::postgres::PgRow) -> Node {
@@ -300,7 +303,7 @@ impl PostgresControl {
         now_ms: i64,
     ) -> Result<AccountPlacement, ControlError> {
         let mut transaction = self.pool().begin().await?;
-        lock_account(&mut transaction, account_id).await;
+        lock_account(&mut transaction, account_id).await?;
         let current = sqlx::query(&format!(
             "SELECT {PLACEMENT_COLUMNS} FROM account_placement WHERE account_id=$1"
         ))
@@ -424,7 +427,7 @@ impl PostgresControl {
         now_ms: i64,
     ) -> Result<bool, ControlError> {
         let mut transaction = self.pool().begin().await?;
-        lock_account(&mut transaction, account_id).await;
+        lock_account(&mut transaction, account_id).await?;
         let result = sqlx::query(
             "UPDATE account_placement SET state=$3,updated_at_ms=$4 WHERE account_id=$1 AND node_id=$2",
         )
@@ -453,7 +456,7 @@ impl PostgresControl {
     /// Record that a move finished and every hash was verified.
     pub async fn complete_move(&self, account_id: &str, now_ms: i64) -> Result<bool, ControlError> {
         let mut transaction = self.pool().begin().await?;
-        lock_account(&mut transaction, account_id).await;
+        lock_account(&mut transaction, account_id).await?;
         let result = sqlx::query(
             "UPDATE account_move SET state=$2,verified_at_ms=$3 WHERE account_id=$1 AND state=$4",
         )
@@ -481,7 +484,7 @@ impl PostgresControl {
     /// Abort a move and leave the account on its source node.
     pub async fn abort_move(&self, account_id: &str) -> Result<bool, ControlError> {
         let mut transaction = self.pool().begin().await?;
-        lock_account(&mut transaction, account_id).await;
+        lock_account(&mut transaction, account_id).await?;
         let result =
             sqlx::query("UPDATE account_move SET state='aborted' WHERE account_id=$1 AND state=$2")
                 .bind(account_id)
@@ -519,5 +522,37 @@ impl PostgresControl {
         .fetch_all(self.pool())
         .await?;
         Ok(rows.iter().map(move_from_row).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::postgres::tests::{isolated, skip};
+
+    #[tokio::test]
+    async fn advisory_lock_failure_is_returned_instead_of_panicking() {
+        let Some(guard) = isolated().await else {
+            skip("advisory lock failure propagation");
+            return;
+        };
+        let mut transaction = guard.control.pool().begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *transaction)
+            .await
+            .unwrap();
+        let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+            .bind(pid)
+            .fetch_one(guard.control.pool())
+            .await
+            .unwrap();
+        assert!(terminated);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let error = lock_account(&mut transaction, "account-lock")
+            .await
+            .expect_err("a terminated backend makes advisory lock acquisition fail");
+        assert!(!error.0.is_empty());
+        let _ = transaction.rollback().await;
+        guard.close().await;
     }
 }

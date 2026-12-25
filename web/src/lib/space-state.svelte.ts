@@ -254,6 +254,9 @@ class SpaceState {
     this.error = '';
     this.conflict = null;
     this.revisions = [];
+    this.loadingRevisions = false;
+    this.saving = false;
+    this.checklistNotice = '';
     this.pageChatLoadToken += 1;
     this.pageChats = [];
     this.pageChatsPageId = null;
@@ -336,16 +339,26 @@ class SpaceState {
       this.error = 'A page title is required.';
       return false;
     }
+    const pageId = page.id;
+    const token = this.pageToken;
+    const body = this.draftBody;
+    const stillCurrent = () => token === this.pageToken && this.current?.id === pageId;
     this.saving = true;
     this.headCheckToken += 1;
     this.error = '';
     this.conflict = null;
     try {
-      const saved = await updatePage(page.id, {
+      const saved = await updatePage(pageId, {
         title,
-        body_md: this.draftBody,
+        body_md: body,
         expected_revision: page.revision
       });
+      // The owner can open another page while the write is in flight; the
+      // saved revision belongs to this page only.
+      if (!stillCurrent()) {
+        await this.loadPages();
+        return true;
+      }
       this.current = { ...page, ...saved };
       this.draftTitle = saved.title;
       this.draftBody = saved.body_md;
@@ -354,6 +367,7 @@ class SpaceState {
       await this.loadPages();
       return true;
     } catch (cause) {
+      if (!stillCurrent()) return false;
       if (cause instanceof SpaceApiError && cause.status === 409 && cause.code === 'page_revision_conflict') {
         this.conflict = {
           currentRevision: cause.currentRevision ?? page.revision,
@@ -366,7 +380,7 @@ class SpaceState {
       }
       return false;
     } finally {
-      this.saving = false;
+      if (token === this.pageToken) this.saving = false;
     }
   }
 
@@ -379,26 +393,36 @@ class SpaceState {
   async toggleChecklist(line: number, checked: boolean, expectText: string): Promise<boolean> {
     const page = this.current;
     if (!page) return false;
+    const pageId = page.id;
+    const token = this.pageToken;
+    const stillCurrent = () => token === this.pageToken && this.current?.id === pageId;
     this.headCheckToken += 1;
     this.error = '';
     this.conflict = null;
     this.checklistNotice = '';
     try {
-      const saved = await togglePageChecklist(page.id, {
+      const saved = await togglePageChecklist(pageId, {
         expected_revision: page.revision,
         line,
         checked,
         expect_text: expectText
       });
+      if (!stillCurrent()) {
+        await this.loadPages();
+        return true;
+      }
       this.current = { ...page, ...saved };
       this.draftTitle = saved.title;
       this.draftBody = saved.body_md;
       this.draftBaseBody = saved.body_md;
       await this.loadPages();
-      this.checklistNotice =
-        (checked ? 'Checked' : 'Unchecked') + ' “' + expectText + '”. Revision ' + saved.revision + '.';
+      if (stillCurrent()) {
+        this.checklistNotice =
+          (checked ? 'Checked' : 'Unchecked') + ' “' + expectText + '”. Revision ' + saved.revision + '.';
+      }
       return true;
     } catch (cause) {
+      if (!stillCurrent()) return false;
       if (cause instanceof SpaceApiError && cause.status === 409 && cause.code === 'page_revision_conflict') {
         this.conflict = {
           currentRevision: cause.currentRevision ?? page.revision,
@@ -584,14 +608,19 @@ class SpaceState {
   }
 
   async loadRevisions(): Promise<void> {
-    if (!this.current) return;
+    const page = this.current;
+    if (!page) return;
+    const pageId = page.id;
+    const token = this.pageToken;
+    const stillCurrent = () => token === this.pageToken && this.current?.id === pageId;
     this.loadingRevisions = true;
     try {
-      this.revisions = await listPageRevisions(this.current.id, 50);
+      const revisions = await listPageRevisions(pageId, 50);
+      if (stillCurrent()) this.revisions = revisions;
     } catch (cause) {
-      this.error = messageOf(cause, 'Page revisions could not be loaded.');
+      if (stillCurrent()) this.error = messageOf(cause, 'Page revisions could not be loaded.');
     } finally {
-      this.loadingRevisions = false;
+      if (stillCurrent()) this.loadingRevisions = false;
     }
   }
 
@@ -617,21 +646,26 @@ class SpaceState {
   async createAssetReference(asset: { attachment_id: string; name: string; media_type: string; caption?: string | null }): Promise<PageAsset | null> {
     const page = this.current;
     if (!page) return null;
+    const pageId = page.id;
+    const token = this.pageToken;
+    const stillCurrent = () => token === this.pageToken && this.current?.id === pageId;
     const href = pageAttachmentUrl(asset.attachment_id);
     if (!href) {
       this.error = 'This file has an invalid attachment id and cannot be inserted.';
       return null;
     }
     try {
-      const row = await attachPageAsset(page.id, { attachment_id: asset.attachment_id, caption: asset.caption ?? null });
+      const row = await attachPageAsset(pageId, { attachment_id: asset.attachment_id, caption: asset.caption ?? null });
       const savedRow: PageAsset = { ...row, name: asset.name, media_type: asset.media_type };
-      if (!page.assets.some(item => item.attachment_id === savedRow.attachment_id)) {
-        this.current = { ...page, assets: [...page.assets, savedRow] };
+      if (!stillCurrent()) return savedRow;
+      const latest = this.current!;
+      if (!latest.assets.some(item => item.attachment_id === savedRow.attachment_id)) {
+        this.current = { ...latest, assets: [...latest.assets, savedRow] };
       }
       this.error = '';
       return savedRow;
     } catch (cause) {
-      this.error = messageOf(cause, 'The file could not be inserted.');
+      if (stillCurrent()) this.error = messageOf(cause, 'The file could not be inserted.');
       return null;
     }
   }
@@ -639,13 +673,16 @@ class SpaceState {
   async addAssetReference(asset: { attachment_id: string; name: string; media_type: string; caption?: string | null }): Promise<boolean> {
     const page = this.current;
     if (!page) return false;
+    const pageId = page.id;
+    const token = this.pageToken;
+    const stillCurrent = () => token === this.pageToken && this.current?.id === pageId;
     const href = pageAttachmentUrl(asset.attachment_id);
     if (!href) {
       this.error = 'This file has an invalid attachment id and cannot be inserted.';
       return false;
     }
     const savedRow = await this.createAssetReference(asset);
-    if (!savedRow) return false;
+    if (!savedRow || !stillCurrent()) return false;
     const label = markdownLabel(asset.name || 'file');
     const isRaster = /^image\/(?:png|jpeg|gif|webp|avif)$/i.test(asset.media_type);
     const reference = (isRaster ? '![' + label + '](' + href + ')' : '[' + label + '](' + href + ')');
@@ -657,11 +694,16 @@ class SpaceState {
   async removeAsset(attachmentId: string): Promise<void> {
     const page = this.current;
     if (!page) return;
+    const pageId = page.id;
+    const token = this.pageToken;
+    const stillCurrent = () => token === this.pageToken && this.current?.id === pageId;
     try {
-      await detachPageAsset(page.id, attachmentId);
-      this.current = { ...page, assets: page.assets.filter(asset => asset.attachment_id !== attachmentId) };
+      await detachPageAsset(pageId, attachmentId);
+      if (!stillCurrent()) return;
+      const latest = this.current!;
+      this.current = { ...latest, assets: latest.assets.filter(asset => asset.attachment_id !== attachmentId) };
     } catch (cause) {
-      this.error = messageOf(cause, 'The file reference could not be removed.');
+      if (stillCurrent()) this.error = messageOf(cause, 'The file reference could not be removed.');
     }
   }
 
@@ -820,6 +862,54 @@ class SpaceState {
   async exportMarkdown(): Promise<string> {
     if (!this.current) throw new Error('Choose a page to export.');
     return exportPageMarkdown(this.current.id, true);
+  }
+
+  /**
+   * Drop every page and in-flight result when the signed-in workspace ends.
+   *
+   * Every token moves, so a late response from the previous workspace cannot
+   * paint over the next one's pages, drafts, revisions or flags.
+   */
+  reset(): void {
+    this.loadToken += 1;
+    this.pageToken += 1;
+    this.sourceLoadToken += 1;
+    this.proposalLoadToken += 1;
+    this.pageChatLoadToken += 1;
+    this.headCheckToken += 1;
+    this.openPromise = null;
+    this.pages = [];
+    this.current = null;
+    this.draftTitle = '';
+    this.draftBody = '';
+    this.draftBaseBody = '';
+    this.headNotice = '';
+    this.revisions = [];
+    this.sources = [];
+    this.proposals = [];
+    this.proposalBaseRevisions = [];
+    this.sourcesError = '';
+    this.proposalsError = '';
+    this.loadingSources = false;
+    this.loadingProposals = false;
+    this.addingSource = false;
+    this.applyingProposalId = null;
+    this.rejectingProposalId = null;
+    this.autoApplyBusy = false;
+    this.appliedProposalRevision = null;
+    this.livingPageId = null;
+    this.pageChats = [];
+    this.pageChatsPageId = null;
+    this.loadingPageChats = false;
+    this.pageChatsError = '';
+    this.loading = false;
+    this.loadingRevisions = false;
+    this.saving = false;
+    this.error = '';
+    this.conflict = null;
+    this.checklistNotice = '';
+    this.showArchived = false;
+    this.expandedPageIds = [];
   }
 }
 

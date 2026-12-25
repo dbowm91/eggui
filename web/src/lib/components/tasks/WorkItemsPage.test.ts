@@ -115,4 +115,42 @@ describe('WorkItemsPage listbox', () => {
       expect.any(AbortSignal)
     );
   });
+
+  it('pages past the old four-page cap to reveal a deep-linked work item', async () => {
+    vi.mocked(listOwnerWorkItems).mockImplementation(async query => {
+      const cursor = query?.cursor;
+      const page = cursor ? Number(cursor.slice(1)) : 1;
+      const start = (page - 1) * 25 + 1;
+      return {
+        items: Array.from({ length: 25 }, (_, index) => workItem(start + index)),
+        next_cursor: page < 6 ? 'p' + (page + 1) : null
+      };
+    });
+
+    render(WorkItemsPage, { props: { itemId: 'item-130' } });
+
+    const listbox = await screen.findByRole('listbox', { name: 'Work items' });
+    await waitFor(() => expect(listbox.getAttribute('aria-activedescendant')).toBe('work-item-option-item-130'));
+    expect(screen.getByRole('heading', { name: 'Work item 130' })).toBeTruthy();
+    expect(listOwnerWorkItems).toHaveBeenCalledTimes(6);
+  });
+
+  it('shows a notice when a deep-linked work item is absent from the exhausted list', async () => {
+    vi.mocked(listOwnerWorkItems).mockImplementation(async query => {
+      const cursor = query?.cursor;
+      const page = cursor ? Number(cursor.slice(1)) : 1;
+      const start = (page - 1) * 25 + 1;
+      return {
+        items: Array.from({ length: 25 }, (_, index) => workItem(start + index)),
+        next_cursor: page < 2 ? 'p2' : null
+      };
+    });
+
+    render(WorkItemsPage, { props: { itemId: 'item-999' } });
+
+    await screen.findByRole('listbox', { name: 'Work items' });
+    await waitFor(() => expect(screen.getByText('The linked work item was not found in the current list.')).toBeTruthy());
+    expect(listOwnerWorkItems).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole('heading', { name: 'Work item 1' })).toBeTruthy();
+  });
 });

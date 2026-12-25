@@ -58,6 +58,7 @@ class AgentsState {
   error = $state('');
   currentAgentId: string | null = null;
   private requestVersion = 0;
+  private actionVersion = 0;
 
   async load(agentId: string | null = null): Promise<void> {
     const version = ++this.requestVersion;
@@ -124,6 +125,7 @@ class AgentsState {
 
   reset(): void {
     this.requestVersion += 1;
+    this.actionVersion += 1;
     this.tree = [];
     this.detail = null;
     this.groupDetails = [];
@@ -167,20 +169,30 @@ class AgentsState {
 
   private async runAction(id: string | null, action: () => Promise<unknown>, lifecycle?: OwnerLifecycleRequest['action'], input?: OwnerLifecycleRequest): Promise<void> {
     const routeAgentId = this.currentAgentId;
+    const requestVersion = this.requestVersion;
+    const actionVersion = ++this.actionVersion;
     const previousTree = this.tree;
     const previousDetail = this.detail;
+    // The owner can open another agent (or a newer load/action can start)
+    // while the request is in flight; a late result must not restore the old
+    // tree over the new route or clear a newer action's pending flag.
+    const stillOwnsRoute = () => actionVersion === this.actionVersion
+      && routeAgentId === this.currentAgentId
+      && requestVersion === this.requestVersion;
     this.actionPending = true;
     this.error = '';
     if (id && lifecycle) this.optimisticLifecycle(id, lifecycle, input);
     try {
       await action();
-      if (routeAgentId === this.currentAgentId) await this.load(routeAgentId);
+      if (stillOwnsRoute()) await this.load(routeAgentId);
     } catch (cause) {
-      this.tree = previousTree;
-      this.detail = previousDetail;
-      this.error = cause instanceof Error ? cause.message : 'The agent action could not be completed.';
+      if (stillOwnsRoute()) {
+        this.tree = previousTree;
+        this.detail = previousDetail;
+        this.error = cause instanceof Error ? cause.message : 'The agent action could not be completed.';
+      }
     } finally {
-      this.actionPending = false;
+      if (actionVersion === this.actionVersion) this.actionPending = false;
     }
   }
 }

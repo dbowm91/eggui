@@ -310,6 +310,29 @@ impl PostgresControl {
         Ok(result.rows_affected() == 1)
     }
 
+    /// Return a leased item to the queue on its owning node, fenced by the
+    /// claim generation.
+    pub async fn redirect_work_item(
+        &self,
+        id: &str,
+        owner: &str,
+        attempts: i64,
+        node_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, ControlError> {
+        let result = sqlx::query(
+            "UPDATE work_items SET node_id=$4,state='queued',attempts=CASE WHEN attempts>0 THEN attempts-1 ELSE 0 END,lease_owner=NULL,lease_until_ms=NULL,last_error=NULL,updated_at_ms=$5 WHERE id=$1 AND state='leased' AND lease_owner=$2 AND attempts=$3",
+        )
+        .bind(id)
+        .bind(owner)
+        .bind(attempts)
+        .bind(node_id)
+        .bind(now_ms)
+        .execute(self.pool())
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     /// Cancel an item and clear any lease it holds.
     pub async fn cancel_work_item(&self, id: &str) -> Result<bool, ControlError> {
         let result = sqlx::query(

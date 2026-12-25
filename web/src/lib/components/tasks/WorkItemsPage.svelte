@@ -29,6 +29,7 @@
     verification: ''
   })));
   let requestedItemId = $state<string | null>(untrack(() => itemId));
+  let requestedNotFound = $state(false);
   let firstLinkEffect = true;
   let rows = $state<OwnerWorkItemRow[]>([]);
   let selectedId = $state<string | null>(null);
@@ -115,17 +116,22 @@
 
   async function loadUntilRequested(targetId: string): Promise<void> {
     const generation = requestGeneration;
-    for (let page = 0; page < 4 && nextCursor && !rows.some(item => item.id === targetId); page += 1) {
-      if (generation !== requestGeneration) return;
+    const maxPages = 200;
+    let pages = 0;
+    while (generation === requestGeneration && nextCursor && !rows.some(item => item.id === targetId) && pages < maxPages) {
+      pages += 1;
       await loadPage(false);
+      if (error) return;
     }
     if (generation !== requestGeneration) return;
     if (rows.some(item => item.id === targetId)) {
       selectedId = targetId;
       requestedItemId = null;
+      requestedNotFound = false;
       revealSelected(targetId);
     } else {
       requestedItemId = null;
+      requestedNotFound = true;
     }
   }
 
@@ -159,6 +165,7 @@
       controller?.abort();
       controller = new AbortController();
       requestGeneration += 1;
+      requestedNotFound = false;
       rows = [];
       nextCursor = null;
       selectedId = null;
@@ -182,6 +189,7 @@
       if (targetId && rows.some(item => item.id === targetId)) {
         selectedId = targetId;
         requestedItemId = null;
+        requestedNotFound = false;
         revealSelected(targetId);
       } else {
         if (!selectedId || !rows.some(item => item.id === selectedId)) {
@@ -189,7 +197,10 @@
         }
         if (targetId) {
           if (nextCursor) pendingTarget = targetId;
-          else requestedItemId = null;
+          else {
+            requestedItemId = null;
+            requestedNotFound = true;
+          }
         }
       }
     } catch (cause) {
@@ -286,6 +297,10 @@
       <button class="btn btn--secondary" type="button" disabled={loading} onclick={clearFilters}>Clear filters</button>
     {/if}
   </form>
+
+  {#if requestedNotFound}
+    <p class="work-items-status" role="status">The linked work item was not found in the current list.</p>
+  {/if}
 
   {#if error}
     <section class="work-items-error" role="alert"><p>{error}</p><button class="btn btn--secondary" type="button" onclick={() => void loadPage(true)}>Retry</button></section>

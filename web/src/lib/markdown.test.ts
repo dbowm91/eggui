@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { renderMarkdown, renderMarkdownDocument } from './markdown';
+import { inlineMarkdownFromHtml, renderInlineMarkdown, renderMarkdown, renderMarkdownDocument } from './markdown';
 import type { WebEvidence } from './api';
 
 function evidence(): WebEvidence {
@@ -82,6 +82,20 @@ describe('markdown rendering', () => {
     expect(external?.getAttribute('href')).toBe('https://example.com');
     expect(external?.getAttribute('target')).toBe('_blank');
     expect(external?.getAttribute('rel')).toBe('noopener noreferrer');
+  });
+
+  it('unwraps unsafe inline link schemes and preserves safe http(s)/relative links', () => {
+    const markdown = inlineMarkdownFromHtml('<a href="javascript:alert(1)">bad</a> and <a href="https://example.com/x">good</a> and <a href="/docs">docs</a> and <a href="data:text/html,hi">data</a>');
+    expect(markdown).toBe('bad and [good](https://example.com/x) and [docs](/docs) and data');
+  });
+
+  it('round-trips inline code containing literal backticks and edge spaces', () => {
+    const markdown = inlineMarkdownFromHtml('<code>`</code> <code>a`b</code> <code>  spaced  </code>');
+    expect(markdown).toBe('`` ` `` ``a`b`` `   spaced   `');
+    const container = document.createElement('div');
+    container.innerHTML = renderInlineMarkdown(markdown);
+    const codes = Array.from(container.querySelectorAll('code')).map(code => code.textContent);
+    expect(codes).toEqual(['`', 'a`b', '  spaced  ']);
   });
 
   it('keeps default chat rendering byte-identical', () => {

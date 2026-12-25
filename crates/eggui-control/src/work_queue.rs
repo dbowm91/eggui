@@ -366,6 +366,33 @@ impl SqliteControl {
         .await
     }
 
+    /// Return a leased item to the queue on its owning node, fenced by the
+    /// claim generation.
+    ///
+    /// Only the caller that still holds the live claim may redirect the item.
+    /// The row keeps its due time so the owning node can claim it, and the
+    /// attempt is not consumed by the redirect.
+    pub async fn redirect_work_item(
+        &self,
+        id: &str,
+        owner: &str,
+        attempts: i64,
+        node_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, ControlError> {
+        let id = id.to_owned();
+        let owner = owner.to_owned();
+        let node_id = node_id.to_owned();
+        self.call(move |connection| {
+            let changed = connection.execute(
+                "UPDATE work_items SET node_id=?4,state='queued',attempts=CASE WHEN attempts>0 THEN attempts-1 ELSE 0 END,lease_owner=NULL,lease_until_ms=NULL,last_error=NULL,updated_at_ms=?5 WHERE id=?1 AND state='leased' AND lease_owner=?2 AND attempts=?3",
+                rusqlite::params![id, owner, attempts, node_id, now_ms],
+            )?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+
     /// Cancel an item and clear any lease it holds.
     pub async fn cancel_work_item(&self, id: &str) -> Result<bool, ControlError> {
         let id = id.to_owned();

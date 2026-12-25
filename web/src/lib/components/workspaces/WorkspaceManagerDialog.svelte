@@ -42,6 +42,7 @@
   let selected = $state<Record<string, boolean>>({});
   let failures = $state<CodingWorkspaceFilesDeleteFailure[]>([]);
   let deletingFiles = $state(false);
+  let scanToken = 0;
   let confirmButton = $state<HTMLButtonElement | null>(null);
   let focusRequest = '';
   const rowElements = new Map<string, HTMLElement>();
@@ -74,6 +75,18 @@
   const selectedCount = $derived(Object.values(selected).filter(Boolean).length);
   const runtimeReady = $derived(app.codingRuntime?.setup_state === 'ready');
 
+  // Drop every artifact scan result and invalidate any scan still in flight.
+  function clearArtifactState() {
+    scanToken += 1;
+    scanning = false;
+    artifacts = [];
+    rootEntries = [];
+    scanTruncated = false;
+    selected = {};
+    failures = [];
+    app.resetCodingWorkspaceFiles();
+  }
+
   // The list is loaded only while the dialog is open; it is never part of the boot path.
   $effect(() => {
     const open = app.codingWorkspaceManagerOpen;
@@ -81,20 +94,14 @@
       opened = true;
       pendingDelete = '';
       cleaningId = '';
-      selected = {};
-      failures = [];
-      app.resetCodingWorkspaceFiles();
+      clearArtifactState();
       void app.loadCodingWorkspaces();
     } else if (!open && opened) {
       opened = false;
       focusRequest = '';
       pendingDelete = '';
       cleaningId = '';
-      selected = {};
-      failures = [];
-      artifacts = [];
-      rootEntries = [];
-      app.resetCodingWorkspaceFiles();
+      clearArtifactState();
     }
   });
 
@@ -154,7 +161,7 @@
   function requestDelete(workspace: CodingWorkspace) {
     if (workspace.active) return;
     cleaningId = '';
-    app.resetCodingWorkspaceFiles();
+    clearArtifactState();
     pendingDelete = workspace.id;
   }
 
@@ -166,24 +173,23 @@
   async function toggleClean(workspace: CodingWorkspace) {
     if (cleaningId === workspace.id) {
       cleaningId = '';
-      app.resetCodingWorkspaceFiles();
+      clearArtifactState();
       return;
     }
+    if (deletingFiles) return;
     pendingDelete = '';
     cleaningId = workspace.id;
-    selected = {};
-    failures = [];
-    artifacts = [];
-    rootEntries = [];
-    scanTruncated = false;
-    app.resetCodingWorkspaceFiles();
+    clearArtifactState();
     await scan(workspace.id);
   }
 
   async function scan(id: string) {
+    const token = ++scanToken;
     scanning = true;
     try {
       const tree = await scanCodingWorkspaceArtifacts(path => app.loadCodingWorkspaceFiles(id, path));
+      // The panel may have moved to another workspace (or closed) while the scan ran.
+      if (token !== scanToken || cleaningId !== id) return;
       artifacts = tree.artifacts;
       rootEntries = tree.root;
       scanTruncated = tree.truncated;
@@ -192,7 +198,7 @@
         Object.entries(selected).filter(([path, on]) => on && present.has(path))
       );
     } finally {
-      scanning = false;
+      if (token === scanToken) scanning = false;
     }
   }
 
@@ -202,10 +208,11 @@
 
   async function deleteSelected(id: string) {
     const paths = Object.entries(selected).filter(([, on]) => on).map(([path]) => path);
-    if (!paths.length || deletingFiles) return;
+    if (!paths.length || deletingFiles || scanning || cleaningId !== id) return;
     deletingFiles = true;
     try {
       const result = await app.deleteCodingWorkspaceFiles(id, paths);
+      if (cleaningId !== id) return;
       failures = result?.failed ?? [];
       selected = Object.fromEntries(failures.map(failure => [failure.path, true]));
       await scan(id);
@@ -215,10 +222,11 @@
   }
 
   async function deleteEntry(id: string, path: string) {
-    if (deletingFiles) return;
+    if (deletingFiles || scanning || cleaningId !== id) return;
     deletingFiles = true;
     try {
       const result = await app.deleteCodingWorkspaceFiles(id, [path]);
+      if (cleaningId !== id) return;
       failures = result?.failed ?? [];
       await scan(id);
     } finally {
@@ -366,7 +374,7 @@
                         <Button
                           variant="secondary"
                           size="sm"
-                          disabled={busy}
+                          disabled={busy || deletingFiles}
                           onclick={() => void toggleClean(workspace)}
                         >
                           <Eraser class="icon-sm" aria-hidden="true" />
@@ -441,7 +449,8 @@
                         <Button
                           variant="ghost"
                           size="sm"
-                          onclick={() => { cleaningId = ''; app.resetCodingWorkspaceFiles(); }}
+                          disabled={deletingFiles}
+                          onclick={() => { cleaningId = ''; clearArtifactState(); }}
                         >
                           Close
                         </Button>
@@ -468,7 +477,7 @@
                           <Button
                             variant="danger"
                             size="sm"
-                            disabled={deletingFiles || selectedCount === 0}
+                            disabled={deletingFiles || scanning || selectedCount === 0}
                             onclick={() => void deleteSelected(workspace.id)}
                           >
                             <Trash2 class="icon-sm" aria-hidden="true" />
@@ -495,7 +504,7 @@
                                   variant="ghost"
                                   size="sm"
                                   label="Delete {entry.name}"
-                                  disabled={deletingFiles}
+                                  disabled={deletingFiles || scanning}
                                   onclick={() => void deleteEntry(workspace.id, entry.name)}
                                 >
                                   <Trash2 class="icon-sm" aria-hidden="true" />

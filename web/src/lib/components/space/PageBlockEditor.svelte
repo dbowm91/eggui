@@ -55,6 +55,8 @@
   let pendingKind = $state<PageBlockKind>('paragraph');
   /** The block that should take the focus, the way a new block does in an editor. */
   let autofocusPosition = $state<number | null>(null);
+  /** The body and pending state captured when the focused block started editing. */
+  let editOrigin: { position: number; body: string; pending: boolean } | null = null;
 
   $effect(() => {
     if (body === appliedBody) return;
@@ -264,6 +266,31 @@
     if (isPending(position)) commitPending(position, inline);
     else commitBlock(position, inline);
   }
+
+  function beginEditing(position: number, block: PageBlock): void {
+    editOrigin = { position, body: draftBody, pending: isPending(position) };
+    onEditingChange?.(block);
+  }
+
+  function endEditing(): void {
+    editOrigin = null;
+    onEditingChange?.(null);
+  }
+
+  /** Escape restored this block's original body and any pending block is dropped. */
+  function cancelEditing(position: number): void {
+    const origin = editOrigin;
+    editOrigin = null;
+    if (origin?.pending) {
+      pendingAfter = null;
+      pendingInline = '';
+      autofocusPosition = null;
+    }
+    if (origin && origin.position === position && draftBody !== origin.body) {
+      applyBody(origin.body);
+    }
+    onEditingChange?.(null);
+  }
 </script>
 
 <div class="page-blocks">
@@ -318,8 +345,9 @@
             oncommit={inline => commit(position, inline)}
             onsplit={(before, after) => splitBlock(position, before, after)}
             onremove={() => deleteBlock(position)}
-            onfocus={() => onEditingChange?.(block)}
-            onblur={() => onEditingChange?.(null)}
+            onfocus={() => beginEditing(position, block)}
+            oncancel={() => cancelEditing(position)}
+            onblur={() => endEditing()}
           />
         </div>
       {:else if block.kind === 'quote'}
@@ -335,8 +363,9 @@
           oncommit={inline => commit(position, inline)}
           onsplit={(before, after) => splitBlock(position, before, after)}
           onremove={() => deleteBlock(position)}
-          onfocus={() => onEditingChange?.(block)}
-          onblur={() => onEditingChange?.(null)}
+          onfocus={() => beginEditing(position, block)}
+          oncancel={() => cancelEditing(position)}
+          onblur={() => endEditing()}
         />
       {:else if block.kind === 'bulleted' || block.kind === 'numbered'}
         <div class="page-block-row">
@@ -353,8 +382,9 @@
           oncommit={inline => commit(position, inline)}
           onsplit={(before, after) => splitBlock(position, before, after)}
           onremove={() => deleteBlock(position)}
-          onfocus={() => onEditingChange?.(block)}
-          onblur={() => onEditingChange?.(null)}
+          onfocus={() => beginEditing(position, block)}
+          oncancel={() => cancelEditing(position)}
+          onblur={() => endEditing()}
         />
         </div>
       {:else if block.kind === 'paragraph'}
@@ -370,8 +400,9 @@
           oncommit={inline => commit(position, inline)}
           onsplit={(before, after) => splitBlock(position, before, after)}
           onremove={() => deleteBlock(position)}
-          onfocus={() => onEditingChange?.(block)}
-          onblur={() => onEditingChange?.(null)}
+          onfocus={() => beginEditing(position, block)}
+          oncancel={() => cancelEditing(position)}
+          onblur={() => endEditing()}
         />
       {:else if block.kind === 'divider'}
         <hr class="page-block-divider" />

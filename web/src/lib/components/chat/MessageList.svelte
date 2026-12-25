@@ -175,7 +175,7 @@
         <div>
           <p class="run-error-message">{app.runError}</p>
           {#if app.activeRun?.status === 'failed'}
-            <button class="btn btn--secondary btn--sm retry-button" type="button" onclick={() => void app.retryLastRun()}>
+            <button class="btn btn--secondary btn--sm retry-button" type="button" disabled={app.isGenerating || app.submitting} onclick={() => void app.retryLastRun()}>
               <RotateCcw class="icon-sm" aria-hidden="true" /> Retry response
             </button>
           {/if}

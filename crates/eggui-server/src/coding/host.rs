@@ -76,6 +76,10 @@ pub const ACTIVITY_INTERVAL: Duration = Duration::from_secs(1);
 /// Bounded capacity of the coding-progress channel. One slot stays reserved
 /// for the final label so a burst can never crowd it out.
 pub const PROGRESS_CHANNEL_CAPACITY: usize = 64;
+/// Bounded capacity of the per-session guest notification queue. When full,
+/// the reader stops draining the pipe until the turn pump catches up, so a
+/// notification flood backpressures the guest instead of growing host memory.
+pub const EVENT_CHANNEL_CAPACITY: usize = 64;
 /// One label is a single bounded line.
 pub const MAX_ACTIVITY_LABEL_CHARS: usize = 240;
 
@@ -1156,8 +1160,8 @@ pub struct HostSession<W> {
     closed: AtomicBool,
     protocol_violation: AtomicBool,
     projection: StdMutex<Projection>,
-    events: mpsc::UnboundedSender<Value>,
-    receiver: Mutex<mpsc::UnboundedReceiver<Value>>,
+    events: mpsc::Sender<Value>,
+    receiver: Mutex<mpsc::Receiver<Value>>,
     stderr: StdMutex<StderrRing>,
     redactions: Vec<String>,
     session_id: StdMutex<Option<String>>,
@@ -1175,7 +1179,7 @@ where
     where
         R: AsyncRead + Send + Unpin + 'static,
     {
-        let (events, receiver) = mpsc::unbounded_channel();
+        let (events, receiver) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let session = Arc::new(HostSession {
             writer: Mutex::new(Some(writer)),
             router: StdMutex::new(RequestRouter::default()),
@@ -1212,7 +1216,7 @@ where
                 for event in buffer.feed(&chunk[..count]) {
                     match event {
                         FrameEvent::Frame(text) => {
-                            if !session.handle_frame(&text) {
+                            if !session.handle_frame(&text).await {
                                 session.protocol_violation.store(true, Ordering::SeqCst);
                                 break 'read;
                             }
@@ -1237,8 +1241,10 @@ where
     }
 
     /// Route one frame. `false` means the stream cannot be resynchronized and
-    /// the connection must be dropped.
-    fn handle_frame(&self, text: &str) -> bool {
+    /// the connection must be dropped. Turn notifications await a slot in the
+    /// bounded queue, so a full queue blocks the reader (and the guest) instead
+    /// of growing host memory.
+    async fn handle_frame(&self, text: &str) -> bool {
         let Some(incoming) = parse_incoming(text) else {
             tracing::debug!("coding host received an unparseable frame");
             return false;
@@ -1258,7 +1264,8 @@ where
                     // additive notification kind is harmless.
                     let _ = self
                         .events
-                        .send(json!({ "method": method, "params": params }));
+                        .send(json!({ "method": method, "params": params }))
+                        .await;
                 } else {
                     tracing::debug!("coding host ignored notification {method}");
                 }
@@ -1275,7 +1282,19 @@ where
     fn mark_closed(&self) {
         self.closed.store(true, Ordering::SeqCst);
         self.fail_all();
-        let _ = self.events.send(closed_event());
+        // The close marker must trail the queued notifications, and callers
+        // (a failed write, shutdown) must not block on a full queue. `try_send`
+        // covers the common case; when the queue is full a task waits for the
+        // next free slot and enqueues the marker after the backlog.
+        match self.events.try_send(closed_event()) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let events = self.events.clone();
+                tokio::spawn(async move {
+                    let _ = events.send(closed_event()).await;
+                });
+            }
+        }
     }
 
     fn fail_all(&self) {
@@ -1523,6 +1542,12 @@ where
         self.writer.lock().await.take();
         if let Some(handle) = lock_std(&self.reader).take() {
             handle.abort();
+        }
+        // A closed session never pumps again: release whatever is still queued
+        // so a bounded backlog does not outlive the pipe. `try_lock` keeps a
+        // concurrent pump from blocking shutdown.
+        if let Ok(mut events) = self.receiver.try_lock() {
+            while events.try_recv().is_ok() {}
         }
         self.mark_closed();
     }

@@ -935,7 +935,7 @@ impl SqliteControl {
         let session_id = session_id.to_owned();
         self.call(move |connection| {
             connection.execute(
-                "UPDATE sessions SET last_seen_at_ms = ?2, expires_at_ms = ?3 WHERE id = ?1",
+                "UPDATE sessions SET last_seen_at_ms = MAX(last_seen_at_ms, ?2), expires_at_ms = MAX(expires_at_ms, ?3) WHERE id = ?1 AND revoked_at_ms IS NULL AND expires_at_ms > ?2",
                 rusqlite::params![session_id, last_seen_at_ms, expires_at_ms],
             )?;
             Ok(())

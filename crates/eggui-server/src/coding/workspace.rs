@@ -853,19 +853,35 @@ pub struct ChangedPaths {
 /// Read `git status --porcelain` for the workspace root, host-side, with a
 /// bounded timeout and a bounded path list. This only reads; it never stages,
 /// commits or rewrites anything CodeGG produced.
+///
+/// The workspace is guest-writable, so its `.git/config` is untrusted input:
+/// git runs with a scrubbed environment (no server `GIT_*` variables), with
+/// guest hooks, fsmonitor, pager and optional index locks disabled, so a
+/// planted config cannot execute a host program while this runs.
 pub async fn changed_paths(root: &Path, limit: usize) -> ChangedPaths {
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        tokio::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .arg("status")
-            .arg("--porcelain=v1")
-            .arg("-z")
-            .arg("--untracked-files=normal")
-            .output(),
-    )
-    .await;
+    let mut command = tokio::process::Command::new("git");
+    command
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_PAGER", "cat")
+        .arg("--no-optional-locks")
+        .arg("-c")
+        .arg("core.fsmonitor=false")
+        .arg("-c")
+        .arg("core.hooksPath=/dev/null")
+        .arg("-c")
+        .arg("core.pager=cat")
+        .arg("-C")
+        .arg(root)
+        .arg("status")
+        .arg("--porcelain=v1")
+        .arg("-z")
+        .arg("--untracked-files=normal");
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output()).await;
     let Ok(Ok(output)) = output else {
         return ChangedPaths::default();
     };

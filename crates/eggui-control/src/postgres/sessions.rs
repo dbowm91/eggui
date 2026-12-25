@@ -46,7 +46,9 @@ impl PostgresControl {
         last_seen_at_ms: i64,
         expires_at_ms: i64,
     ) -> Result<(), ControlError> {
-        sqlx::query("UPDATE sessions SET last_seen_at_ms = $2, expires_at_ms = $3 WHERE id = $1")
+        sqlx::query(
+            "UPDATE sessions SET last_seen_at_ms = GREATEST(last_seen_at_ms, $2), expires_at_ms = GREATEST(expires_at_ms, $3) WHERE id = $1 AND revoked_at_ms IS NULL AND expires_at_ms > $2",
+        )
             .bind(session_id)
             .bind(last_seen_at_ms)
             .bind(expires_at_ms)

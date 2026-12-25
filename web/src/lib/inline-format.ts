@@ -15,6 +15,21 @@ const TAGS: Record<InlineFormat, string> = {
   code: 'code'
 };
 
+/**
+ * Allow only http(s) links and scheme-less relative targets in page Markdown.
+ *
+ * Unsupported schemes (javascript:, data:, vbscript:, etc.) are rejected before
+ * they ever reach stored Markdown; serialization unwraps them to their text.
+ */
+export function safeInlineLinkHref(raw: string): string | null {
+  const href = raw.trim();
+  if (!href || /[\u0000-\u001f\u007f]/.test(href)) return null;
+  const scheme = href.match(/^([a-z][a-z0-9+.-]*):/i);
+  if (!scheme) return href;
+  const name = scheme[1].toLowerCase();
+  return name === 'http' || name === 'https' ? href : null;
+}
+
 /** The editable element that holds the current selection. */
 export function editableFromSelection(): HTMLElement | null {
   const selection = window.getSelection();
@@ -106,7 +121,7 @@ function enclosingLink(range: Range, root: HTMLElement): HTMLAnchorElement | nul
 export function applyInlineLink(url: string): boolean {
   const root = editableFromSelection();
   const selection = window.getSelection();
-  const address = url.trim();
+  const address = safeInlineLinkHref(url);
   if (!root || !selection || selection.rangeCount === 0 || !address) return false;
   const range = selection.getRangeAt(0);
   if (!root.contains(range.commonAncestorContainer)) return false;

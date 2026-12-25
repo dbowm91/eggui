@@ -1718,6 +1718,31 @@ impl ControlStore {
         }
     }
 
+    /// Return a leased item to the queue on its owning node, fenced by the
+    /// claim generation.
+    pub async fn redirect_work_item(
+        &self,
+        id: &str,
+        owner: &str,
+        attempts: i64,
+        node_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, ControlError> {
+        record_control_operation(ControlOperation::WorkQueue);
+        match &self.inner {
+            Inner::Sqlite(sqlite) => {
+                sqlite
+                    .redirect_work_item(id, owner, attempts, node_id, now_ms)
+                    .await
+            }
+            Inner::Postgres(postgres) => {
+                postgres
+                    .redirect_work_item(id, owner, attempts, node_id, now_ms)
+                    .await
+            }
+        }
+    }
+
     /// Cancel an item and clear any lease it holds.
     pub async fn cancel_work_item(&self, id: &str) -> Result<bool, ControlError> {
         record_control_operation(ControlOperation::WorkQueue);

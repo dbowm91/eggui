@@ -153,6 +153,18 @@ describe('task editor validation', () => {
     expect(draft.weekdays).toEqual([0, 2]);
     expect(draft.time).toBe('09:00');
   });
+
+  it('derives a one-time draft from the remaining time, with bounded fallbacks', () => {
+    const now = Date.parse('2026-12-01T12:00:00Z');
+    const once = (onceAtMs: number | null) =>
+      draftFromTask(task({ schedule_kind: 'once', once_at_ms: onceAtMs }), now);
+    expect(once(now + 90 * 60_000).inMinutes).toBe(90);
+    expect(once(now + 20 * 86_400_000).inMinutes).toBe(10080);
+    expect(once(now + 30_000).inMinutes).toBe(1);
+    expect(once(now - 60_000).inMinutes).toBe(60);
+    expect(once(null).inMinutes).toBe(60);
+    expect(draftFromTask(task({ schedule_kind: 'hourly' }), now).inMinutes).toBeNull();
+  });
 });
 
 describe('notification safety', () => {

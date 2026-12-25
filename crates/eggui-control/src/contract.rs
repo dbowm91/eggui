@@ -1400,6 +1400,14 @@ const CHECKS: &[(&str, Check)] = &[
         "h026_keyset_pages_and_batched_queue_helpers_preserve_live_leases",
         check_h026_keyset_pages_and_batched_queue_helpers_preserve_live_leases,
     ),
+    (
+        "a_session_touch_is_monotonic_and_cannot_revive_a_dead_session",
+        check_a_session_touch_is_monotonic_and_cannot_revive_a_dead_session,
+    ),
+    (
+        "a_work_item_redirect_is_fenced_by_the_claim_generation",
+        check_a_work_item_redirect_is_fenced_by_the_claim_generation,
+    ),
 ];
 
 pub(crate) async fn run_suite<F, Fut>(mut open: F)
@@ -2322,6 +2330,205 @@ fn check_an_attachment_object_round_trips_and_is_removed(store: &ControlStore) -
         );
         assert_eq!(store.attachment_object_count("account-1").await.unwrap(), 0);
         assert_eq!(store.attachment_object_bytes("account-1").await.unwrap(), 0);
+    })
+}
+
+fn check_a_session_touch_is_monotonic_and_cannot_revive_a_dead_session(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let hash = password::hash_password("admin").unwrap();
+        store
+            .insert_account(&account("admin", &hash))
+            .await
+            .unwrap();
+        store
+            .insert_session(&Session {
+                id: "session-touch".into(),
+                account_id: "id-admin".into(),
+                token_hash: "hash-touch".into(),
+                created_at_ms: 1_000,
+                last_seen_at_ms: 1_000,
+                expires_at_ms: 10_000,
+                revoked_at_ms: None,
+                user_agent: None,
+                source_addr: None,
+            })
+            .await
+            .unwrap();
+
+        // A live touch advances last-seen and never shortens the expiry.
+        store
+            .touch_session("session-touch", 5_000, 10_000)
+            .await
+            .unwrap();
+        let read = store
+            .session_by_token_hash("hash-touch")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.last_seen_at_ms, 5_000);
+        assert_eq!(read.expires_at_ms, 10_000);
+
+        // A delayed, out-of-order touch cannot rewind either timestamp.
+        store
+            .touch_session("session-touch", 2_000, 9_000)
+            .await
+            .unwrap();
+        let read = store
+            .session_by_token_hash("hash-touch")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.last_seen_at_ms, 5_000);
+        assert_eq!(read.expires_at_ms, 10_000);
+
+        // A later touch extends the expiry.
+        store
+            .touch_session("session-touch", 6_000, 20_000)
+            .await
+            .unwrap();
+        let read = store
+            .session_by_token_hash("hash-touch")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.last_seen_at_ms, 6_000);
+        assert_eq!(read.expires_at_ms, 20_000);
+
+        // A touch enqueued at or after the stored expiry cannot revive it.
+        store
+            .touch_session("session-touch", 20_000, 40_000)
+            .await
+            .unwrap();
+        store
+            .touch_session("session-touch", 25_000, 40_000)
+            .await
+            .unwrap();
+        let read = store
+            .session_by_token_hash("hash-touch")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.last_seen_at_ms, 6_000);
+        assert_eq!(read.expires_at_ms, 20_000);
+
+        // A revoked session is never touched, even by a later enqueue.
+        store.revoke_session("session-touch", 7_000).await.unwrap();
+        store
+            .touch_session("session-touch", 8_000, 50_000)
+            .await
+            .unwrap();
+        let read = store
+            .session_by_token_hash("hash-touch")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.revoked_at_ms, Some(7_000));
+        assert_eq!(read.last_seen_at_ms, 6_000);
+        assert_eq!(read.expires_at_ms, 20_000);
+    })
+}
+
+fn check_a_work_item_redirect_is_fenced_by_the_claim_generation(
+    store: &ControlStore,
+) -> CheckFuture<'_> {
+    Box::pin(async move {
+        let now = now_ms();
+        store
+            .enqueue_work_item(&work_item("work-1", "n1", now))
+            .await
+            .unwrap();
+        let claimed = store
+            .claim_work_items("n1", "owner-a", &[], 1, now, 1_000)
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].attempts, 1);
+        let claimed_row = claimed[0].clone();
+
+        // A stale lease owner and a stale attempt both write nothing.
+        assert!(
+            !store
+                .redirect_work_item("work-1", "owner-b", 1, "n2", now + 10)
+                .await
+                .unwrap()
+        );
+        assert_eq!(single_work_item(store).await, claimed_row);
+        assert!(
+            !store
+                .redirect_work_item("work-1", "owner-a", 2, "n2", now + 10)
+                .await
+                .unwrap()
+        );
+        assert_eq!(single_work_item(store).await, claimed_row);
+
+        // The live claim moves the item back to the queue on its owning node.
+        assert!(
+            store
+                .redirect_work_item("work-1", "owner-a", 1, "n2", now + 20)
+                .await
+                .unwrap()
+        );
+        let redirected = single_work_item(store).await;
+        assert_eq!(redirected.node_id, "n2");
+        assert_eq!(redirected.state, WorkItemState::Queued);
+        assert_eq!(redirected.attempts, 0);
+        assert_eq!(redirected.lease_owner, None);
+        assert_eq!(redirected.lease_until_ms, None);
+        assert_eq!(redirected.last_error, None);
+        assert_eq!(redirected.updated_at_ms, now + 20);
+
+        // The old node can no longer claim it; the owning node can.
+        assert!(
+            store
+                .claim_work_items("n1", "owner-b", &[], 1, now + 20, 1_000)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let reclaimed = store
+            .claim_work_items("n2", "owner-b", &[], 1, now + 20, 100)
+            .await
+            .unwrap();
+        assert_eq!(reclaimed.len(), 1);
+        assert_eq!(reclaimed[0].id, "work-1");
+        assert_eq!(reclaimed[0].attempts, 1);
+
+        // After a reclaim increments attempts, the previous generation's
+        // redirect cannot overwrite the live row.
+        let live = store
+            .claim_work_items("n2", "owner-b", &[], 1, now + 121, 5_000)
+            .await
+            .unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].attempts, 2);
+        let live_row = live[0].clone();
+        assert!(
+            !store
+                .redirect_work_item("work-1", "owner-b", 1, "n1", now + 122)
+                .await
+                .unwrap()
+        );
+        assert_eq!(single_work_item(store).await, live_row);
+        assert!(
+            store
+                .redirect_work_item("work-1", "owner-b", 2, "n3", now + 123)
+                .await
+                .unwrap()
+        );
+        let moved = single_work_item(store).await;
+        assert_eq!(moved.node_id, "n3");
+        assert_eq!(moved.state, WorkItemState::Queued);
+        assert_eq!(moved.attempts, 1);
+
+        // A queued row is not redirectable until it is claimed again.
+        assert!(
+            !store
+                .redirect_work_item("work-1", "owner-b", 2, "n1", now + 124)
+                .await
+                .unwrap()
+        );
     })
 }
 

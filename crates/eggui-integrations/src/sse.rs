@@ -31,23 +31,36 @@ pub struct SseDecoder {
     data_lines: Vec<Vec<u8>>,
     event: Option<String>,
     event_bytes: usize,
+    skip_lf: bool,
 }
 
 impl SseDecoder {
+    /// Feeds a raw byte chunk and returns every frame completed by it.
+    ///
+    /// Line endings may be LF, CRLF, or a bare CR. A CR ends its line
+    /// immediately; a following LF in the same or a later chunk belongs to the
+    /// same terminator. Comment and blank lines count toward the 64 KiB event
+    /// budget, and a blank line dispatches the event and resets the budget.
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<SseFrame>, SseError> {
         let mut frames = Vec::new();
-        for byte in chunk {
-            self.pending.push(*byte);
-            if self.pending.len().saturating_add(self.event_bytes) > MAX_SSE_EVENT_BYTES {
-                return Err(SseError::EventTooLarge);
+        for &byte in chunk {
+            if self.skip_lf {
+                self.skip_lf = false;
+                if byte == b'\n' {
+                    continue;
+                }
             }
-            if *byte == b'\n' {
-                self.pending.pop();
-                if self.pending.last() == Some(&b'\r') {
-                    self.pending.pop();
+            if byte == b'\r' || byte == b'\n' {
+                if byte == b'\r' {
+                    self.skip_lf = true;
                 }
                 let line = std::mem::take(&mut self.pending);
                 self.process_line(&line, &mut frames)?;
+                continue;
+            }
+            self.pending.push(byte);
+            if self.pending.len().saturating_add(self.event_bytes) > MAX_SSE_EVENT_BYTES {
+                return Err(SseError::EventTooLarge);
             }
         }
         Ok(frames)
@@ -60,6 +73,10 @@ impl SseDecoder {
     }
 
     fn process_line(&mut self, line: &[u8], frames: &mut Vec<SseFrame>) -> Result<(), SseError> {
+        self.event_bytes = self.event_bytes.saturating_add(line.len() + 1);
+        if self.event_bytes > MAX_SSE_EVENT_BYTES {
+            return Err(SseError::EventTooLarge);
+        }
         if line.is_empty() {
             if !self.data_lines.is_empty() {
                 let size = self.data_lines.iter().map(Vec::len).sum::<usize>()
@@ -92,10 +109,6 @@ impl SseDecoder {
         let mut value = line.get(separator.saturating_add(1)..).unwrap_or_default();
         if value.first() == Some(&b' ') {
             value = &value[1..];
-        }
-        self.event_bytes = self.event_bytes.saturating_add(line.len() + 1);
-        if self.event_bytes > MAX_SSE_EVENT_BYTES {
-            return Err(SseError::EventTooLarge);
         }
         match field {
             b"data" => self.data_lines.push(value.to_vec()),
@@ -142,6 +155,83 @@ mod tests {
         assert_eq!(
             decoder.push(&vec![b'x'; MAX_SSE_EVENT_BYTES + 1]),
             Err(SseError::EventTooLarge)
+        );
+    }
+
+    #[test]
+    fn handles_cr_only_streams_and_crlf_split_across_chunks() {
+        let mut decoder = SseDecoder::default();
+        let mut frames = Vec::new();
+        for byte in b"event: message\rdata: one\rdata: two\r\r".iter() {
+            frames.extend(decoder.push(&[*byte]).unwrap());
+        }
+        assert_eq!(
+            frames,
+            vec![SseFrame {
+                event: Some("message".into()),
+                data: "one\ntwo".into(),
+            }]
+        );
+        assert!(!decoder.has_incomplete_event());
+
+        let mut decoder = SseDecoder::default();
+        assert!(decoder.push(b"data: tail\r").unwrap().is_empty());
+        assert!(
+            decoder.has_incomplete_event(),
+            "a CR line without a blank line is incomplete"
+        );
+
+        let mut decoder = SseDecoder::default();
+        let mut frames = Vec::new();
+        frames.extend(decoder.push(b"data: first\r").unwrap());
+        assert!(frames.is_empty(), "a CR line ending is not a blank line");
+        frames.extend(decoder.push(b"\n").unwrap());
+        assert!(frames.is_empty(), "LF after CR completes one CRLF");
+        frames.extend(decoder.push(b"\r").unwrap());
+        assert_eq!(
+            frames,
+            vec![SseFrame {
+                event: None,
+                data: "first".into(),
+            }]
+        );
+        frames.clear();
+        frames.extend(decoder.push(b"\n").unwrap());
+        assert!(
+            frames.is_empty(),
+            "the trailing LF belongs to the same CRLF"
+        );
+        frames.extend(decoder.push(b"data: second\n\n").unwrap());
+        assert_eq!(
+            frames,
+            vec![SseFrame {
+                event: None,
+                data: "second".into(),
+            }]
+        );
+        assert!(!decoder.has_incomplete_event());
+    }
+
+    #[test]
+    fn comments_and_blank_lines_count_toward_the_event_cap() {
+        let mut decoder = SseDecoder::default();
+        let comment = format!(":{}\n", "x".repeat(1024));
+        let count = MAX_SSE_EVENT_BYTES / comment.len() + 1;
+        assert_eq!(
+            decoder.push(comment.repeat(count).as_bytes()),
+            Err(SseError::EventTooLarge)
+        );
+
+        let mut decoder = SseDecoder::default();
+        let prefix = "data: ";
+        let payload = "x".repeat(MAX_SSE_EVENT_BYTES - prefix.len() - 1);
+        let line = format!("{prefix}{payload}\n");
+        assert_eq!(decoder.push(line.as_bytes()), Ok(vec![]));
+        assert!(decoder.has_incomplete_event());
+        assert_eq!(
+            decoder.push(b"\n"),
+            Err(SseError::EventTooLarge),
+            "the dispatching blank line counts toward the event budget"
         );
     }
 }

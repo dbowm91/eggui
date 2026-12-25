@@ -46,6 +46,8 @@
 
   let element = $state<HTMLElement | null>(null);
   let focused = $state(false);
+  let initialHtml = '';
+  let suppressBlurCommit = false;
 
   const plain = $derived(html.replace(/<[^>]*>/g, '').trim());
 
@@ -104,12 +106,15 @@
   }
 
   function handleFocus(): void {
+    initialHtml = element?.innerHTML ?? html;
+    suppressBlurCommit = false;
     focused = true;
     onfocus?.();
   }
 
   function handleBlur(): void {
-    if (element) oncommit?.(inlineMarkdownFromHtml(element.innerHTML));
+    if (!suppressBlurCommit && element) oncommit?.(inlineMarkdownFromHtml(element.innerHTML));
+    suppressBlurCommit = false;
     focused = false;
     onblur?.();
   }
@@ -123,8 +128,11 @@
     }
     if (event.key === 'Escape') {
       event.preventDefault();
+      suppressBlurCommit = true;
+      if (element) element.innerHTML = initialHtml;
       oncancel?.();
       element?.blur();
+      if (focused) handleBlur();
       return;
     }
     if (event.key === 'Backspace' && element && !element.textContent?.trim()) {

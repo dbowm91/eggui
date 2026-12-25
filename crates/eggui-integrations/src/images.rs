@@ -22,6 +22,14 @@ pub const IMAGE_PROMPT_MAX_CHARS: usize = 2000;
 pub const IMAGE_SIZES: [&str; 3] = ["1024x1024", "1536x1024", "1024x1536"];
 /// Maximum decoded image size accepted from a provider response.
 pub const IMAGE_OUTPUT_MAX_BYTES: usize = 12 * 1024 * 1024;
+/// Maximum response-body bytes accepted for one image response.
+///
+/// The body carries base64 `data[0].b64_json` inside a JSON envelope, so the
+/// transport limit must cover the base64 expansion of
+/// [`IMAGE_OUTPUT_MAX_BYTES`] (four encoded bytes per three decoded bytes)
+/// plus room for JSON framing. A connection's ordinary text response cap
+/// defaults to 2 MiB, which is smaller than a valid image response.
+pub const IMAGE_RESPONSE_MAX_BYTES: usize = 4 * IMAGE_OUTPUT_MAX_BYTES.div_ceil(3) + 64 * 1024;
 
 /// A validated generated image ready to be persisted by the caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,8 +49,10 @@ struct ImageRequest<'a> {
 
 /// Generate one image through the configured connection.
 ///
-/// The request body is bounded by the prompt validation; the response is
-/// bounded by the connection's response cap and the decoded image cap.
+/// The request body is bounded by the prompt validation; the response body is
+/// bounded by an image-specific limit sized for [`IMAGE_OUTPUT_MAX_BYTES`]
+/// base64 plus JSON framing, and the decoded image by
+/// [`IMAGE_OUTPUT_MAX_BYTES`].
 pub async fn generate_image(
     connection: &ProviderConnection,
     model: &str,
@@ -93,7 +103,11 @@ pub async fn generate_image(
     }
     let mut response = builder.send().await.map_err(classify_transport)?;
     check_status(response.status().as_u16())?;
-    let body = read_bounded(&mut response, connection.max_response_bytes).await?;
+    // Image responses carry base64 data plus JSON framing and can exceed the
+    // connection's ordinary text response cap, so the image body limit is a
+    // floor here.
+    let body_limit = connection.max_response_bytes.max(IMAGE_RESPONSE_MAX_BYTES);
+    let body = read_bounded(&mut response, body_limit).await?;
     let parsed: serde_json::Value =
         serde_json::from_slice(&body).map_err(|_| ProviderError::MalformedResponse)?;
     let encoded = parsed
@@ -163,6 +177,9 @@ mod tests {
     use tokio::net::TcpListener;
 
     const PNG_FIXTURE: &[u8] = b"\x89PNG\r\n\x1a\nfixture-image-bytes";
+    /// A decoded size whose base64 + JSON body is above the 2 MiB default
+    /// connection cap but within the 12 MiB decoded cap.
+    const LARGE_DECODED_BYTES: usize = 1_600_000;
 
     #[derive(Clone, Default)]
     struct Captured {
@@ -226,10 +243,22 @@ mod tests {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from("{not json"))
                 .unwrap(),
-            "oversized" => json_response(json!({
-                "created": 1,
-                "data": [{"b64_json": STANDARD.encode(vec![7u8; 2048])}]
-            })),
+            "large-image" => {
+                let mut bytes = PNG_FIXTURE.to_vec();
+                bytes.resize(LARGE_DECODED_BYTES, 0);
+                json_response(json!({
+                    "created": 1,
+                    "data": [{"b64_json": STANDARD.encode(bytes)}]
+                }))
+            }
+            "too-large-image" => {
+                let mut bytes = PNG_FIXTURE.to_vec();
+                bytes.resize(IMAGE_OUTPUT_MAX_BYTES + 1, 0);
+                json_response(json!({
+                    "created": 1,
+                    "data": [{"b64_json": STANDARD.encode(bytes)}]
+                }))
+            }
             "server-error" => Response::builder()
                 .status(StatusCode::SERVICE_UNAVAILABLE)
                 .body(Body::empty())
@@ -377,7 +406,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn maps_provider_status_timeout_and_oversized_body_safely() {
+    async fn maps_provider_status_and_timeout_safely() {
         let (address, server, _seen) = fixture().await;
         let connection = connection(address, Some("sk-fixture-image-secret"));
         assert_eq!(
@@ -393,15 +422,6 @@ mod tests {
             ProviderError::Upstream { status: 503 }
         );
 
-        let mut bounded = connection.clone();
-        bounded.max_response_bytes = 1024;
-        assert_eq!(
-            generate_image(&bounded, "image-generation-model", "oversized", None)
-                .await
-                .unwrap_err(),
-            ProviderError::ResponseTooLarge
-        );
-
         let mut slow = connection;
         slow.timeout_seconds = 1;
         assert_eq!(
@@ -409,6 +429,114 @@ mod tests {
                 .await
                 .unwrap_err(),
             ProviderError::Timeout
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn image_response_cap_covers_base64_and_json_overhead() {
+        let base64 = 4 * IMAGE_OUTPUT_MAX_BYTES.div_ceil(3);
+        assert_eq!(IMAGE_RESPONSE_MAX_BYTES, base64 + 64 * 1024);
+        assert_eq!(base64, 16 * 1024 * 1024);
+        assert_eq!(IMAGE_OUTPUT_MAX_BYTES, 12 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn default_connection_accepts_an_image_above_the_text_response_cap() {
+        let (address, server, _seen) = fixture().await;
+        let connection = connection(address, Some("sk-fixture-image-secret"));
+        assert_eq!(
+            connection.max_response_bytes,
+            2 * 1024 * 1024,
+            "the default connection cap stays at 2 MiB"
+        );
+        let encoded = 4 * LARGE_DECODED_BYTES.div_ceil(3);
+        assert!(encoded > connection.max_response_bytes);
+        assert!(IMAGE_RESPONSE_MAX_BYTES > encoded);
+        let generated = generate_image(&connection, "image-generation-model", "large-image", None)
+            .await
+            .unwrap();
+        assert_eq!(generated.bytes.len(), LARGE_DECODED_BYTES);
+        assert_eq!(generated.media_type, "image/png");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn decoded_image_over_the_output_cap_is_refused() {
+        let (address, server, _seen) = fixture().await;
+        let connection = connection(address, Some("sk-fixture-image-secret"));
+        assert_eq!(
+            generate_image(
+                &connection,
+                "image-generation-model",
+                "too-large-image",
+                None
+            )
+            .await
+            .unwrap_err(),
+            ProviderError::ResponseTooLarge
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn image_response_reading_stops_at_the_image_body_cap() {
+        const CHUNK_BYTES: usize = 64 * 1024;
+        const TOTAL_CHUNKS: usize = 512;
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stream_sent = sent.clone();
+        let stream = futures_util::stream::unfold(0usize, move |index| {
+            let sent = stream_sent.clone();
+            async move {
+                if index >= TOTAL_CHUNKS {
+                    return None;
+                }
+                sent.fetch_add(CHUNK_BYTES, std::sync::atomic::Ordering::SeqCst);
+                Some((
+                    Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(vec![
+                        b'x';
+                        CHUNK_BYTES
+                    ])),
+                    index + 1,
+                ))
+            }
+        });
+        type StreamState = Arc<std::sync::Mutex<Option<Body>>>;
+        async fn oversized(State(state): State<StreamState>) -> Response {
+            let body = state
+                .lock()
+                .unwrap()
+                .take()
+                .expect("stream fixture serves one request");
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body)
+                .unwrap()
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/v1/images/generations", post(oversized))
+            .with_state(Arc::new(std::sync::Mutex::new(Some(Body::from_stream(
+                stream,
+            )))));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let connection = connection(address, None);
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            generate_image(&connection, "image-generation-model", "a prompt", None),
+        )
+        .await
+        .expect("the bounded reader must stop on its own");
+        assert_eq!(result.unwrap_err(), ProviderError::ResponseTooLarge);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let sent = sent.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            sent < TOTAL_CHUNKS * CHUNK_BYTES,
+            "the response stream was drained past the cap: {sent} bytes"
         );
         server.abort();
     }

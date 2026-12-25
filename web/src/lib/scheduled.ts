@@ -59,7 +59,19 @@ export function emptyDraft(timezone: string): TaskDraft {
   };
 }
 
-export function draftFromTask(task: ScheduledTask): TaskDraft {
+/** Minutes from now to the one-time run, bounded to the form's range. */
+export function onceMinutesFromNow(onceAtMs: number | null | undefined, nowMs = Date.now()): number {
+  if (onceAtMs === null || onceAtMs === undefined || !Number.isFinite(onceAtMs) || onceAtMs <= nowMs) {
+    // A past or missing run time has nothing to count down; 60 is the sensible
+    // default the form always used, ready for the owner to edit.
+    return 60;
+  }
+  const minutes = Math.ceil((onceAtMs - nowMs) / 60_000);
+  if (!Number.isFinite(minutes)) return 60;
+  return Math.max(1, Math.min(10080, minutes));
+}
+
+export function draftFromTask(task: ScheduledTask, nowMs = Date.now()): TaskDraft {
   return {
     title: task.title,
     instructions: task.instructions,
@@ -67,7 +79,7 @@ export function draftFromTask(task: ScheduledTask): TaskDraft {
     time: formatMinutes(task.time_of_day_minutes ?? task.minute_of_hour ?? 0),
     weekdays: maskToWeekdays(task.weekday_mask ?? 0),
     dayOfMonth: task.day_of_month ?? 1,
-    inMinutes: task.schedule_kind === 'once' ? 60 : null,
+    inMinutes: task.schedule_kind === 'once' ? onceMinutesFromNow(task.once_at_ms, nowMs) : null,
     timezone: task.timezone,
     startDate: '',
     endDate: task.end_at_ms ? isoDateInZone(task.end_at_ms, task.timezone) : '',

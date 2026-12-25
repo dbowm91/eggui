@@ -2577,28 +2577,43 @@ async fn portable_round_trip_preserves_episode_retention_classes_and_archive_sta
 }
 
 #[tokio::test]
-async fn legacy_bundle_without_episode_retention_imports_fail_closed_as_archive() {
+async fn legacy_bundle_without_memory_retention_fields_imports_fail_closed_as_archive() {
     let fixture = fixture().await;
     let mut legacy = fixture.bundle.clone();
     assert_eq!(legacy.data.episodes.len(), 1);
+    assert_eq!(legacy.data.summary_nodes.len(), 1);
     for episode in &mut legacy.data.episodes {
         episode.retention_class = None;
+        episode.cold_at_ms = None;
+    }
+    for node in &mut legacy.data.summary_nodes {
+        node.retention_class = None;
+        node.cold_at_ms = None;
     }
     legacy.sha256 = checksum(&legacy.data).unwrap();
     let json = serde_json::to_vec(&legacy).unwrap();
-    assert!(
-        !String::from_utf8(json.clone())
-            .unwrap()
-            .contains("retention_class"),
-        "a legacy bundle has no retention_class field on the wire"
-    );
+    let wire: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    for section in ["episodes", "summary_nodes"] {
+        let row = wire["data"][section][0].as_object().unwrap();
+        assert!(
+            !row.contains_key("retention_class") && !row.contains_key("cold_at_ms"),
+            "a legacy bundle has no optional memory retention fields in {section}"
+        );
+    }
     let decoded: ExportBundle = serde_json::from_slice(&json).unwrap();
     assert!(
         decoded
             .data
             .episodes
             .iter()
-            .all(|episode| episode.retention_class.is_none())
+            .all(|episode| episode.retention_class.is_none() && episode.cold_at_ms.is_none())
+    );
+    assert!(
+        decoded
+            .data
+            .summary_nodes
+            .iter()
+            .all(|node| node.retention_class.is_none() && node.cold_at_ms.is_none())
     );
     let directory = tempdir().unwrap();
     let target = Store::open(directory.path().join("legacy-target.sqlite"))
@@ -2608,17 +2623,26 @@ async fn legacy_bundle_without_episode_retention_imports_fail_closed_as_archive(
         .import_bundle(decoded, ImportMode::Merge, false)
         .await
         .unwrap();
-    let class: String = target
+    let rows: Vec<(String, Option<i64>)> = target
         .call(|c| {
-            Ok(
-                c.query_row("SELECT retention_class FROM memory_episodes", [], |row| {
-                    row.get(0)
-                })?,
-            )
+            let mut statement = c.prepare(
+                "SELECT retention_class,cold_at_ms FROM memory_episodes
+                 UNION ALL
+                 SELECT retention_class,cold_at_ms FROM memory_summary_nodes",
+            )?;
+            let rows = statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
         })
         .await
         .unwrap();
-    assert_eq!(class, "archive");
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|(class, cold)| class == "archive" && cold.is_none()),
+        "legacy rows import fail-closed as archive with no cold timestamp: {rows:?}"
+    );
 }
 
 #[tokio::test]
@@ -2653,5 +2677,90 @@ async fn a_new_shape_bundle_is_refused_by_an_old_reader_checksum() {
         error.0.contains("checksum"),
         "old reader refuses the new shape: {}",
         error.0
+    );
+}
+
+#[tokio::test]
+async fn portable_round_trip_preserves_memory_retention_and_cold_timestamps() {
+    let fixture = fixture().await;
+    let episode_cold_at_ms = 1_700_000_000_111_i64;
+    let summary_cold_at_ms = 1_700_000_000_222_i64;
+    fixture
+        .store
+        .clone()
+        .call(move |c| {
+            c.execute(
+                "UPDATE memory_episodes SET retention_class='cold',cold_at_ms=?1",
+                [episode_cold_at_ms],
+            )?;
+            c.execute(
+                "UPDATE memory_summary_nodes SET retention_class='hot',cold_at_ms=?1",
+                [summary_cold_at_ms],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let bundle = fixture.store.export_bundle().await.unwrap();
+    assert_eq!(bundle.format_version, 10, "the format version is unchanged");
+    let episode = &bundle.data.episodes[0];
+    assert_eq!(episode.retention_class.as_deref(), Some("cold"));
+    assert_eq!(episode.cold_at_ms, Some(episode_cold_at_ms));
+    let node = &bundle.data.summary_nodes[0];
+    assert_eq!(node.retention_class.as_deref(), Some("hot"));
+    assert_eq!(node.cold_at_ms, Some(summary_cold_at_ms));
+    let wire = serde_json::to_value(&bundle.data).unwrap();
+    assert_eq!(wire["episodes"][0]["retention_class"], "cold");
+    assert_eq!(wire["episodes"][0]["cold_at_ms"], episode_cold_at_ms);
+    assert_eq!(wire["summary_nodes"][0]["retention_class"], "hot");
+    assert_eq!(wire["summary_nodes"][0]["cold_at_ms"], summary_cold_at_ms);
+
+    let directory = tempdir().unwrap();
+    let target = Store::open(directory.path().join("memory-retention-target.sqlite"))
+        .await
+        .unwrap();
+    target
+        .import_bundle(bundle.clone(), ImportMode::Merge, false)
+        .await
+        .unwrap();
+    let episode_row: (String, Option<i64>) = target
+        .call(|c| {
+            Ok(c.query_row(
+                "SELECT retention_class,cold_at_ms FROM memory_episodes",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(episode_row, ("cold".to_owned(), Some(episode_cold_at_ms)));
+    let node_row: (String, Option<i64>) = target
+        .call(|c| {
+            Ok(c.query_row(
+                "SELECT retention_class,cold_at_ms FROM memory_summary_nodes",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(node_row, ("hot".to_owned(), Some(summary_cold_at_ms)));
+
+    let reexported = target.export_bundle().await.unwrap();
+    assert_eq!(
+        reexported.data.episodes[0].retention_class.as_deref(),
+        Some("cold")
+    );
+    assert_eq!(
+        reexported.data.episodes[0].cold_at_ms,
+        Some(episode_cold_at_ms)
+    );
+    assert_eq!(
+        reexported.data.summary_nodes[0].retention_class.as_deref(),
+        Some("hot")
+    );
+    assert_eq!(
+        reexported.data.summary_nodes[0].cold_at_ms,
+        Some(summary_cold_at_ms)
     );
 }

@@ -279,7 +279,7 @@
             <DropdownMenu.Item class="menu-item" disabled={app.isGenerating} onclick={() => void app.branchInNewChat(message.id)}>
               <GitBranch class="icon-sm" aria-hidden="true" /> Branch in new chat
             </DropdownMenu.Item>
-            <DropdownMenu.Item class="menu-item" disabled={app.isGenerating} onclick={() => void app.regenerate(message.id)}>
+            <DropdownMenu.Item class="menu-item" disabled={app.isGenerating || app.submitting} onclick={() => void app.regenerate(message.id)}>
               <RotateCcw class="icon-sm" aria-hidden="true" /> Retry
             </DropdownMenu.Item>
           </DropdownMenu.Content>

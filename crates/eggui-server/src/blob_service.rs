@@ -16,6 +16,8 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+use fs2::FileExt;
+
 use crate::blob_ops::cache::{BlobReadCache, DEFAULT_CACHE_BUDGET_BYTES};
 
 const BLOB_CACHE_MIB_ENV: &str = "EGGUI_BLOB_CACHE_MIB";
@@ -256,6 +258,7 @@ pub async fn attachment_store(
             content: content.clone(),
             control,
             cache: node_read_cache(),
+            pending: crate::blob_ops::pending::node_registry(),
         },
     )
 }
@@ -275,6 +278,27 @@ pub enum AttachmentsAction {
         /// The account to check, when the operator names one.
         account: Option<String>,
     },
+}
+
+/// Hold the data-directory server lock and the attachment barrier for an
+/// offline migration.
+///
+/// A running server holds the exclusive server lock, so migration refuses
+/// while it is live; the barrier keeps other offline attachment operations
+/// out until the migration finishes. Both locks release when the guards drop,
+/// including on every error path.
+pub(crate) async fn lock_migration_directory(
+    data_dir: &Path,
+) -> Result<(std::fs::File, std::fs::File), String> {
+    let server = crate::local_ops::server_lock(data_dir)
+        .map_err(|_| "data_dir_in_use: the data directory could not be locked.".to_owned())?;
+    server.try_lock_exclusive().map_err(|_| {
+        "data_dir_in_use: stop the server before running eggui attachments migrate.".to_owned()
+    })?;
+    let barrier = crate::local_ops::lock_attachments_async(data_dir, false)
+        .await
+        .map_err(|error| format!("the attachment barrier could not be acquired: {error}"))?;
+    Ok((server, barrier))
 }
 
 /// Run one attachment-backend operation an operator asked for.
@@ -299,6 +323,10 @@ pub async fn run(
                 return Err("attachments migrate requires --account".into());
             }
             let account = account.trim();
+            // The migration CLI runs offline: a live server keeps the
+            // account backend cached and may keep writing local rows, so
+            // refuse while it holds the data-directory lock.
+            let (_server_lock, _attachment_barrier) = lock_migration_directory(data_dir).await?;
             let paths = crate::accounts::paths::AccountPaths::new(data_dir, account)
                 .map_err(|error| error.0)?;
             let source = paths
@@ -400,7 +428,51 @@ fn print_account_report(report: &blob_ops::doctor::DoctorAccountReport) {
 
 #[cfg(test)]
 mod tests {
-    use super::read_credentials;
+    use super::{lock_migration_directory, read_credentials};
+    use fs2::FileExt;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn migration_lock_refuses_while_a_server_holds_the_data_directory() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let data_dir = directory.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data directory");
+        let server = crate::local_ops::server_lock(&data_dir).expect("serving lock");
+        server.try_lock_exclusive().expect("server holds the lock");
+
+        let error = lock_migration_directory(&data_dir)
+            .await
+            .expect_err("a running server refuses migration");
+        assert!(error.contains("data_dir_in_use"), "{error}");
+
+        drop(server);
+        let locks = lock_migration_directory(&data_dir)
+            .await
+            .expect("the lock is free once the server stops");
+        drop(locks);
+    }
+
+    #[tokio::test]
+    async fn migration_lock_waits_for_and_holds_the_attachment_barrier() {
+        let directory = tempfile::tempdir().expect("data directory");
+        let data_dir = directory.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create data directory");
+        let held = crate::local_ops::lock_attachments(&data_dir, false).expect("hold barrier");
+        let waiter_dir = data_dir.clone();
+        let waiter = tokio::spawn(async move { lock_migration_directory(&waiter_dir).await });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !waiter.is_finished(),
+            "migration must wait for the attachment barrier"
+        );
+        drop(held);
+        let locks = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("migration acquires the barrier once it is free")
+            .expect("migration lock task joins")
+            .expect("migration lock succeeds");
+        drop(locks);
+    }
 
     #[cfg(unix)]
     #[tokio::test]

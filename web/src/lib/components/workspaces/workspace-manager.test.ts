@@ -174,6 +174,35 @@ describe('WorkspaceManagerDialog', () => {
     await waitFor(() => expect(deleteFiles).toHaveBeenCalledWith('ws_1', ['notes.txt']));
   });
 
+  it('ignores a stale artifact scan after switching to another workspace', async () => {
+    app.codingWorkspaces = [workspace(), workspace({ id: 'ws_2', title: 'Docs prototype' })];
+    let resolveFirst: ((value: CodingWorkspaceFiles) => void) | null = null;
+    const firstScan = new Promise<CodingWorkspaceFiles>(resolve => {
+      resolveFirst = resolve;
+    });
+    vi.spyOn(app, 'loadCodingWorkspaceFiles').mockImplementation((id: string) => {
+      if (id === 'ws_1') return firstScan;
+      return Promise.resolve(listing('', [{ name: 'dist', kind: 'dir', bytes: 0, modified_at_ms: null }]));
+    });
+    const deleteFiles = vi.spyOn(app, 'deleteCodingWorkspaceFiles').mockResolvedValue({
+      deleted: ['dist'],
+      failed: []
+    });
+    render(WorkspaceManagerDialog);
+    await fireEvent.click(within(row('Payments prototype')).getByRole('button', { name: /Clean artifacts/ }));
+    expect(screen.getByText('Looking for artifacts…')).toBeTruthy();
+    await fireEvent.click(within(row('Docs prototype')).getByRole('button', { name: /Clean artifacts/ }));
+    const distBox = await screen.findByLabelText('dist');
+    await fireEvent.click(distBox);
+    // The first workspace's scan resolves late and must not replace the second workspace's tree.
+    resolveFirst!(listing('', [{ name: 'node_modules', kind: 'dir', bytes: 0, modified_at_ms: null }]));
+    await waitFor(() => expect(screen.queryByText('Looking for artifacts…')).toBeNull());
+    expect(screen.getByLabelText('dist')).toBeTruthy();
+    expect(screen.queryByLabelText('node_modules')).toBeNull();
+    await fireEvent.click(screen.getByRole('button', { name: /Delete selected \(1\)/ }));
+    expect(deleteFiles).toHaveBeenCalledWith('ws_2', ['dist']);
+  });
+
   it('keeps a rejected path selected and shows the failure code', async () => {
     app.codingWorkspaces = [workspace()];
     vi.spyOn(app, 'loadCodingWorkspaceFiles').mockResolvedValue(

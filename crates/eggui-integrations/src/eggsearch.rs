@@ -927,21 +927,7 @@ impl EggsearchClient {
             .map(str::to_owned);
         let bytes = read_rpc_bounded(response, MAX_RPC_BYTES).await?;
         let body = String::from_utf8(bytes).map_err(|_| RpcError::Malformed)?;
-        let mut parsed = None;
-        for line in body.lines().filter_map(|line| line.strip_prefix("data: ")) {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            if let Ok(value) = serde_json::from_str::<Value>(line)
-                && value.get("id").is_some()
-            {
-                parsed = Some(value);
-            }
-        }
-        let value = parsed
-            .or_else(|| serde_json::from_str::<Value>(&body).ok())
-            .ok_or(RpcError::Malformed)?;
+        let value = parse_rpc_body(&body)?;
         Ok((value, session))
     }
 }
@@ -971,6 +957,44 @@ fn append_bounded(body: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<(), 
     }
     body.extend_from_slice(chunk);
     Ok(())
+}
+
+/// Parses one bounded RPC response body.
+///
+/// Streamable HTTP servers may answer with plain JSON or with an SSE stream.
+/// For SSE, all `data:` lines are collected (accepting both `data: ` and
+/// `data:`), comments and other fields are ignored, and the accumulated payload
+/// is joined with `\n` and parsed at a blank-line boundary. A non-SSE body
+/// falls back to parsing the whole body as JSON.
+fn parse_rpc_body(body: &str) -> Result<Value, RpcError> {
+    let mut data_lines: Vec<&str> = Vec::new();
+    let mut parsed: Option<Value> = None;
+    for line in body.lines() {
+        if line.is_empty() {
+            dispatch_rpc_sse_event(&mut data_lines, &mut parsed);
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("data:") {
+            data_lines.push(value.strip_prefix(' ').unwrap_or(value));
+        }
+    }
+    dispatch_rpc_sse_event(&mut data_lines, &mut parsed);
+    parsed
+        .or_else(|| serde_json::from_str::<Value>(body).ok())
+        .ok_or(RpcError::Malformed)
+}
+
+fn dispatch_rpc_sse_event(data_lines: &mut Vec<&str>, parsed: &mut Option<Value>) {
+    if data_lines.is_empty() {
+        return;
+    }
+    let data = data_lines.join("\n");
+    data_lines.clear();
+    if let Ok(value) = serde_json::from_str::<Value>(&data)
+        && value.get("id").is_some()
+    {
+        *parsed = Some(value);
+    }
 }
 
 fn parse_provider_status(value: &Value) -> Result<Vec<EggsearchProviderStatus>, String> {
@@ -2711,6 +2735,70 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         format!("http://{address}/mcp")
+    }
+
+    #[test]
+    fn sse_rpc_frames_accept_multiline_comments_and_no_space_data() {
+        let body = concat!(
+            ": keepalive\n",
+            "\n",
+            "event: message\n",
+            "id: 1\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":1,\n",
+            "data:\"result\":{\"ok\":true}}\n",
+            "\n",
+        );
+        assert_eq!(
+            parse_rpc_body(body).unwrap(),
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"ok": true}})
+        );
+
+        let body = "data:{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":true}}\n\n";
+        assert_eq!(
+            parse_rpc_body(body).unwrap(),
+            json!({"jsonrpc": "2.0", "id": 2, "result": {"ok": true}})
+        );
+
+        let body = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"ok\":true}}";
+        assert_eq!(
+            parse_rpc_body(body).unwrap(),
+            json!({"jsonrpc": "2.0", "id": 3, "result": {"ok": true}})
+        );
+    }
+
+    #[test]
+    fn sse_rpc_malformed_frames_are_refused() {
+        assert!(matches!(
+            parse_rpc_body("data: {not json}\n\n"),
+            Err(RpcError::Malformed)
+        ));
+        assert!(matches!(parse_rpc_body(""), Err(RpcError::Malformed)));
+        assert!(matches!(
+            parse_rpc_body("data: {\"result\":{}}\n\n"),
+            Err(RpcError::Malformed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn sse_rpc_responses_are_accumulated_until_a_blank_line() {
+        let body = concat!(
+            ": keepalive\n",
+            "\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":1,\n",
+            "data:\"result\":{\"ok\":true}}\n",
+            "\n",
+        )
+        .as_bytes()
+        .to_vec();
+        let endpoint = serve_rpc_body(body).await;
+        let client = EggsearchClient::new(&endpoint).unwrap();
+        let (value, session) = client
+            .post_rpc(json!({"jsonrpc":"2.0","id":1,"method":"ping"}), None, None)
+            .await
+            .unwrap();
+        assert_eq!(value["id"], 1);
+        assert_eq!(value["result"]["ok"], true);
+        assert!(session.is_none());
     }
 
     #[test]

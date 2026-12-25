@@ -3418,6 +3418,9 @@ struct AttachmentBackend {
     control: Arc<ControlStore>,
     /// The shared bounded read cache, keyed by the object SHA-256.
     cache: Arc<crate::blob_ops::cache::BlobReadCache>,
+    /// Objects between a bucket write and their catalogue row, shared with
+    /// the GC sweep.
+    pending: Arc<crate::blob_ops::pending::PendingPublications>,
 }
 
 /// Why an attachment could not be read.
@@ -3895,12 +3898,22 @@ impl AttachmentStore {
     }
 
     /// Validate a private staged file without loading its bytes into memory.
+    ///
+    /// A bucket-backed account receives the pending-publication mark of the
+    /// object it just wrote; the caller keeps it until the publication is
+    /// registered or cleaned up.
     async fn prepare_staged(
         &self,
         name: String,
         declared: String,
         staged: &crate::upload_staging::StagedUpload,
-    ) -> Result<AttachmentRecord, AttachmentFailure> {
+    ) -> Result<
+        (
+            AttachmentRecord,
+            Option<crate::blob_ops::pending::PendingPublication>,
+        ),
+        AttachmentFailure,
+    > {
         if self.unavailable_reason.is_some() {
             return Err(AttachmentFailure::Backend("attachment_backend_unavailable"));
         }
@@ -3913,10 +3926,11 @@ impl AttachmentStore {
         .await
         .map_err(|_| AttachmentFailure::Storage)??;
         let record = Self::build_staged_record(safe_name, kind, staged);
-        if let Some(backend) = &self.backend {
-            backend.prepare_file(&record, staged).await?;
-        }
-        Ok(record)
+        let pending = match &self.backend {
+            Some(backend) => Some(backend.prepare_file(&record, staged).await?),
+            None => None,
+        };
+        Ok((record, pending))
     }
 
     /// Publish prepared bytes and metadata inside the node attachment barrier.
@@ -4066,11 +4080,31 @@ impl AttachmentStore {
         Ok(())
     }
 
-    /// Persist an already classified object. Shared by the upload path (which
-    /// rejects active content) and the generated-artifact path (which stores
-    /// HTML as an inert download). The write is atomic and the quota is checked
-    /// under the same lock as every other write.
+    /// Persist an already classified object on the account's backend.
+    ///
+    /// A bucket-backed account writes through its object store so generated
+    /// images, artifacts and deliverables follow the same backend as uploads
+    /// and carry the pending-publication mark while the row is recorded.
     async fn persist(
+        &self,
+        safe_name: String,
+        kind: StoredKind,
+        data: &[u8],
+    ) -> Result<AttachmentRecord, AttachmentFailure> {
+        if self.unavailable_reason.is_some() {
+            return Err(AttachmentFailure::Backend("attachment_backend_unavailable"));
+        }
+        match &self.backend {
+            None => self.persist_local(safe_name, kind, data).await,
+            Some(backend) => backend.put(safe_name, kind, data).await,
+        }
+    }
+
+    /// Persist an already classified object in the local attachment directory.
+    ///
+    /// The write is atomic and the quota is checked under the same lock as
+    /// every other local write.
+    async fn persist_local(
         &self,
         safe_name: String,
         kind: StoredKind,
@@ -4471,6 +4505,7 @@ impl AttachmentBackend {
             )));
         }
         let key = object_key(&self.account_id, &sha256);
+        let pending = self.pending.mark(&self.account_id, &sha256).await;
         store
             .put(&key, data, &sha256)
             .await
@@ -4486,6 +4521,7 @@ impl AttachmentBackend {
             .record_attachment_object(&object)
             .await
             .map_err(|_| AttachmentFailure::Storage)?;
+        drop(pending);
         Ok(AttachmentRecord {
             id: Uuid::new_v4().to_string(),
             name: safe_name,
@@ -4497,11 +4533,13 @@ impl AttachmentBackend {
     }
 
     /// Transfer staged bytes before the node-wide publication barrier.
+    ///
+    /// Returns the pending-publication mark taken before the bucket PUT.
     async fn prepare_file(
         &self,
         record: &AttachmentRecord,
         staged: &crate::upload_staging::StagedUpload,
-    ) -> Result<(), AttachmentFailure> {
+    ) -> Result<crate::blob_ops::pending::PendingPublication, AttachmentFailure> {
         let Some(store) = self.store.as_ref() else {
             return Err(AttachmentFailure::Backend("attachment_backend_unavailable"));
         };
@@ -4527,11 +4565,14 @@ impl AttachmentBackend {
             )));
         }
         let key = object_key(&self.account_id, &record.sha256);
+        // Mark before the bucket PUT; the caller holds this mark until the
+        // catalogue and content rows are published or cleanup finishes.
+        let pending = self.pending.mark(&self.account_id, &record.sha256).await;
         store
             .put_file(&key, &staged.path, &record.sha256, staged.bytes as u64)
             .await
             .map_err(|error| AttachmentFailure::Backend(error.code()))?;
-        Ok(())
+        Ok(pending)
     }
 
     /// Record a successfully transferred object while publication is locked.
@@ -5560,6 +5601,9 @@ struct PublicationGuard {
     store: AttachmentStore,
     record: AttachmentRecord,
     barrier_root: std::path::PathBuf,
+    /// The bucket pending mark, held until publication succeeds or cleanup
+    /// finishes.
+    pending: Option<crate::blob_ops::pending::PendingPublication>,
     armed: bool,
 }
 
@@ -5570,17 +5614,21 @@ impl PublicationGuard {
         store: AttachmentStore,
         record: AttachmentRecord,
         barrier_root: std::path::PathBuf,
+        pending: Option<crate::blob_ops::pending::PendingPublication>,
     ) -> Self {
         Self {
             store,
             record,
             barrier_root,
+            pending,
             armed: true,
         }
     }
 
     fn disarm(&mut self) {
         self.armed = false;
+        // The content row is registered; GC now sees the publication.
+        self.pending = None;
     }
 
     async fn cleanup(mut self) {
@@ -5599,6 +5647,9 @@ impl PublicationGuard {
                 "An unregistered attachment publication could not be cleaned up after an explicit error."
             ),
         }
+        // Clear only after the cleanup attempt so GC never collects the
+        // object while the publication is still being removed.
+        self.pending = None;
     }
 }
 
@@ -5611,6 +5662,7 @@ impl Drop for PublicationGuard {
         let store = self.store.clone();
         let record = self.record.clone();
         let barrier_root = self.barrier_root.clone();
+        let pending = self.pending.take();
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             tracing::warn!(
                 "An unregistered attachment publication could not be cleaned up: the runtime is shutting down."
@@ -5618,6 +5670,7 @@ impl Drop for PublicationGuard {
             return;
         };
         handle.spawn(async move {
+            let _pending = pending;
             if tokio::time::timeout(
                 PUBLICATION_CLEANUP_TIMEOUT,
                 cleanup_publication(&store, &barrier_root, &record),
@@ -5713,18 +5766,22 @@ async fn upload_attachment(state: AppState, headers: HeaderMap, body: Body) -> R
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    let record = match state
+    let (record, pending) = match state
         .attachments
         .prepare_staged(name, media_type, &staged)
         .await
     {
-        Ok(record) => record,
+        Ok(prepared) => prepared,
         Err(failure) => return failure.into_response(),
     };
     // Once `prepare_staged` has written the object, the guard owns
     // cleanup until the content row is registered.
-    let mut publication =
-        PublicationGuard::arm(state.attachments.clone(), record.clone(), data_dir.clone());
+    let mut publication = PublicationGuard::arm(
+        state.attachments.clone(),
+        record.clone(),
+        data_dir.clone(),
+        pending,
+    );
     let committed: Result<(), Response> = async {
         let _barrier = match local_ops::lock_attachments_async(&data_dir, false).await {
             Ok(lock) => lock,
@@ -5879,15 +5936,20 @@ async fn sweep_blob_objects(state: &AppState, backend: &AttachmentBackend) -> Re
         let Some(store) = backend.store.as_ref() else {
             return Err("the attachment bucket is not available.".to_owned());
         };
-        let report = blob_ops::gc::delete_object(
+        let report = blob_ops::gc::delete_object_with_pending(
             store.as_ref(),
             &backend.control,
             &backend.account_id,
             &object.sha256,
             backend.cache.as_ref(),
+            backend.pending.as_ref(),
+            cutoff,
         )
         .await
         .map_err(|error| error.to_string())?;
+        if report.skipped_pending || report.skipped_fresh {
+            continue;
+        }
         if let Some(failure) = report.failure {
             tracing::warn!(
                 sha256 = %object.sha256,
@@ -5902,6 +5964,28 @@ async fn sweep_blob_objects(state: &AppState, backend: &AttachmentBackend) -> Re
 
 const MAX_MARKDOWN_VIEW_BYTES: usize = 2 * 1024 * 1024;
 
+/// Percent-encode one filename for RFC 5987 `filename*`.
+///
+/// Only RFC 5987 attr-char octets stay literal; every other UTF-8 byte
+/// (including space, quotes, backslashes and non-ASCII) is percent-encoded
+/// with uppercase hex digits.
+fn encode_rfc5987(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for &byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            )
+        {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
 fn attachment_disposition(name: &str, inline: bool) -> String {
     let fallback: String = name
         .chars()
@@ -5914,7 +5998,7 @@ fn attachment_disposition(name: &str, inline: bool) -> String {
         })
         .take(120)
         .collect();
-    let encoded_name = url::form_urlencoded::byte_serialize(name.as_bytes()).collect::<String>();
+    let encoded_name = encode_rfc5987(name);
     format!(
         "{}; filename=\"{}\"; filename*=UTF-8''{}",
         if inline { "inline" } else { "attachment" },
@@ -12758,6 +12842,53 @@ struct StartRunRequest {
     thinking_level: Option<String>,
 }
 
+const BOT_BUDGET_UNAVAILABLE_MESSAGE: &str =
+    "This bot's daily budget could not be checked, so the message was not sent. Try again.";
+
+/// Decide whether a bot-owned run may start from the budget lookup result.
+///
+/// Fails closed: a missing budget row or a store error refuses the run instead
+/// of spending against an unreadable budget. `None` means the bot has room.
+fn bot_budget_refusal(
+    bot_id: &str,
+    day: &str,
+    budget: Result<Option<eggui_store::BotBudget>, eggui_store::StoreError>,
+) -> Option<Response> {
+    match budget {
+        Ok(Some(budget)) if budget.remaining_today > 0 => None,
+        Ok(Some(_)) => Some(api_error(
+            StatusCode::CONFLICT,
+            "bot_budget_exhausted",
+            eggui_store::BOT_BUDGET_EXHAUSTED,
+        )),
+        Ok(None) => {
+            tracing::warn!(
+                bot_id = %bot_id,
+                day = %day,
+                "bot budget row is missing; refusing a bot-owned run"
+            );
+            Some(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "bot_budget_unavailable",
+                BOT_BUDGET_UNAVAILABLE_MESSAGE,
+            ))
+        }
+        Err(error) => {
+            tracing::error!(
+                bot_id = %bot_id,
+                day = %day,
+                error = %error.0,
+                "bot budget lookup failed; refusing a bot-owned run"
+            );
+            Some(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "bot_budget_unavailable",
+                BOT_BUDGET_UNAVAILABLE_MESSAGE,
+            ))
+        }
+    }
+}
+
 async fn start_run(
     state: AppState,
     AxumPath(conversation_id): AxumPath<String>,
@@ -12786,25 +12917,31 @@ async fn start_run(
     // The bot that owns this conversation, if any. The budget
     // check, the owner precedence and the model binding are all derived from
     // this one read.
-    let bot = state
+    let bot = match state
         .store
         .bot_for_conversation(conversation_id.clone())
         .await
-        .ok()
-        .flatten();
+    {
+        Ok(bot) => bot,
+        Err(error) => {
+            tracing::error!(
+                conversation_id = %conversation_id,
+                error = %error.0,
+                "bot lookup failed while starting a run; refusing instead of treating it as a non-bot chat"
+            );
+            return store_error();
+        }
+    };
     if let Some(bot) = bot.as_ref() {
         let now = now_ms();
         let zone = bots::LocalDay::for_state(&state).await;
         let day = zone.day_key(now);
-        match state.store.bot_budget(bot.id.clone(), day, now).await {
-            Ok(Some(budget)) if budget.remaining_today <= 0 => {
-                return api_error(
-                    StatusCode::CONFLICT,
-                    "bot_budget_exhausted",
-                    eggui_store::BOT_BUDGET_EXHAUSTED,
-                );
-            }
-            _ => {}
+        let budget = state
+            .store
+            .bot_budget(bot.id.clone(), day.clone(), now)
+            .await;
+        if let Some(response) = bot_budget_refusal(&bot.id, &day, budget) {
+            return response;
         }
     }
     let (user_content, tool) =
@@ -24141,10 +24278,31 @@ async fn root_agent_budget_exhausted(
     let mut seen = HashSet::new();
     while let Some(parent_id) = root.parent_agent_id.as_deref() {
         if !seen.insert(root.id.clone()) {
-            return false;
+            tracing::warn!(
+                agent_id = %agent.id,
+                "agent parent cycle while checking the root budget; treating the budget as exhausted"
+            );
+            return true;
         }
-        let Ok(Some(parent)) = state.store.get_agent(parent_id.to_owned()).await else {
-            return false;
+        let parent = match state.store.get_agent(parent_id.to_owned()).await {
+            Ok(Some(parent)) => parent,
+            Ok(None) => {
+                tracing::warn!(
+                    agent_id = %agent.id,
+                    parent_agent_id = %parent_id,
+                    "agent parent is missing while checking the root budget; treating the budget as exhausted"
+                );
+                return true;
+            }
+            Err(error) => {
+                tracing::error!(
+                    agent_id = %agent.id,
+                    parent_agent_id = %parent_id,
+                    error = %error.0,
+                    "agent parent lookup failed while checking the root budget; treating the budget as exhausted"
+                );
+                return true;
+            }
         };
         root = parent;
     }
@@ -24152,17 +24310,44 @@ async fn root_agent_budget_exhausted(
         return false;
     }
     let Some(bot_id) = root.bot_id.as_deref() else {
-        return false;
+        tracing::warn!(
+            agent_id = %agent.id,
+            root_agent_id = %root.id,
+            "main root has no bot while checking the root budget; treating the budget as exhausted"
+        );
+        return true;
     };
-    let Some(budget) = bots::budget::current_budget(state, bot_id, now).await else {
-        return false;
+    let budget = match bots::budget::current_budget_result(state, bot_id, now).await {
+        Ok(Some(budget)) => budget,
+        Ok(None) => {
+            tracing::warn!(
+                bot_id = %bot_id,
+                "bot budget row is missing while checking the root budget; treating the budget as exhausted"
+            );
+            return true;
+        }
+        Err(error) => {
+            tracing::error!(
+                bot_id = %bot_id,
+                error = %error.0,
+                "bot budget lookup failed while checking the root budget; treating the budget as exhausted"
+            );
+            return true;
+        }
     };
     let day = bots::budget::LocalDay::for_state(state).await.day_key(now);
-    let used = state
-        .store
-        .root_agent_usage_rollup(root.id)
-        .await
-        .unwrap_or_default()
+    let rollups = match state.store.root_agent_usage_rollup(root.id.clone()).await {
+        Ok(rollups) => rollups,
+        Err(error) => {
+            tracing::error!(
+                root_agent_id = %root.id,
+                error = %error.0,
+                "root agent usage lookup failed; treating the budget as exhausted"
+            );
+            return true;
+        }
+    };
+    let used = rollups
         .into_iter()
         .find(|rollup| rollup.day == day)
         .map_or(0, |rollup| {
@@ -24176,12 +24361,25 @@ async fn agent_budget_exhausted(
     agent: &eggui_store::AgentRecord,
     now: i64,
 ) -> bool {
-    if agent.parent_agent_id.is_some()
-        && let Ok(Some(item)) = state.store.task_item_for_agent(agent.id.clone()).await
-        && (item.spent_tokens >= item.budget_tokens
-            || item.spent_tokens >= agent.daily_token_budget)
-    {
-        return true;
+    if agent.parent_agent_id.is_some() {
+        match state.store.task_item_for_agent(agent.id.clone()).await {
+            Ok(Some(item)) => {
+                if item.spent_tokens >= item.budget_tokens
+                    || item.spent_tokens >= agent.daily_token_budget
+                {
+                    return true;
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::error!(
+                    agent_id = %agent.id,
+                    error = %error.0,
+                    "agent task item lookup failed; treating the budget as exhausted"
+                );
+                return true;
+            }
+        }
     }
     root_agent_budget_exhausted(state, agent, now).await
 }
@@ -44798,6 +44996,123 @@ Body text.
     }
 
     #[tokio::test]
+    async fn bot_budget_gate_refuses_missing_unreadable_and_exhausted_rows() {
+        let budget = |remaining_today: i64| eggui_store::BotBudget {
+            daily_token_budget: 100,
+            temp_budget_extra: 0,
+            temp_budget_until_ms: None,
+            allowance_today: 100,
+            used_today: 100 - remaining_today,
+            remaining_today,
+            budget_paused: false,
+        };
+        assert!(bot_budget_refusal("bot", "2026-01-01", Ok(Some(budget(100)))).is_none());
+
+        let response = bot_budget_refusal("bot", "2026-01-01", Ok(Some(budget(0))))
+            .expect("exhausted budget refuses");
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = response_json(response).await;
+        assert_eq!(body["code"], "bot_budget_exhausted");
+
+        let response =
+            bot_budget_refusal("bot", "2026-01-01", Ok(None)).expect("missing budget row refuses");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = response_json(response).await;
+        assert_eq!(body["code"], "bot_budget_unavailable");
+
+        let response = bot_budget_refusal(
+            "bot",
+            "2026-01-01",
+            Err(eggui_store::StoreError("budget table unreadable".into())),
+        )
+        .expect("unreadable budget refuses");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = response_json(response).await;
+        assert_eq!(body["code"], "bot_budget_unavailable");
+    }
+
+    #[tokio::test]
+    async fn root_agent_budget_gate_fails_closed_when_budget_or_usage_is_unreadable() {
+        let (_directory, state) = test_state().await;
+        let bot = state
+            .store
+            .create_bot(Some("Budget fixture".into()))
+            .await
+            .unwrap();
+        let root_id = state
+            .store
+            .bot_root_agent(bot.id.clone())
+            .await
+            .unwrap()
+            .expect("the bot has a main root agent");
+        let root = state
+            .store
+            .get_agent(root_id)
+            .await
+            .unwrap()
+            .expect("the root agent is readable");
+        assert!(!root_agent_budget_exhausted(&state, &root, now_ms()).await);
+
+        let db = rusqlite::Connection::open(state.store.path()).unwrap();
+        db.execute_batch("ALTER TABLE bot_usage_days RENAME TO bot_usage_days_broken")
+            .unwrap();
+        assert!(
+            root_agent_budget_exhausted(&state, &root, now_ms()).await,
+            "an unreadable budget refuses instead of allowing"
+        );
+        db.execute_batch(
+            "ALTER TABLE bot_usage_days_broken RENAME TO bot_usage_days;             ALTER TABLE agent_usage_calls RENAME TO agent_usage_calls_broken",
+        )
+        .unwrap();
+        drop(db);
+        assert!(
+            root_agent_budget_exhausted(&state, &root, now_ms()).await,
+            "an unreadable usage rollup refuses instead of treating use as zero"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_run_refuses_a_bot_when_the_budget_cannot_be_read() {
+        let (_directory, state) = test_state().await;
+        let connection = state
+            .providers
+            .create(eggui_integrations::catalog::ConnectionInput {
+                name: "fixture".into(),
+                base_url: "http://127.0.0.1:9/v1".into(),
+                models_url: None,
+                api_key_env: None,
+                api_key: None,
+                clear_credentials: false,
+                clear_models_url: false,
+                send_opencode_session: None,
+            })
+            .await
+            .unwrap();
+        let bot = state.store.create_bot(Some("Scout".into())).await.unwrap();
+        let db = rusqlite::Connection::open(state.store.path()).unwrap();
+        db.execute_batch("ALTER TABLE bot_usage_days RENAME TO bot_usage_days_broken")
+            .unwrap();
+        drop(db);
+        let response = start_run(
+            state.clone(),
+            AxumPath(bot.conversation_id.clone()),
+            Json(StartRunRequest {
+                user_content: "continue the work".into(),
+                tool: None,
+                attachment_ids: vec![],
+                evidence_ids: vec![],
+                model_connection_id: connection.id,
+                model_id: "fixture-model".into(),
+                thinking_level: None,
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = response_json(response).await;
+        assert_eq!(body["code"], "bot_budget_unavailable");
+    }
+
+    #[tokio::test]
     async fn a004_agent_tools_dispatch_enforce_identity_and_stop_at_item_budget() {
         let (_directory, state) = test_state().await;
         let bot = state
@@ -48039,6 +48354,7 @@ Body text.
                 time: Some("09:00".into()),
                 weekdays: None,
                 day_of_month: None,
+                in_minutes: None,
                 start_date: None,
                 end_date: None,
                 state: None,
@@ -48096,6 +48412,103 @@ Body text.
             .unwrap();
         assert_eq!(task.state, "active");
         assert!(task.next_run_at_ms.is_some());
+    }
+
+    #[tokio::test]
+    async fn scheduled_task_patch_reschedules_a_once_task_and_rejects_a_past_time() {
+        let (_directory, state, connection_id) = scheduled_test_state().await;
+        let now = now_ms();
+        let conversation = state.store.create_conversation().await.unwrap();
+        let task = state
+            .store
+            .create_scheduled_task(NewScheduledTask {
+                title: "One-off check".into(),
+                instructions: "Check the release once.".into(),
+                conversation_id: Some(conversation.id.clone()),
+                page_id: None,
+                schedule: eggui_store::TaskSchedule {
+                    kind: "once".into(),
+                    timezone: "UTC".into(),
+                    once_at_ms: Some(now + 3_600_000),
+                    next_run_at_ms: Some(now + 3_600_000),
+                    ..Default::default()
+                },
+                model_connection_id: connection_id.clone(),
+                model_id: "fixture-model".into(),
+                web_search: false,
+                notification_mode: "always".into(),
+            })
+            .await
+            .unwrap();
+        let edited = crate::scheduled_tasks::patch_task(
+            state.clone(),
+            AxumPath(task.id.clone()),
+            Json(crate::scheduled_tasks::PatchTaskInput {
+                schedule_kind: Some("once".into()),
+                in_minutes: Some(45),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(edited.status(), StatusCode::OK);
+        let edited_task = state
+            .store
+            .get_scheduled_task(task.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let once_at_ms = edited_task.once_at_ms.expect("the one-time run is stored");
+        assert!(once_at_ms >= now + 44 * 60_000 && once_at_ms <= now + 46 * 60_000);
+        assert_eq!(edited_task.next_run_at_ms, Some(once_at_ms));
+
+        let invalid = crate::scheduled_tasks::patch_task(
+            state.clone(),
+            AxumPath(task.id.clone()),
+            Json(crate::scheduled_tasks::PatchTaskInput {
+                schedule_kind: Some("once".into()),
+                in_minutes: Some(0),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        let body = response_json(invalid).await;
+        assert_eq!(body["code"], "invalid_schedule");
+
+        let past_conversation = state.store.create_conversation().await.unwrap();
+        let past = state
+            .store
+            .create_scheduled_task(NewScheduledTask {
+                title: "Past one-off".into(),
+                instructions: "Ran already.".into(),
+                conversation_id: Some(past_conversation.id),
+                page_id: None,
+                schedule: eggui_store::TaskSchedule {
+                    kind: "once".into(),
+                    timezone: "UTC".into(),
+                    once_at_ms: Some(now - 60_000),
+                    next_run_at_ms: None,
+                    ..Default::default()
+                },
+                model_connection_id: connection_id,
+                model_id: "fixture-model".into(),
+                web_search: false,
+                notification_mode: "always".into(),
+            })
+            .await
+            .unwrap();
+        let rejected = crate::scheduled_tasks::patch_task(
+            state.clone(),
+            AxumPath(past.id),
+            Json(crate::scheduled_tasks::PatchTaskInput {
+                schedule_kind: Some("once".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        let body = response_json(rejected).await;
+        assert_eq!(body["code"], "invalid_schedule");
     }
 
     #[tokio::test]
@@ -61059,5 +61472,33 @@ mod foundation_002_tests {
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["code"], "store_unavailable");
+    }
+
+    #[test]
+    fn attachment_disposition_uses_rfc5987_attr_char_encoding() {
+        assert_eq!(
+            attachment_disposition("report.pdf", false),
+            r#"attachment; filename="report.pdf"; filename*=UTF-8''report.pdf"#
+        );
+        assert_eq!(
+            attachment_disposition("my report.txt", true),
+            r#"inline; filename="my_report.txt"; filename*=UTF-8''my%20report.txt"#
+        );
+        assert_eq!(
+            attachment_disposition("报告.md", false),
+            r#"attachment; filename="__.md"; filename*=UTF-8''%E6%8A%A5%E5%91%8A.md"#
+        );
+        assert_eq!(
+            attachment_disposition("a \"b\" \\c.txt", false),
+            r#"attachment; filename="a__b___c.txt"; filename*=UTF-8''a%20%22b%22%20%5Cc.txt"#
+        );
+        assert_eq!(
+            attachment_disposition("star*.txt", false),
+            r#"attachment; filename="star*.txt"; filename*=UTF-8''star%2A.txt"#
+        );
+        assert_eq!(
+            attachment_disposition("file's.txt", false),
+            r#"attachment; filename="file's.txt"; filename*=UTF-8''file%27s.txt"#
+        );
     }
 }

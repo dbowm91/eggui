@@ -401,7 +401,7 @@ control-plane address bucket; configure edge connection/flood limits separately.
 | `PUT /api/v1/admin/accounts/{id}/backup-interval` | ServerManage | Sets that interval, in milliseconds |
 | `POST /api/v1/admin/nodes/{id}/state` | ServerManage | Sets a node to `ready`, `draining` or `unreachable` |
 | `POST /api/v1/admin/nodes/{id}/drain` | ServerManage | Drains a node and names the accounts an operator must move |
-| `POST /api/v1/admin/accounts/{id}/placement` | ServerManage | Places an account on a node, optionally with an expected generation |
+| `POST /api/v1/admin/accounts/{id}/placement` | ServerManage | Places an unplaced account or re-places it on its current node (409 `account_move_required` for a cross-node move; use the CLI move procedure) |
 
 An account that cannot be placed is reported with a reason: `no_placement`,
 `account_moving`, `node_draining` or `node_unreachable`. Transient runtime and
@@ -474,7 +474,13 @@ placement of every account.
 
 A drain marks the node `draining` and reports the accounts still on it; it does
 not move bytes. Moving an account's bytes from an HTTP call would risk two
-writers on one account, so the move stays an explicit operator procedure.
+writers on one account, so the move stays an explicit operator procedure. The
+placement admin endpoint therefore accepts an initial placement or a same-node
+re-placement; a request to change `node_id` while the account is placed on
+another node is refused with HTTP 409 `account_move_required` before anything
+is written. Complete the `account export`, `account import` and
+`account place` steps above (with the CLI) to move an account between
+nodes.
 
 ### Per-account backups and freshness
 
@@ -685,12 +691,26 @@ splits an S3 account onto local disk.
 
 ### Moving an account's attachments to S3
 
-The migration copies and verifies each object against its recorded SHA-256,
-records the object in the control plane, and flips the account's backend only
-after the copy succeeds. The command is resumable: an object already copied
-and verified is skipped. If any object fails to copy or verify, the account
-stays on its previous backend and the failures are listed by hash. A successful
-migration retains the local copy; removing it is a separate, deliberate step.
+Run the migration with the server stopped. A live server holds the exclusive
+data-directory lock and caches each account's attachment backend in memory, so
+it would not observe the flip and could keep writing local rows. The command
+takes the same data-directory lock and the attachment barrier for the duration
+of the migration, releasing both on success or error; while a server holds the
+lock it refuses with `data_dir_in_use: stop the server before running eggui
+attachments migrate.`
+
+The migration reads the account's legacy local records and verifies each object
+against its recorded SHA-256 before copying it. A missing or empty legacy
+attachments directory is refused before anything is written and the account
+stays on its previous backend (`legacy attachment directory ... does not
+exist` or `no legacy attachment records were found ...`). Each object is
+copied, re-read and verified against the target, then recorded in the control
+plane; the account's backend is flipped only after every discovered object
+succeeds. The command is resumable: an object already recorded for the target
+backend whose target bytes verify is skipped. If any object fails to copy or
+verify, the account stays on its previous backend and the failures are listed
+by hash. A successful migration retains the local copy; removing it is a
+separate, deliberate step.
 
 ~~~sh
 eggui attachments migrate --account ID --to s3 [--data-dir PATH] [--config-dir PATH]

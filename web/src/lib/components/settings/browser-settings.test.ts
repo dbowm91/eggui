@@ -128,4 +128,23 @@ describe('Browser settings', () => {
     const { getByText } = render(BrowserSettings);
     expect(getByText(/No supported browser was found/)).toBeTruthy();
   });
+
+  it('keeps unsaved allowlist typing when an unrelated browser setting changes', async () => {
+    vi.mocked(api.updateAppSettings).mockResolvedValue(
+      settings({ browser_allowed_hosts: ['draft.example'] })
+    );
+    const { getByLabelText, getByRole } = render(BrowserSettings);
+    const textarea = getByLabelText('Allowed browser hosts') as HTMLTextAreaElement;
+    await fireEvent.input(textarea, { target: { value: 'draft.example' } });
+
+    app.applyAppSettings(settings({ browser_headed: true }));
+    await waitFor(() => expect(app.browserHeaded).toBe(true));
+    expect(textarea.value).toBe('draft.example');
+
+    await fireEvent.click(getByRole('button', { name: 'Save allowlist' }));
+    await waitFor(() =>
+      expect(api.updateAppSettings).toHaveBeenCalledWith({ browser_allowed_hosts: ['draft.example'] })
+    );
+    expect(textarea.value).toBe('draft.example');
+  });
 });

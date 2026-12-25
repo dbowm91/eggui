@@ -1143,18 +1143,31 @@ impl WorkerFleet {
             Ok(()) => {}
             Err(OwnershipRefusal::WrongNode { owning_node }) => {
                 // Re-partition the stable item before any account store can be
-                // opened. This node never falls back to local execution.
+                // opened. This node never falls back to local execution, and
+                // the redirect is fenced by this claim's owner and attempt so a
+                // stale redirect cannot overwrite a row another worker
+                // reclaimed in the meantime.
                 let now = eggui_control::now_ms();
-                let mut redirected = item;
-                redirected.node_id = owning_node;
-                redirected.state = WorkItemState::Queued;
-                redirected.attempts = redirected.attempts.saturating_sub(1);
-                redirected.lease_owner = None;
-                redirected.lease_until_ms = None;
-                redirected.last_error = None;
-                redirected.updated_at_ms = now;
-                if let Err(error) = self.control.enqueue_work_item(&redirected).await {
-                    tracing::warn!(item_id = %redirected.id, error = %error, "Could not redirect work to its placement node");
+                match self
+                    .control
+                    .redirect_work_item(&item.id, &self.owner_id, item.attempts, &owning_node, now)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!(
+                            item_id = %item.id,
+                            attempts = item.attempts,
+                            "Work item redirect was fenced out by a newer claim"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            item_id = %item.id,
+                            error = %error,
+                            "Could not redirect work to its placement node"
+                        );
+                    }
                 }
                 return;
             }

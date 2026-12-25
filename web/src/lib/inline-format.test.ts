@@ -103,6 +103,18 @@ describe('applyInlineLink', () => {
     expect(root.innerHTML).toBe('the <a href="https://example.test/other">owner</a> writes');
   });
 
+  it('accepts only http(s) and relative targets and leaves unsafe schemes unwrapped', () => {
+    const root = editor('the owner writes');
+
+    select(root, 'owner');
+    expect(applyInlineLink('javascript:alert(1)')).toBe(false);
+    expect(applyInlineLink('data:text/html,hi')).toBe(false);
+    expect(root.innerHTML).toBe('the owner writes');
+
+    expect(applyInlineLink('/docs/owner')).toBe(true);
+    expect(root.innerHTML).toBe('the <a href="/docs/owner">owner</a> writes');
+  });
+
   it('refuses an empty address and a caret', () => {
     const root = editor('the owner writes');
 
