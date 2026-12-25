@@ -197,9 +197,23 @@ test('A007 owner console routes, privacy, safeguards, queue action and axe', asy
   expect(JSON.parse(answerRequests[0].body)).toEqual({ answer: 'Ship the console' });
   expect(questionRequests).toEqual([]);
 
-  await page.getByRole('button', { name: 'Waive review item' }).click();
+  // Work reviews link to the matching Work items row; waiving happens there,
+  // not in a second set of queue actions.
+  const workItemsLink = page.getByRole('link', { name: 'Open in Work items', exact: true });
+  await expect(workItemsLink).toHaveAttribute('href', '#/tasks?group=' + group.id + '&state=review&item=' + item.id);
+  await workItemsLink.click();
+  await expect(page).toHaveURL(origin + '/#/tasks?group=' + group.id + '&state=review&item=' + item.id);
+  await expect(page.getByRole('heading', { name: 'Work items', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'A007 review candidate', exact: true })).toBeVisible();
+  const waiveResponse = page.waitForResponse(response => response.request().method() === 'POST'
+    && response.url().endsWith('/api/v1/task-items/' + item.id + '/waive'));
+  await page.getByRole('button', { name: 'Waive verification', exact: true }).click();
+  expect((await waiveResponse).ok()).toBe(true);
+  await expect.poll(async () => {
+    const detail = await (await request.get('/api/v1/task-groups/' + group.id)).json() as { items: TaskItem[] };
+    return detail.items.find(entry => entry.id === item.id);
+  }).toMatchObject({ state: 'done', waived_by_owner: true });
+  await page.goto('/#/queue');
   await expect(page.getByText('Awaiting verification.')).toHaveCount(0);
   expect(questionRequests).toEqual([]);
-  const groupDetail = await (await request.get('/api/v1/task-groups/' + group.id)).json() as { items: TaskItem[] };
-  expect(groupDetail.items.find(entry => entry.id === item.id)).toMatchObject({ state: 'done', waived_by_owner: true });
 });

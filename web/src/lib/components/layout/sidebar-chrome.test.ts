@@ -52,6 +52,8 @@ describe('sidebar chrome', () => {
     render(SidebarContent);
 
     expect(screen.getByRole('button', { name: 'Owner queue' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Pages' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Library' })).toBeNull();
     await fireEvent.click(screen.getByRole('button', { name: 'Work items' }));
     expect(window.location.hash).toBe('#/tasks');
     window.location.hash = startingHash;

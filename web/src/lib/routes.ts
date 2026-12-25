@@ -8,7 +8,7 @@ export type Route =
   | { name: 'agents'; agentId: string | null }
   | { name: 'groups'; groupId: string | null }
   | { name: 'queue' }
-  | { name: 'tasks' }
+  | { name: 'tasks'; groupId: string | null; state: string | null; itemId: string | null }
   | { name: 'login' }
   | { name: 'admin'; section: string | null };
 
@@ -64,8 +64,17 @@ export function parseHash(hash: string): Route {
     return { name: 'groups', groupId: parts[1] ? decodeSegment(parts[1]) : null };
   }
   if (parts[0] === 'queue') return { name: 'queue' };
-  // The owner's work queue over the agent tree.
-  if (parts[0] === 'tasks') return { name: 'tasks' };
+  // The owner's work queue over the agent tree. A queue review links to the
+  // matching item through the group, state and item query parameters.
+  if (parts[0] === 'tasks') {
+    const query = new URLSearchParams(search);
+    return {
+      name: 'tasks',
+      groupId: query.get('group')?.trim() || null,
+      state: query.get('state')?.trim() || null,
+      itemId: query.get('item')?.trim() || null
+    };
+  }
   // The sign-in screen lives outside the app shell.
   if (parts[0] === 'login') return { name: 'login' };
   // Routed administration tabs. Unknown sections fall back to Users in the console.
@@ -113,7 +122,14 @@ export function routePath(route: Route): string {
   if (route.name === 'agents') return route.agentId ? `/agents/${encodeURIComponent(route.agentId)}` : '/agents';
   if (route.name === 'groups') return route.groupId ? `/groups/${encodeURIComponent(route.groupId)}` : '/groups';
   if (route.name === 'queue') return '/queue';
-  if (route.name === 'tasks') return '/tasks';
+  if (route.name === 'tasks') {
+    const query = new URLSearchParams();
+    if (route.groupId) query.set('group', route.groupId);
+    if (route.state) query.set('state', route.state);
+    if (route.itemId) query.set('item', route.itemId);
+    const suffix = query.toString();
+    return suffix ? `/tasks?${suffix}` : '/tasks';
+  }
   if (route.name === 'login') return '/login';
   if (route.name === 'admin') return route.section ? `/admin/${encodeURIComponent(route.section)}` : '/admin';
   if (route.name === 'project') return `/project/${encodeURIComponent(route.folderId)}`;

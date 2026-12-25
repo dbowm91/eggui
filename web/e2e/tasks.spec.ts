@@ -77,7 +77,7 @@ test('the owner task queue lists a work item and opens its detail', async ({ pag
   await expect(allWorkItems).toHaveAttribute('href', '#/tasks');
   await allWorkItems.click();
   await expect(page).toHaveURL(origin + '/#/tasks');
-  await expect(page.getByRole('heading', { name: 'Tasks' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Work items', exact: true })).toBeVisible();
   await expect(page.getByText('A014 queued work item').first()).toBeVisible({ timeout: 15_000 });
 
   const listbox = page.getByRole('listbox', { name: 'Work items' });

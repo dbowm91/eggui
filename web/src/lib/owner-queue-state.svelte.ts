@@ -8,7 +8,6 @@ import {
   ownerQueue,
   promoteMemoryQuarantine,
   rejectMemoryQuarantine,
-  waiveTaskItem,
   type AgentTreeNode,
   type MemoryQuarantineItem,
   type OwnerQueueItem,
@@ -100,11 +99,6 @@ class OwnerQueueState {
     } finally {
       this.quarantineLoading = false;
     }
-  }
-
-  async waive(itemId: string): Promise<void> {
-    await waiveTaskItem(itemId, 'Owner waived from the console queue.');
-    await this.refresh();
   }
 
   /** A root agent question is free text in the agent message log, so the

@@ -15,7 +15,7 @@ type TaskItem = { id: string; title: string; state: string; waived_by_owner: boo
 type QuarantineItem = { id: string; title: string; status: string; updated_at_ms: number };
 type AgentMemory = { id: string; status: string };
 type AgentAudit = { kind: string; outcome: string; detail_json: string };
-type OwnerQueueRow = { id: string; kind: string; capability?: string };
+type OwnerQueueRow = { id: string; kind: string; capability?: string; item_id?: string | null; group_id?: string | null };
 type FixtureMessage = { role?: string; content?: string | Array<{ text?: string }> };
 type FixtureToolCall = { name: string; arguments: Record<string, unknown> };
 type FixturePlan = { calls: FixtureToolCall[]; content?: string };
@@ -390,11 +390,20 @@ test('A007 owner resolves capability requests, promotes and rejects quarantined 
     expect(audit.some(entry => entry.kind === 'memory_rejected' && entry.outcome === 'rejected' && JSON.parse(entry.detail_json).memory_id === rejectMemory!.id)).toBe(true);
 
     const reviewRows = ownerQueue.filter(row => row.kind === 'work_review' || row.kind === 'work_blocked');
-    const waiverIndex = reviewRows.findIndex(row => row.id === waiverTask.id);
-    expect(waiverIndex).toBeGreaterThanOrEqual(0);
-    const waiverButtons = page.getByRole('button', { name: 'Waive review item', exact: true });
-    await expect(waiverButtons).toHaveCount(reviewRows.length);
-    await waiverButtons.nth(waiverIndex).click();
+    expect(reviewRows.some(row => row.item_id === waiverTask.id)).toBe(true);
+    for (const row of reviewRows) {
+      if (!row.item_id) continue;
+      await expect(page.locator('.queue-card a[href*="item=' + row.item_id + '"]')).toHaveCount(1);
+    }
+    const waiverLink = page.locator('.queue-card a[href*="item=' + waiverTask.id + '"]');
+    await expect(waiverLink).toHaveText('Open in Work items');
+    await waiverLink.click();
+    await expect(page.getByRole('heading', { name: 'Work items', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: waiverTask.title, exact: true })).toBeVisible();
+    const waiverResponse = page.waitForResponse(response => response.request().method() === 'POST'
+      && response.url().endsWith('/api/v1/task-items/' + waiverTask.id + '/waive'));
+    await page.getByRole('button', { name: 'Waive verification', exact: true }).click();
+    expect((await waiverResponse).ok()).toBe(true);
     // The click posts the waiver; the read model reports it a moment later.
     await expect.poll(async () => {
       const afterWaiver = await (await request.get('/api/v1/task-groups/' + group!.id)).json() as { items: TaskItem[] };

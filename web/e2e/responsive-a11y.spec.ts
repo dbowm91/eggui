@@ -19,7 +19,7 @@ const routes: Array<{ path: string; current: string | null }> = [
   { path: '/connections', current: null },
   { path: '/settings', current: 'Settings' },
   { path: '/settings/tools', current: 'Settings' },
-  { path: '/library', current: 'Library' },
+  { path: '/library', current: 'Pages' },
   { path: '/scheduled', current: 'Scheduled' },
   { path: '/agents', current: 'Agents' },
   { path: '/groups', current: 'Agents' },

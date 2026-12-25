@@ -893,7 +893,8 @@ body.sidebar-resizing::after {
   margin-bottom: var(--space-5);
 }
 
-.page-header h1 {
+.page-header h1,
+.library-header h2 {
   margin: 0;
   font-size: var(--fs-4xl);
   line-height: 1.12;
@@ -7493,12 +7494,6 @@ textarea.widget-input {
 .library-page {
   position: relative;
   min-width: 0;
-}
-
-.library-header .eyebrow {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
 }
 
 .library-header-actions {

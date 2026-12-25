@@ -194,6 +194,11 @@
       conversationId: route.conversationId
     };
     if (route.name === 'project') return { folderId: route.folderId };
+    if (route.name === 'tasks') return {
+      groupId: route.groupId,
+      state: route.state,
+      itemId: route.itemId
+    };
     return {};
   });
 

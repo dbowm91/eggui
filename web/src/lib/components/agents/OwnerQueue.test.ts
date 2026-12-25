@@ -60,4 +60,16 @@ describe('OwnerQueue', () => {
     expect((screen.getByRole('button', { name: 'Answer root question' }) as HTMLButtonElement).disabled).toBe(true);
     expect(answerAgentQuestion).not.toHaveBeenCalled();
   });
+
+  it('links a work review to its matching work item instead of repeating the waive action', async () => {
+    vi.mocked(ownerQueue).mockResolvedValue([{
+      id: 'review-row', kind: 'work_review', group_id: 'group-1', group_title: 'Release group',
+      item_id: 'item-1', agent_id: 'producer', reason: 'Awaiting verification.', created_at_ms: 2
+    }]);
+    render(OwnerQueue);
+    expect(await screen.findByText('Awaiting verification.')).toBeTruthy();
+    const link = screen.getByRole('link', { name: 'Open in Work items' });
+    expect(link.getAttribute('href')).toBe('#/tasks?group=group-1&state=review&item=item-1');
+    expect(screen.queryByRole('button', { name: 'Waive review item' })).toBeNull();
+  });
 });

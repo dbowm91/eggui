@@ -2,10 +2,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('./api', async importOriginal => {
   const actual = await importOriginal<typeof import('./api')>();
-  return { ...actual, agentTree: vi.fn(), getAgent: vi.fn(), getTaskGroup: vi.fn(), ownerQueue: vi.fn(), waiveTaskItem: vi.fn(), manageAgentLifecycle: vi.fn() };
+  return { ...actual, agentTree: vi.fn(), getAgent: vi.fn(), getTaskGroup: vi.fn(), manageAgentLifecycle: vi.fn() };
 });
 
-import { agentTree, getAgent, getTaskGroup, manageAgentLifecycle, ownerQueue, waiveTaskItem, type OwnerQueueItem, type TaskGroupDetail } from './api';
+import { agentTree, getAgent, getTaskGroup, manageAgentLifecycle, type TaskGroupDetail } from './api';
 import { agentsState } from './agents-state.svelte';
 import type { AgentTreeNode } from './api';
 
@@ -27,8 +27,6 @@ beforeEach(() => {
   vi.mocked(agentTree).mockReset().mockResolvedValue([]);
   vi.mocked(getAgent).mockReset();
   vi.mocked(getTaskGroup).mockReset();
-  vi.mocked(ownerQueue).mockReset().mockResolvedValue([]);
-  vi.mocked(waiveTaskItem).mockReset();
   vi.mocked(manageAgentLifecycle).mockReset();
 });
 
@@ -68,57 +66,30 @@ describe('agentsState', () => {
     expect(agentsState.error).toBe('offline');
   });
 
-  it('loads the root owner queue and task-item verification details', async () => {
+  it('loads task-item details for the groups of one agent', async () => {
     const lead = node('lead', 'Lead', 1);
     const root = node('root', 'Root', 0, [lead]);
     const group = { id: 'g1', lead_agent_id: 'lead', parent_group_id: null, title: 'Group', goal: 'Goal', state: 'active' as const, priority: 1, budget_tokens: 100, spent_tokens: 0, deadline_ms: null, repurposed_from_group_id: null, created_at_ms: 1, updated_at_ms: 2 };
     const item = { id: 'item-1', group_id: 'g1', parent_item_id: null, title: 'Review result', goal: 'Goal', acceptance: 'Pass', state: 'review' as const, assignee_agent_id: 'producer', budget_tokens: 0, budget_percent: null, spent_tokens: 0, deadline_ms: null, result_json: null, verification: 'rejected' as const, verified_by_agent_id: null, blocked_reason: 'Retry required', attempts: 1, created_at_ms: 1, updated_at_ms: 2, verified_at_ms: null, waived_by_owner: false };
     const groupDetail: TaskGroupDetail = { group, items: [item], events: [], rollup: { total_items: 1, done_items: 0, blocked_items: 0, active_items: 0, spent_tokens: 0, budget_tokens: 100 } };
-    const row: OwnerQueueItem = { id: 'item-1', kind: 'work_review', group_id: 'g1', group_title: 'Group', item_id: 'item-1', agent_id: 'producer', reason: 'Retry required', created_at_ms: 2 };
     vi.mocked(agentTree).mockResolvedValue([root]);
     vi.mocked(getAgent).mockResolvedValue({ agent: lead, groups: [group], workspace: { mode: 'share', id: null, title: null, state: null }, tool_policy: { tools: [], removed: [] }, delegation_refusals: [], });
-    vi.mocked(ownerQueue).mockResolvedValue([row]);
     vi.mocked(getTaskGroup).mockResolvedValue(groupDetail);
 
     await agentsState.load('lead');
 
-    expect(ownerQueue).toHaveBeenCalledWith('root');
-    expect(agentsState.ownerQueueRows).toEqual([{ rootAgentId: 'root', item: row }]);
+    expect(getTaskGroup).toHaveBeenCalledWith('g1');
     expect(agentsState.groupDetails[0].items[0].verification).toBe('rejected');
   });
 
-  it('does not let an older owner-queue response replace the newer route', async () => {
-    const lead = node('lead', 'Lead', 1);
-    const root = node('root', 'Root', 0, [lead]);
-    const oldRow: OwnerQueueItem = { id: 'old', kind: 'work_review', group_id: null, group_title: null, item_id: 'old', agent_id: null, reason: 'old response', created_at_ms: 1 };
-    const currentRow: OwnerQueueItem = { id: 'current', kind: 'work_blocked', group_id: null, group_title: null, item_id: 'current', agent_id: null, reason: 'current response', created_at_ms: 2 };
-    let finishOld!: (rows: OwnerQueueItem[]) => void;
-    let queueStarted!: () => void;
-    const started = new Promise<void>(resolve => { queueStarted = resolve; });
+  it('loads the tree without fetching work-item details for every group', async () => {
+    const root = node('root', 'Root', 0, [node('lead', 'Lead', 1)]);
     vi.mocked(agentTree).mockResolvedValue([root]);
-    vi.mocked(getAgent).mockResolvedValue({ agent: lead, groups: [], workspace: { mode: 'share', id: null, title: null, state: null }, tool_policy: { tools: [], removed: [] }, delegation_refusals: [], });
-    vi.mocked(ownerQueue)
-      .mockImplementationOnce(() => {
-        queueStarted();
-        return new Promise(resolve => { finishOld = resolve; });
-      })
-      .mockResolvedValue([currentRow]);
 
-    const staleLoad = agentsState.load('lead');
-    await started;
     await agentsState.load();
-    finishOld([oldRow]);
-    await staleLoad;
 
-    expect(agentsState.ownerQueueRows).toEqual([{ rootAgentId: 'root', item: currentRow }]);
-    expect(agentsState.detail).toBeNull();
-  });
-
-  it('uses the existing owner waive API for a queue item', async () => {
-    vi.mocked(waiveTaskItem).mockResolvedValue({} as never);
-    await agentsState.waiveQueueItem('blocked-item');
-    expect(waiveTaskItem).toHaveBeenCalledWith('blocked-item', 'Owner waived from the agent queue.');
-    expect(agentsState.actionPending).toBe(false);
+    expect(agentsState.tree[0].id).toBe('root');
+    expect(getTaskGroup).not.toHaveBeenCalled();
   });
 
   it('rolls back an optimistic lifecycle change on a 409', async () => {

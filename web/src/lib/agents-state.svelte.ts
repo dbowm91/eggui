@@ -4,30 +4,13 @@ import {
   getAgent,
   getTaskGroup,
   manageAgentLifecycle,
-  ownerQueue,
   pauseAgent,
   resumeAgent,
-  waiveTaskItem,
   type AgentDetail,
   type AgentTreeNode,
   type OwnerLifecycleRequest,
-  type OwnerQueueItem,
   type TaskGroupDetail
 } from './api';
-
-export type RootQueueRow = { rootAgentId: string; item: OwnerQueueItem };
-
-function rootForAgent(tree: AgentTreeNode[], agentId: string): string | null {
-  for (const root of tree) {
-    const pending = [root];
-    while (pending.length) {
-      const node = pending.pop()!;
-      if (node.id === agentId) return root.id;
-      pending.push(...node.children);
-    }
-  }
-  return null;
-}
 
 function findAgent(nodes: AgentTreeNode[], id: string): AgentTreeNode | null {
   for (const node of nodes) {
@@ -69,7 +52,6 @@ function setDepth(nodes: AgentTreeNode[], depth: number, parentId: string | null
 class AgentsState {
   tree = $state<AgentTreeNode[]>([]);
   detail = $state<AgentDetail | null>(null);
-  ownerQueueRows = $state<RootQueueRow[]>([]);
   groupDetails = $state<TaskGroupDetail[]>([]);
   loading = $state(false);
   actionPending = $state(false);
@@ -85,7 +67,6 @@ class AgentsState {
     if (agentId && this.detail?.agent.id !== agentId) {
       this.tree = [];
       this.detail = null;
-      this.ownerQueueRows = [];
       this.groupDetails = [];
       this.loading = true;
     } else if (!agentId) {
@@ -94,28 +75,17 @@ class AgentsState {
     try {
       if (agentId) {
         const [detail, tree] = await Promise.all([getAgent(agentId), agentTree()]);
-        const rootAgentId = rootForAgent(tree, agentId);
-        const rows = rootAgentId ? await ownerQueue(rootAgentId) : [];
-        const groupIds = new Set(detail.groups.map(group => group.id));
-        for (const row of rows) if (row.group_id) groupIds.add(row.group_id);
-        const groups = await Promise.all([...groupIds].map(id => getTaskGroup(id)));
+        const groups = await Promise.all(detail.groups.map(group => getTaskGroup(group.id)));
         if (version === this.requestVersion) {
           this.detail = detail;
           this.tree = tree;
-          this.ownerQueueRows = rows.map(item => ({ rootAgentId: rootAgentId!, item }));
           this.groupDetails = groups;
         }
       } else {
         const tree = await agentTree();
-        if (version === this.requestVersion) this.tree = tree;
-        const rows = (await Promise.all(tree.map(async root =>
-          (await ownerQueue(root.id)).map(item => ({ rootAgentId: root.id, item }))
-        ))).flat();
-        const groupIds = new Set(rows.map(row => row.item.group_id).filter((id): id is string => Boolean(id)));
-        const groups = await Promise.all([...groupIds].map(id => getTaskGroup(id)));
         if (version === this.requestVersion) {
-          this.ownerQueueRows = rows;
-          this.groupDetails = groups;
+          this.tree = tree;
+          this.groupDetails = [];
         }
       }
     } catch (cause) {
@@ -152,15 +122,10 @@ class AgentsState {
     await this.runAction(id, () => manageAgentLifecycle(id, input), input.action, input);
   }
 
-  async waiveQueueItem(itemId: string): Promise<void> {
-    await this.runAction(null, () => waiveTaskItem(itemId, 'Owner waived from the agent queue.'));
-  }
-
   reset(): void {
     this.requestVersion += 1;
     this.tree = [];
     this.detail = null;
-    this.ownerQueueRows = [];
     this.groupDetails = [];
     this.loading = false;
     this.actionPending = false;

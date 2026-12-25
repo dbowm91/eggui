@@ -450,9 +450,14 @@ test('A004 delegates through a lead, rejects twice independently, retries once, 
     await expect(page.getByRole('heading', { name: 'Owner queue', exact: true })).toBeVisible();
     const reviewCard = page.locator('.queue-card').filter({ hasText: CHILD_TITLE });
     await expect(reviewCard).toBeVisible();
+    const workItemsLink = reviewCard.getByRole('link', { name: 'Open in Work items', exact: true });
+    await expect(workItemsLink).toHaveAttribute('href', '#/tasks?group=' + groupId + '&state=review&item=' + itemId);
+    await workItemsLink.click();
+    await expect(page.getByRole('heading', { name: 'Work items', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: reviewed.title, exact: true })).toBeVisible();
     const waiveResponse = page.waitForResponse(response => response.request().method() === 'POST'
       && response.url().endsWith('/api/v1/task-items/' + itemId + '/waive'));
-    await reviewCard.getByRole('button', { name: 'Waive review item', exact: true }).click();
+    await page.getByRole('button', { name: 'Waive verification', exact: true }).click();
     expect((await waiveResponse).ok()).toBe(true);
 
     await expect.poll(async () => (await groupDetail(request, groupId)).items.find(item => item.id === itemId)?.state ?? null,

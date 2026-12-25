@@ -5,10 +5,9 @@
   import AgentMemoryPanel from './AgentMemoryPanel.svelte';
   import AgentTree from './AgentTree.svelte';
   import { getAgentActivity, listAgentTeams, type AgentActivityEntry, type AgentTeam, type AgentTreeNode } from '../../api';
-  import type { RootQueueRow } from '../../agents-state.svelte';
   import { formatTokenCount } from '../../bots-state.svelte';
   import { formatAbsoluteTimestamp } from '../../format';
-  import { flattenAgentTree, queueDecisionRows, restorableAgents } from '../../agents-console-utils';
+  import { flattenAgentTree, restorableAgents } from '../../agents-console-utils';
 
   type AgentsTab = 'teams' | 'agents' | 'memory' | 'activity';
   const tabs: { id: AgentsTab; label: string }[] = [
@@ -42,7 +41,6 @@
   const memoryViewerId = $derived(detail ? rootFor(detail.agent.id) ?? detail.agent.id : '');
   const selectedMemoryAgent = $derived(agentChoices.find(node => node.id === memoryAgentId) ?? null);
   const detailAutonomous = $derived(detail ? teams.find(team => team.root_agent_id === (rootFor(detail.agent.id) ?? detail.agent.id))?.autonomous : undefined);
-  const queueRows = $derived(queueDecisionRows(agentsState.ownerQueueRows));
   const restorable = $derived(restorableAgents(agentsState.tree));
 
   $effect(() => {
@@ -121,10 +119,6 @@
 
   function rootFor(id: string): string | null {
     return agentsState.tree.find(root => flattenAgentTree([root]).some(node => node.id === id))?.id ?? null;
-  }
-  function queueItemTitle(row: RootQueueRow): string {
-    const group = agentsState.groupDetails.find(candidate => candidate.group.id === row.item.group_id);
-    return group?.items.find(item => item.id === row.item.item_id)?.title ?? row.item.group_title ?? 'Owner request';
   }
   function rootName(rootAgentId: string): string {
     return agentsState.tree.find(node => node.id === rootAgentId)?.name ?? 'Root agent';
@@ -285,25 +279,7 @@
           <a href="#/tasks">View all work items</a>
         </div>
       </div>
-      {#if queueRows.length}
-        <ul class="owner-queue-list">
-          {#each queueRows as row (row.rootAgentId + ':' + row.item.kind + ':' + row.item.id)}
-            {@const title = queueItemTitle(row)}
-            <li class="owner-queue-row">
-              <div class="owner-queue-copy">
-                <div class="owner-queue-heading"><span class="queue-kind">{row.item.kind}</span><strong>{title}</strong></div>
-                <p><span>Group:</span> {row.item.group_title ?? 'No task group'}</p>
-                <p class="owner-queue-reason">{row.item.reason}</p>
-                <small>Root: {rootName(row.rootAgentId)}</small>
-                <time datetime={new Date(row.item.created_at_ms).toISOString()}>{formatAbsoluteTimestamp(row.item.created_at_ms)}</time>
-              </div>
-              {#if (row.item.kind === 'work_review' || row.item.kind === 'work_blocked') && row.item.item_id}
-                <button class="btn btn--secondary" type="button" disabled={agentsState.actionPending} aria-label={'Waive ' + title} onclick={() => void agentsState.waiveQueueItem(row.item.item_id!)}>Waive</button>
-              {/if}
-            </li>
-          {/each}
-        </ul>
-      {:else}<p class="agents-muted">No items need owner attention.</p>{/if}
+      <p class="agents-muted">Owner questions and review decisions are on the owner queue; every work item in the tree is on the Work items page.</p>
     </section>
   {/if}
 </main>
@@ -335,7 +311,8 @@
   .team-subsection { padding-top: .75rem; border-top: 1px solid var(--border, #d5d5d5); }
   .team-subsection > ul { display: grid; gap: .5rem; margin: .65rem 0 0; padding: 0; list-style: none; }
   .team-subsection > ul > li { display: grid; gap: .15rem; padding: .55rem .65rem; border: 1px solid var(--border, #d5d5d5); border-radius: .5rem; }
-  .team-subsection span, .team-subsection small { color: var(--muted); }
+  .team-subsection span { color: var(--muted); }
+  .team-subsection small { color: var(--muted); font-size: var(--fs-base); }
   .team-group-heading { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
   .team-group-heading .agent-state { font-size: var(--fs-md); }
   .team-subsection p { margin: .25rem 0; }
@@ -358,25 +335,19 @@
   .agent-group-card p { margin: .5rem 0 0; color: var(--muted); }
   .agent-task-items { margin: .75rem 0 0; padding-left: 1.25rem; }
   .agent-task-items li { display: flex; justify-content: space-between; align-items: center; gap: .75rem; padding: .35rem 0; }
-  .verification-badge, .queue-kind { display: inline-block; padding: .15rem .5rem; border: 1px solid currentColor; border-radius: 999px; font-size: var(--fs-base); text-transform: capitalize; }
+  .verification-badge { display: inline-block; padding: .15rem .5rem; border: 1px solid currentColor; border-radius: 999px; font-size: var(--fs-base); text-transform: capitalize; }
   .owner-queue { margin: 1rem 0; padding: 1rem; border: 1px solid var(--border, #d5d5d5); border-radius: .75rem; }
   .retired-agents { margin: 1rem 0; padding: 1rem; border: 1px solid var(--border, #d5d5d5); border-radius: .75rem; }
   .retired-agents .agents-muted { margin: 0 0 .75rem; }
   .retired-agent-list { margin: 0; padding: 0; list-style: none; }
   .retired-agent-row { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .85rem 0; border-top: 1px solid var(--border, #d5d5d5); }
   .retired-agent-copy { min-width: 0; }
-  .retired-agent-copy small { display: inline-block; margin-top: .35rem; color: var(--muted); }
+  .retired-agent-copy small { display: inline-block; margin-top: .35rem; color: var(--muted); font-size: var(--fs-base); }
   .agent-state { display: inline-block; padding: .15rem .5rem; border: 1px solid currentColor; border-radius: 999px; font-size: var(--fs-base); text-transform: capitalize; }
   .agent-state[data-state='archived'], .agent-state[data-state='retired'] { color: var(--muted); }
   .owner-queue-title { display: flex; justify-content: space-between; align-items: center; gap: .75rem; flex-wrap: wrap; }
   .owner-queue-title h2 { margin: 0 0 .75rem; }
   .owner-queue-links { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem; }
-  .owner-queue-list { margin: 0; padding: 0; list-style: none; }
-  .owner-queue-row { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .85rem 0; border-top: 1px solid var(--border, #d5d5d5); }
-  .owner-queue-copy { min-width: 0; }
   .owner-queue-heading { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
-  .owner-queue-row p { margin: .35rem 0; overflow-wrap: anywhere; }
-  .owner-queue-reason { color: var(--muted); }
-  .owner-queue-row small, .owner-queue-row time { display: inline-block; margin: .35rem .75rem 0 0; color: var(--muted); }
-  @media (max-width: 40rem) { .agents-error { align-items: flex-start; flex-direction: column; } .owner-queue-row { align-items: flex-start; flex-direction: column; } .retired-agent-row { align-items: flex-start; flex-direction: column; } .team-card-heading { align-items: flex-start; flex-direction: column; } .activity-heading { align-items: flex-start; flex-direction: column; } }
+  @media (max-width: 40rem) { .agents-error { align-items: flex-start; flex-direction: column; } .retired-agent-row { align-items: flex-start; flex-direction: column; } .team-card-heading { align-items: flex-start; flex-direction: column; } .activity-heading { align-items: flex-start; flex-direction: column; } }
 </style>

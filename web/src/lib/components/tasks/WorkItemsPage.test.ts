@@ -79,4 +79,40 @@ describe('WorkItemsPage listbox', () => {
     expect(listbox.getAttribute('aria-activedescendant')).toBe('work-item-option-item-1');
     expect(document.getElementById('work-item-option-item-1')?.getAttribute('aria-selected')).toBe('true');
   });
+
+  it('opens the work item named by an owner-queue deep link', async () => {
+    const first = workItem(1);
+    const second = { ...workItem(2), state: 'review' };
+    vi.mocked(listOwnerWorkItems).mockResolvedValue({ items: [first, second], next_cursor: null });
+
+    render(WorkItemsPage, { props: { groupId: 'group-1', state: 'review', itemId: 'item-2' } });
+
+    const listbox = await screen.findByRole('listbox', { name: 'Work items' });
+    await waitFor(() => expect(listbox.getAttribute('aria-activedescendant')).toBe('work-item-option-item-2'));
+    expect(listOwnerWorkItems).toHaveBeenCalledWith(
+      expect.objectContaining({ group: 'group-1', state: 'review' }),
+      expect.any(AbortSignal)
+    );
+    expect(screen.getByRole('heading', { name: 'Work item 2' })).toBeTruthy();
+  });
+
+  it('loads a new deep link once when its route props change while mounted', async () => {
+    const first = workItem(1);
+    const second = { ...workItem(2), state: 'review' };
+    vi.mocked(listOwnerWorkItems).mockResolvedValue({ items: [first, second], next_cursor: null });
+
+    const view = render(WorkItemsPage);
+    await screen.findByRole('listbox', { name: 'Work items' });
+    await waitFor(() => expect(listOwnerWorkItems).toHaveBeenCalledTimes(1));
+
+    await view.rerender({ groupId: 'group-1', state: 'review', itemId: 'item-2' });
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Work item 2' })).toBeTruthy());
+    await new Promise(resolve => setTimeout(resolve, 50));
+
+    expect(listOwnerWorkItems).toHaveBeenCalledTimes(2);
+    expect(listOwnerWorkItems).toHaveBeenLastCalledWith(
+      expect.objectContaining({ group: 'group-1', state: 'review' }),
+      expect.any(AbortSignal)
+    );
+  });
 });

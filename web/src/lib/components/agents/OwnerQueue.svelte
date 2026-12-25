@@ -140,6 +140,14 @@
     if (!reason?.trim()) return;
     await perform('quarantine:' + itemId, async () => ownerQueueState.reject(itemId, reason.trim()));
   }
+
+  function workItemHref(row: RootQueueRow): string {
+    const params = new URLSearchParams();
+    if (row.item.group_id) params.set('group', row.item.group_id);
+    params.set('state', row.item.kind === 'work_blocked' ? 'blocked' : 'review');
+    if (row.item.item_id) params.set('item', row.item.item_id);
+    return '#/tasks?' + params.toString();
+  }
 </script>
 
 <main class="owner-queue-page" aria-labelledby="owner-queue-page-heading">
@@ -174,11 +182,11 @@
     {/if}
     {#if decisions.length}
       <section aria-labelledby="queue-decisions-heading"><h2 id="queue-decisions-heading">Work and access reviews</h2>
-        <p class="queue-hint">The full work queue, with every item in the tree, is on the <button class="btn btn--link" type="button" onclick={() => { window.location.hash = '/tasks'; }}>Work items</button> page.</p>
+        <p class="queue-hint">Work reviews open in the <a class="btn btn--link" href="#/tasks">Work items</a> page, where verification, waiving and cancellation live.</p>
         {#each decisions as row (row.rootAgentId + ':' + row.item.kind + ':' + row.item.id)}
           <article class="queue-card"><div class="queue-card-heading"><span class="queue-kind">{row.item.kind}</span><strong>{row.item.title ?? row.item.group_title ?? row.item.reason}</strong></div><p>{row.item.reason}</p>
             {#if (row.item.kind === 'work_review' || row.item.kind === 'work_blocked') && row.item.item_id}
-              <button class="btn btn--secondary" type="button" disabled={busy('waive:' + row.item.item_id)} onclick={() => void perform('waive:' + row.item.item_id, async () => ownerQueueState.waive(row.item.item_id!))}>Waive review item</button>
+              <a class="btn btn--secondary" href={workItemHref(row)}>Open in Work items</a>
             {:else if row.item.kind === 'mcp_server_review' || row.item.kind === 'mcp_review'}
               <div class="queue-actions"><button class="btn btn--secondary" type="button" disabled={busy('mcp:' + row.item.id)} onclick={() => void approveMcp(row, true)}>Approve server review</button><button class="btn btn--secondary" type="button" disabled={busy('mcp:' + row.item.id)} onclick={() => void approveMcp(row, false)}>Reject review</button></div>
             {:else if row.item.kind === 'agent_request'}

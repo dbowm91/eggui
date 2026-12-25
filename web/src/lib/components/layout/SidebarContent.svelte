@@ -443,21 +443,33 @@
       </button>
       <button
         class="nav-row"
-        class:is-current={router.route.name === 'settings'}
-        type="button"
-        aria-current={router.route.name === 'settings' ? 'page' : undefined}
-        onclick={() => { app.closeSidebar(); window.location.hash = '/settings'; }}
-      >
-        <Settings class="icon-sm" aria-hidden="true" /> Settings
-      </button>
-      <button
-        class="nav-row"
         class:is-current={router.route.name === 'tasks'}
         type="button"
         aria-current={router.route.name === 'tasks' ? 'page' : undefined}
         onclick={() => { app.closeSidebar(); window.location.hash = '/tasks'; }}
       >
         <ClipboardList class="icon-sm" aria-hidden="true" /> Work items
+      </button>
+      <button
+        class="nav-row"
+        class:is-current={router.route.name === 'space'}
+        type="button"
+        aria-current={router.route.name === 'space' ? 'page' : undefined}
+        onclick={() => { app.closeSidebar(); router.navigate('/space/pages'); }}
+      >
+        <Library class="icon-sm" aria-hidden="true" /> Pages
+      </button>
+      <button
+        class="nav-row"
+        class:is-current={router.route.name === 'scheduled'}
+        type="button"
+        aria-current={router.route.name === 'scheduled' ? 'page' : undefined}
+        onclick={() => { app.closeSidebar(); window.location.hash = '/scheduled'; }}
+      >
+        <CalendarClock class="icon-sm" aria-hidden="true" /> Scheduled
+        {#if scheduledState.needsAttentionCount > 0}
+          <span class="nav-dot" aria-label="{scheduledState.needsAttentionCount} task needs attention"></span>
+        {/if}
       </button>
       <!-- Show administration only when the session has a console read capability. -->
       {#if app.session?.account.permissions.some(permission => permission === 'accounts.read' || permission === 'server.read')}
@@ -473,33 +485,12 @@
       {/if}
       <button
         class="nav-row"
-        class:is-current={router.route.name === 'space' && router.route.view === 'pages'}
+        class:is-current={router.route.name === 'settings'}
         type="button"
-        aria-current={router.route.name === 'space' && router.route.view === 'pages' ? 'page' : undefined}
-        onclick={() => { app.closeSidebar(); router.navigate('/space/pages'); }}
+        aria-current={router.route.name === 'settings' ? 'page' : undefined}
+        onclick={() => { app.closeSidebar(); window.location.hash = '/settings'; }}
       >
-        <Library class="icon-sm" aria-hidden="true" /> Pages
-      </button>
-      <button
-        class="nav-row"
-        class:is-current={router.route.name === 'space' && router.route.view === 'files'}
-        type="button"
-        aria-current={router.route.name === 'space' && router.route.view === 'files' ? 'page' : undefined}
-        onclick={() => { app.closeSidebar(); router.navigate('/space/files'); }}
-      >
-        <Library class="icon-sm" aria-hidden="true" /> Library
-      </button>
-      <button
-        class="nav-row"
-        class:is-current={router.route.name === 'scheduled'}
-        type="button"
-        aria-current={router.route.name === 'scheduled' ? 'page' : undefined}
-        onclick={() => { app.closeSidebar(); window.location.hash = '/scheduled'; }}
-      >
-        <CalendarClock class="icon-sm" aria-hidden="true" /> Scheduled
-        {#if scheduledState.needsAttentionCount > 0}
-          <span class="nav-dot" aria-label="{scheduledState.needsAttentionCount} task needs attention"></span>
-        {/if}
+        <Settings class="icon-sm" aria-hidden="true" /> Settings
       </button>
       <NotificationBell placement="sidebar" />
       <button class="nav-row" type="button" onclick={() => app.toggleShowArchived()}>
@@ -637,9 +628,6 @@
             </span>
           </div>
           <DropdownMenu.Separator class="menu-separator" />
-          <DropdownMenu.Item class="menu-item" onclick={() => { app.closeSidebar(); window.location.hash = '/settings'; }}>
-            <Settings class="icon-sm" aria-hidden="true" /> Settings
-          </DropdownMenu.Item>
           <DropdownMenu.Item class="menu-item" onclick={() => { app.closeSidebar(); window.location.hash = '/connections'; }}>
             <Cable class="icon-sm" aria-hidden="true" /> Connections
             {#if app.connections.length}<span class="menu-meta">{app.connections.length}</span>{/if}

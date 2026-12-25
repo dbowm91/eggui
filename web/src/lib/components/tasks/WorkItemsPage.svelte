@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { agentTree, waiveTaskItem } from '../../api';
   import {
     cancelWorkItem,
@@ -9,6 +9,12 @@
     type OwnerWorkItemsQuery
   } from '../../work-items';
 
+  let {
+    groupId = null,
+    state: stateFilter = null,
+    itemId = null
+  }: { groupId?: string | null; state?: string | null; itemId?: string | null } = $props();
+
   const PAGE_LIMIT = 25;
   const ROW_HEIGHT = 80;
   const LIST_VIEWPORT_HEIGHT = 512;
@@ -16,7 +22,14 @@
   const states = ['proposed', 'queued', 'running', 'blocked', 'review', 'failed', 'done', 'cancelled'];
   const verifications = ['unverified', 'verified', 'rejected'];
 
-  let filters = $state({ state: '', assignee: '', group: '', verification: '' });
+  let filters = $state(untrack(() => ({
+    state: stateFilter && states.includes(stateFilter) ? stateFilter : '',
+    assignee: '',
+    group: groupId ?? '',
+    verification: ''
+  })));
+  let requestedItemId = $state<string | null>(untrack(() => itemId));
+  let firstLinkEffect = true;
   let rows = $state<OwnerWorkItemRow[]>([]);
   let selectedId = $state<string | null>(null);
   let nextCursor = $state<string | null>(null);
@@ -51,6 +64,21 @@
     return () => controller?.abort();
   });
 
+  $effect(() => {
+    const nextGroup = groupId ?? '';
+    const nextState = stateFilter && states.includes(stateFilter) ? stateFilter : '';
+    const nextItem = itemId ?? '';
+    if (firstLinkEffect) {
+      firstLinkEffect = false;
+      return;
+    }
+    untrack(() => {
+      filters = { state: nextState, assignee: '', group: nextGroup, verification: '' };
+      requestedItemId = nextItem || null;
+      void loadPage(true);
+    });
+  });
+
   async function resolveOwnerRoot(): Promise<void> {
     try {
       const roots = await agentTree();
@@ -69,6 +97,36 @@
       verification: filters.verification || undefined,
       limit: PAGE_LIMIT
     };
+  }
+
+  function clearFilters(): void {
+    filters = { state: '', assignee: '', group: '', verification: '' };
+    requestedItemId = null;
+    void loadPage(true);
+  }
+
+  function revealSelected(id: string): void {
+    const index = rows.findIndex(item => item.id === id);
+    if (index < 0 || !listElement) return;
+    const top = index * ROW_HEIGHT;
+    listElement.scrollTop = top;
+    listScrollTop = top;
+  }
+
+  async function loadUntilRequested(targetId: string): Promise<void> {
+    const generation = requestGeneration;
+    for (let page = 0; page < 4 && nextCursor && !rows.some(item => item.id === targetId); page += 1) {
+      if (generation !== requestGeneration) return;
+      await loadPage(false);
+    }
+    if (generation !== requestGeneration) return;
+    if (rows.some(item => item.id === targetId)) {
+      selectedId = targetId;
+      requestedItemId = null;
+      revealSelected(targetId);
+    } else {
+      requestedItemId = null;
+    }
   }
 
   function onListScroll(event: Event): void {
@@ -109,6 +167,7 @@
     }
     const generation = requestGeneration;
     const signal = controller?.signal;
+    let pendingTarget: string | null = null;
     loading = true;
     error = '';
     try {
@@ -119,8 +178,19 @@
       if (generation !== requestGeneration) return;
       rows = reset ? response.items : [...rows, ...response.items];
       nextCursor = response.next_cursor;
-      if (!selectedId || !rows.some(item => item.id === selectedId)) {
-        selectedId = rows[0]?.id ?? null;
+      const targetId = reset ? requestedItemId : null;
+      if (targetId && rows.some(item => item.id === targetId)) {
+        selectedId = targetId;
+        requestedItemId = null;
+        revealSelected(targetId);
+      } else {
+        if (!selectedId || !rows.some(item => item.id === selectedId)) {
+          selectedId = rows[0]?.id ?? null;
+        }
+        if (targetId) {
+          if (nextCursor) pendingTarget = targetId;
+          else requestedItemId = null;
+        }
       }
     } catch (cause) {
       if (generation === requestGeneration && !(cause instanceof DOMException && cause.name === 'AbortError')) {
@@ -129,6 +199,7 @@
     } finally {
       if (generation === requestGeneration) loading = false;
     }
+    if (pendingTarget && generation === requestGeneration) void loadUntilRequested(pendingTarget);
   }
 
   async function waive(item: OwnerWorkItemRow): Promise<void> {
@@ -181,13 +252,13 @@
 <main class="work-items-page" aria-labelledby="work-items-heading">
   <header class="work-items-header">
     <div>
-      <h1 id="work-items-heading">Tasks</h1>
+      <h1 id="work-items-heading">Work items</h1>
       <p>Work across your agent tree, with bounded pages and result summaries.</p>
     </div>
-    <a href="#/queue">Open owner attention queue</a>
+    <a href="#/queue">Open owner queue</a>
   </header>
 
-  <form class="work-item-filters" onsubmit={(event) => { event.preventDefault(); void loadPage(true); }}>
+  <form class="work-item-filters" onsubmit={(event) => { event.preventDefault(); requestedItemId = null; void loadPage(true); }}>
     <label>
       State
       <select bind:value={filters.state}>
@@ -211,6 +282,9 @@
       </select>
     </label>
     <button class="btn btn--secondary" type="submit" disabled={loading}>Apply filters</button>
+    {#if filters.state || filters.assignee || filters.group || filters.verification}
+      <button class="btn btn--secondary" type="button" disabled={loading} onclick={clearFilters}>Clear filters</button>
+    {/if}
   </form>
 
   {#if error}

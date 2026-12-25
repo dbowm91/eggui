@@ -73,6 +73,13 @@ describe('hash router', () => {
     expect(parseHash(`#${routePath(route)}`)).toEqual(route);
   });
 
+  it('round-trips work-item review deep links', () => {
+    expect(parseHash('#/tasks')).toEqual({ name: 'tasks', groupId: null, state: null, itemId: null });
+    const route = { name: 'tasks' as const, groupId: 'group-1', state: 'review', itemId: 'item-1' };
+    expect(routePath(route)).toBe('/tasks?group=group-1&state=review&item=item-1');
+    expect(parseHash(`#${routePath(route)}`)).toEqual(route);
+  });
+
   it('the_library_url_redirects_to_the_files_view_and_keeps_the_asset', () => {
     const files = { name: 'space' as const, view: 'files' as const, pageId: null, assetId: 'x', conversationId: null };
     expect(parseHash('#/library?asset=x')).toEqual(files);
