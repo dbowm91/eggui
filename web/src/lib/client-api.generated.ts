@@ -1692,6 +1692,9 @@ export interface AppSettings {
   coding_workspace_memory_mb?: number | null;
   coding_workspace_ttl_days?: number | null;
   deep_research_deadline_seconds: number;
+  image_generation_connection_id?: string | null;
+  image_generation_enabled?: boolean | null;
+  image_generation_model?: string | null;
   memory_auto_capture: boolean;
   memory_enabled: boolean;
   memory_sensitive_auto_capture: boolean;
@@ -1700,6 +1703,9 @@ export interface AppSettings {
   space_refresh_enabled?: boolean | null;
   task_notifications_enabled?: boolean | null;
   timezone?: string | null;
+  tts_connection_id?: string | null;
+  tts_model?: string | null;
+  tts_voice?: string | null;
   web_search_allow_unlisted_fetch?: boolean | null;
   web_search_degraded_fallback?: boolean | null;
   web_search_enabled: boolean;

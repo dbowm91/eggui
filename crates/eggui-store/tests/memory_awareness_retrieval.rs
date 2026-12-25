@@ -2037,3 +2037,224 @@ async fn injection_without_citation_is_not_recent_but_citation_is() {
         .unwrap();
     assert!(cited_score.components.recency > uncited_score.components.recency);
 }
+
+#[tokio::test]
+async fn unified_search_keeps_page_metadata_on_empty_pages_and_empty_index() {
+    let (_directory, store) = test_store("unified-empty-metadata").await;
+    let empty = store
+        .memory_unified_search(
+            chat_policy(),
+            unified_filter(Some("any"), Some("any"), 2, None),
+        )
+        .await
+        .unwrap();
+    assert!(empty.items.is_empty());
+    assert_eq!(empty.total, 0);
+    assert_eq!(empty.snapshot_upper_bound_ms, 0);
+    assert!(empty.next_cursor.is_none());
+
+    let mut ids = Vec::new();
+    for index in 0..4 {
+        let item = store
+            .create_memory(memory_input(
+                "global",
+                None,
+                &format!("Portal fact {index}"),
+                &format!("portal payload {index}"),
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+        ids.push(item.id.clone());
+        let connection = Connection::open(store.path()).unwrap();
+        connection
+            .execute(
+                "UPDATE memories SET updated_at_ms=?2 WHERE id=?1",
+                params![item.id, 100 + index as i64],
+            )
+            .unwrap();
+        drop(connection);
+    }
+    let mut filter = unified_filter(Some("fact"), Some("any"), 2, None);
+    filter.query = Some("portal".into());
+    let first = store
+        .memory_unified_search(chat_policy(), filter.clone())
+        .await
+        .unwrap();
+    assert_eq!(first.total, 4);
+    assert_eq!(first.items.len(), 2);
+    assert_eq!(first.snapshot_upper_bound_ms, 103);
+    assert!(first.next_cursor.is_some());
+    let upper = first.snapshot_upper_bound_ms;
+
+    // Delete the unpaged rows, then page with the cursor: the empty page still
+    // carries the exact total of the pinned base and its upper bound.
+    for id in ids.iter().take(2) {
+        assert!(store.delete_memory(id.clone()).await.unwrap());
+    }
+    let mut second_filter = filter;
+    second_filter.cursor = first.next_cursor;
+    let empty_page = store
+        .memory_unified_search(chat_policy(), second_filter)
+        .await
+        .unwrap();
+    assert!(empty_page.items.is_empty());
+    assert_eq!(empty_page.total, 2);
+    assert_eq!(empty_page.snapshot_upper_bound_ms, upper);
+    assert!(empty_page.next_cursor.is_none());
+}
+
+#[tokio::test]
+async fn unified_search_since_window_and_cursor_contract_hold_across_changes() {
+    let (_directory, store) = test_store("unified-since-cursor").await;
+    let mut facts = Vec::new();
+    for (index, title) in ["Earlier", "Window A", "Tie B", "Window C", "Latest"]
+        .into_iter()
+        .enumerate()
+    {
+        let item = store
+            .create_memory(memory_input(
+                "global",
+                None,
+                title,
+                &format!("since window payload {index}"),
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+        let updated_at_ms = match index {
+            0 => 100,
+            1 => 200,
+            2 => 200,
+            3 => 300,
+            _ => 400,
+        };
+        let connection = Connection::open(store.path()).unwrap();
+        connection
+            .execute(
+                "UPDATE memories SET updated_at_ms=?2 WHERE id=?1",
+                params![item.id, updated_at_ms],
+            )
+            .unwrap();
+        drop(connection);
+        facts.push((item.id, title, updated_at_ms));
+    }
+
+    let mut filter = unified_filter(Some("fact"), Some("any"), 2, None);
+    filter.since_ms = Some(200);
+    let first = store
+        .memory_unified_search(chat_policy(), filter.clone())
+        .await
+        .unwrap();
+    assert_eq!(first.total, 4, "since_ms is inclusive at the window edge");
+    assert_eq!(first.snapshot_upper_bound_ms, 400);
+    assert_eq!(first.items.len(), 2);
+    assert_eq!(first.items[0].title, "Latest");
+    assert_eq!(first.items[1].title, "Window C");
+    let first_cursor = first.next_cursor.clone().unwrap();
+
+    let mut paged = first.items.clone();
+    let mut cursor = first.next_cursor;
+    while let Some(token) = cursor {
+        let mut next_filter = filter.clone();
+        next_filter.cursor = Some(token);
+        let page = store
+            .memory_unified_search(chat_policy(), next_filter)
+            .await
+            .unwrap();
+        assert_eq!(page.total, 4);
+        assert_eq!(page.snapshot_upper_bound_ms, 400);
+        paged.extend(page.items.clone());
+        cursor = page.next_cursor;
+    }
+    assert_eq!(paged.len(), 4);
+    assert_eq!(
+        paged
+            .iter()
+            .take(2)
+            .map(|item| item.title.clone())
+            .collect::<Vec<_>>(),
+        vec!["Latest", "Window C"]
+    );
+    let mut expected_tie: Vec<_> = facts
+        .iter()
+        .filter(|(_, _, updated_at_ms)| *updated_at_ms == 200)
+        .map(|(id, title, _)| (id.clone(), (*title).to_owned()))
+        .collect();
+    expected_tie.sort_by(|left, right| left.0.cmp(&right.0));
+    assert_eq!(
+        paged
+            .iter()
+            .skip(2)
+            .map(|item| item.title.clone())
+            .collect::<Vec<_>>(),
+        expected_tie
+            .into_iter()
+            .map(|(_, title)| title)
+            .collect::<Vec<_>>(),
+        "equal timestamps page deterministically by id"
+    );
+
+    // A changed temporal filter refuses the cursor.
+    let mut changed_window = filter.clone();
+    changed_window.cursor = Some(first_cursor.clone());
+    changed_window.since_ms = Some(300);
+    assert!(
+        store
+            .memory_unified_search(chat_policy(), changed_window)
+            .await
+            .is_err()
+    );
+    let mut removed_window = filter.clone();
+    removed_window.cursor = Some(first_cursor.clone());
+    removed_window.since_ms = None;
+    assert!(
+        store
+            .memory_unified_search(chat_policy(), removed_window)
+            .await
+            .is_err()
+    );
+
+    // A changed folder scope refuses the same cursor.
+    let folder = store.create_folder("Cursor folder".into()).await.unwrap();
+    let mut folder_policy = chat_policy();
+    folder_policy.folder_id = Some(folder.id.clone());
+    let mut scoped_filter =
+        unified_filter(Some("fact"), Some("any"), 2, Some(first_cursor.clone()));
+    scoped_filter.since_ms = Some(200);
+    assert!(
+        store
+            .memory_unified_search(folder_policy, scoped_filter)
+            .await
+            .is_err()
+    );
+
+    // A changed subject refuses the same cursor.
+    let bot = store.create_bot(Some("Cursor bot".into())).await.unwrap();
+    let root = store
+        .list_agents(None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|node| node.agent.bot_id.as_deref() == Some(bot.id.as_str()))
+        .unwrap()
+        .agent;
+    let bot_policy = MemoryAwarenessPolicy {
+        subject: MemorySubject::Bot {
+            agent_id: root.id.clone(),
+        },
+        folder_id: Some(bot.folder_id.clone()),
+        inherit_global: false,
+        memory_enabled: true,
+        incognito: false,
+        paused: false,
+    };
+    let mut bot_filter = unified_filter(Some("fact"), Some("any"), 2, Some(first_cursor));
+    bot_filter.since_ms = Some(200);
+    assert!(
+        store
+            .memory_unified_search(bot_policy, bot_filter)
+            .await
+            .is_err()
+    );
+}

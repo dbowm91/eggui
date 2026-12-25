@@ -560,7 +560,8 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   await expect(richMessage.locator('.markdown a', { hasText: 'invented_source' })).toHaveCount(0);
   const actions = richMessage.locator('.message-actions');
   await expect(actions.getByRole('button').first()).toHaveAttribute('aria-label', 'Copy response');
-  await expect(actions.getByRole('button', { name: 'Read aloud (coming soon)' })).toBeVisible();
+  await expect(actions.getByRole('button', { name: 'Read aloud', exact: true })).toBeVisible();
+  await expect(actions.getByRole('button', { name: 'Read aloud (coming soon)' })).toHaveCount(0);
   await expect(actions.getByRole('button', { name: 'Response actions' })).toBeVisible();
   await expect(page.locator('.message-role')).toHaveCount(0);
   await expect(page.locator('.message-list')).not.toContainText('ago');
@@ -628,9 +629,11 @@ test('chat streams durable events, reports provider errors, and explicitly stops
   expect((await request.post('/api/v1/search/rebuild', { headers, data: '{}' })).status()).toBe(204);
   const exported = await (await request.get('/api/v1/export')).json();
   // Formats 4-6 are selected by widget and project data that may exist in the
-  // shared fixture database, 7 by memory and 8-10 by the agent sections; any of
-  // them is a valid export of this conversation.
-  expect([3, 4, 5, 6, 7, 8, 9, 10]).toContain(exported.format_version);
+  // shared fixture database, 7 by memory, 8-10 by agent sections, 11 by
+  // summary archives, 12 by pages, and 13 by page-owned chats or revision
+  // links; the importer accepts 1..=13 and any of them is a valid export here.
+  expect(exported.format_version).toBeGreaterThanOrEqual(3);
+  expect(exported.format_version).toBeLessThanOrEqual(13);
   expect(typeof exported.sha256).toBe('string');
   expect(JSON.stringify(exported)).not.toContain('EGGUI_TEST_PROVIDER_KEY');
   const preflight = await request.post('/api/v1/import', { headers, data: { bundle: exported, mode: 'merge', dry_run: true } });
@@ -1397,8 +1400,8 @@ test('settings tabs are routed panels with browser history and keyboard selectio
 });
 
 test('settings rows match the seven-tab authored inventory and IDs are unique per owner', async ({ page }) => {
-  const authored = { general: 2, search: 6, tools: 6, memory: 11, bots: 2, coding: 5, data: 7 };
-  expect(Object.values(authored).reduce((sum, count) => sum + count, 0)).toBe(39);
+  const authored = { general: 10, search: 6, tools: 6, memory: 11, bots: 2, coding: 5, data: 7 };
+  expect(Object.values(authored).reduce((sum, count) => sum + count, 0)).toBe(47);
   await page.setViewportSize({ width: 1280, height: 800 });
   const idOwners = new Map<string, string>();
 
@@ -1411,7 +1414,7 @@ test('settings rows match the seven-tab authored inventory and IDs are unique pe
     const storageRows = await panel.locator('#settings-row-attachment-storage').count();
     const retiredBotRows = await panel.locator('#settings-row-bots-retired').count();
     const runtimeRows = await panel.locator('#settings-row-coding-runtime').count();
-    const expected = tab.id === 'general' ? 2
+    const expected = tab.id === 'general' ? 10
       // Four fixed rows plus one per configured provider; the provider rows
       // are counted from their own ids because the fixture's list varies.
       : tab.id === 'search' ? 4 + providerRows

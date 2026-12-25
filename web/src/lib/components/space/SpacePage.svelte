@@ -1,8 +1,10 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
-  import { Ellipsis, FileText, MessageSquare, Plus } from '@lucide/svelte';
+  import { Ellipsis, FileText, MessageSquare, Plus, Square, Volume2 } from '@lucide/svelte';
   import { DropdownMenu } from 'bits-ui';
   import type { LibraryAsset } from '../../api';
+  import { pageSpeechText } from '../../read-aloud';
+  import { readAloud } from '../../read-aloud.svelte';
   import { router } from '../../router.svelte';
   import { libraryState } from '../../library-state.svelte';
   import { spaceState, pageAttachmentUrl } from '../../space-state.svelte';
@@ -96,6 +98,26 @@
       });
     }
   });
+
+  // Read aloud is manual only and keyed to the open page. Leaving or switching
+  // the page stops and releases the transient audio.
+  const speechOwner = $derived(`page:${spaceState.current?.id ?? ''}`);
+  const speechActive = $derived(Boolean(spaceState.current) && readAloud.isActive(speechOwner));
+  const speechLoading = $derived(Boolean(spaceState.current) && readAloud.isLoading(speechOwner));
+  const speechError = $derived(spaceState.current ? readAloud.errorFor(speechOwner) : '');
+
+  $effect(() => {
+    const owner = speechOwner;
+    const hasPage = Boolean(spaceState.current);
+    return () => {
+      if (hasPage) readAloud.stopOwner(owner);
+    };
+  });
+
+  function toggleReadAloud() {
+    if (!spaceState.current) return;
+    void readAloud.toggle(speechOwner, pageSpeechText(spaceState.draftTitle, spaceState.draftBody));
+  }
 
   // The page watches its own head while it is visible.
   //
@@ -506,6 +528,13 @@
                   <DropdownMenu.Item class="menu-item" onclick={() => void openRevisions()}>Revisions</DropdownMenu.Item>
                   <DropdownMenu.Item class="menu-item" onclick={() => void openFilePicker()}>Insert file</DropdownMenu.Item>
                   <DropdownMenu.Item class="menu-item" onclick={() => void exportPage()}>Export</DropdownMenu.Item>
+                  <DropdownMenu.Item class="menu-item" onclick={toggleReadAloud}>
+                    {#if speechActive}
+                      <Square class="icon-sm" aria-hidden="true" /> Stop reading
+                    {:else}
+                      <Volume2 class="icon-sm" aria-hidden="true" /> Read aloud
+                    {/if}
+                  </DropdownMenu.Item>
                   <DropdownMenu.Item class="menu-item space-page-menu-danger" onclick={() => void archiveCurrent()}>Archive</DropdownMenu.Item>
                 </DropdownMenu.Content>
               </DropdownMenu.Portal>
@@ -563,6 +592,13 @@
 
     {#if spaceState.headNotice}<p class="space-head-notice" role="status">{spaceState.headNotice}</p>{/if}
     {#if actionError}<p class="space-action-message" role="status">{actionError}</p>{/if}
+    {#if speechError}
+      <p class="space-action-message" role="alert">{speechError}</p>
+    {:else if speechLoading}
+      <p class="space-action-message" role="status">Preparing read-aloud…</p>
+    {:else if speechActive}
+      <p class="space-action-message" role="status">Reading aloud…</p>
+    {/if}
     {#if spaceState.error && !spaceState.conflict}<p class="space-action-message" role="alert">{spaceState.error}</p>{/if}
 
     <PageListDialog

@@ -228,33 +228,44 @@ pub(crate) async fn on_wake_settled(state: &AppState, wake: &BotWakeRecord) {
     let Ok(Some(bot)) = state.store.get_bot(wake.bot_id.clone()).await else {
         return;
     };
-    if let Some(outcome) = consolidate_bot_memory(state, &bot).await {
-        tracing::info!(
-            bot_id = %bot.id,
-            scanned = outcome.scanned,
-            groups = outcome.groups,
-            superseded = outcome.superseded.len(),
-            elapsed_ms = outcome.elapsed_ms,
-            "bot dream consolidation finished"
-        );
-        match state
-            .store
-            .mark_cold_candidates(now_ms(), MEMORY_MAINTENANCE_MAX_SCAN)
-            .await
-        {
-            Ok(cold) => tracing::info!(
+    match consolidate_bot_memory(state, &bot).await {
+        BotConsolidationOutcome::Consolidated(outcome) => {
+            tracing::info!(
                 bot_id = %bot.id,
-                scanned = cold.scanned,
-                cold_marked = cold.cold_marked,
-                elapsed_ms = cold.elapsed_ms,
-                "bot dream cold maintenance finished"
-            ),
-            Err(error) => tracing::warn!(
-                bot_id = %bot.id,
-                error = %error.0,
-                "bot dream cold maintenance failed"
-            ),
+                scanned = outcome.scanned,
+                groups = outcome.groups,
+                superseded = outcome.superseded.len(),
+                elapsed_ms = outcome.elapsed_ms,
+                "bot dream consolidation finished"
+            );
+            match state
+                .store
+                .mark_cold_candidates(now_ms(), MEMORY_MAINTENANCE_MAX_SCAN)
+                .await
+            {
+                Ok(cold) => tracing::info!(
+                    bot_id = %bot.id,
+                    scanned = cold.scanned,
+                    cold_marked = cold.cold_marked,
+                    elapsed_ms = cold.elapsed_ms,
+                    "bot dream cold maintenance finished"
+                ),
+                Err(_) => tracing::warn!(
+                    bot_id = %bot.id,
+                    "bot dream cold maintenance failed"
+                ),
+            }
         }
+        BotConsolidationOutcome::Skipped(reason) => tracing::info!(
+            bot_id = %bot.id,
+            reason,
+            "bot dream consolidation skipped"
+        ),
+        BotConsolidationOutcome::Failed(class) => tracing::warn!(
+            bot_id = %bot.id,
+            failure = class,
+            "bot dream consolidation failed"
+        ),
     }
     state.workspace_notify.notify_waiters();
 }
@@ -293,38 +304,56 @@ async fn notify_dream_paused(state: &AppState, wake: &BotWakeRecord) {
     state.workspace_notify.notify_waiters();
 }
 
+/// The result of one bot dream consolidation pass.
+///
+/// Policy skips and store failures used to collapse into `None`, which made a
+/// skipped pass indistinguishable from an outage. The outcome keeps them
+/// separate and carries only bounded, safe reason and failure classes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BotConsolidationOutcome {
+    /// Memory is paused, the conversation is incognito, or the bot's folder is
+    /// set to `off`; nothing was read or written.
+    Skipped(&'static str),
+    /// The pass committed; counts describe the bounded consolidation window.
+    Consolidated(ConsolidationOutcome),
+    /// A policy read or the consolidation pass failed.
+    Failed(&'static str),
+}
+
 /// Run one consolidation pass over the bot's hidden folder. The same scope
 /// checks as retrieval apply: a paused memory, an incognito conversation or a
-/// folder set to `off` is left alone.
+/// folder set to `off` is skipped, and a store failure is reported separately
+/// from a policy skip.
 pub(crate) async fn consolidate_bot_memory(
     state: &AppState,
     bot: &BotRecord,
-) -> Option<ConsolidationOutcome> {
-    if !state.store.memory_enabled().await.unwrap_or(false) {
-        return None;
+) -> BotConsolidationOutcome {
+    match state.store.memory_enabled().await {
+        Ok(true) => {}
+        Ok(false) => return BotConsolidationOutcome::Skipped("memory_paused"),
+        Err(_) => return BotConsolidationOutcome::Failed("memory_policy_unavailable"),
     }
-    if !state
+    match state
         .store
         .conversation_memory_enabled(bot.conversation_id.clone())
         .await
-        .ok()
-        .flatten()
-        .unwrap_or(true)
     {
-        return None;
+        Ok(Some(false)) => {
+            return BotConsolidationOutcome::Skipped("conversation_incognito");
+        }
+        Ok(_) => {}
+        Err(_) => {
+            return BotConsolidationOutcome::Failed("conversation_memory_unavailable");
+        }
     }
-    if state
-        .store
-        .folder_memory_mode(bot.folder_id.clone())
-        .await
-        .ok()
-        .flatten()
-        .as_deref()
-        == Some("off")
-    {
-        return None;
+    match state.store.folder_memory_mode(bot.folder_id.clone()).await {
+        Ok(Some(mode)) if mode == "off" => {
+            return BotConsolidationOutcome::Skipped("folder_memory_off");
+        }
+        Ok(_) => {}
+        Err(_) => return BotConsolidationOutcome::Failed("folder_memory_unavailable"),
     }
-    state
+    match state
         .store
         .consolidate_memories(
             "project".into(),
@@ -334,7 +363,10 @@ pub(crate) async fn consolidate_bot_memory(
             MEMORY_MAINTENANCE_TIMEOUT,
         )
         .await
-        .ok()
+    {
+        Ok(outcome) => BotConsolidationOutcome::Consolidated(outcome),
+        Err(_) => BotConsolidationOutcome::Failed("consolidation_failed"),
+    }
 }
 
 /// Whether one dream run reached `min(remaining_today, dream_token_cap)`.
@@ -422,6 +454,13 @@ mod tests {
             .unwrap();
         let state = AppState::new("127.0.0.1:1", providers, store);
         (directory, state)
+    }
+
+    fn consolidated(outcome: BotConsolidationOutcome) -> ConsolidationOutcome {
+        match outcome {
+            BotConsolidationOutcome::Consolidated(outcome) => outcome,
+            other => panic!("expected consolidation to run, got {other:?}"),
+        }
     }
 
     fn utc() -> LocalDay {
@@ -1097,14 +1136,10 @@ mod tests {
             })
             .await
             .unwrap();
-        let first = consolidate_bot_memory(&state, &bot)
-            .await
-            .expect("consolidation runs");
+        let first = consolidated(consolidate_bot_memory(&state, &bot).await);
         assert_eq!(first.groups, 1);
         assert_eq!(first.superseded, vec![right.id.clone()]);
-        let second = consolidate_bot_memory(&state, &bot)
-            .await
-            .expect("consolidation runs again");
+        let second = consolidated(consolidate_bot_memory(&state, &bot).await);
         assert_eq!(second.superseded, Vec::<String>::new());
         let items = state
             .store
@@ -1126,6 +1161,87 @@ mod tests {
                 .unwrap()
                 .status,
             "superseded"
+        );
+    }
+
+    #[tokio::test]
+    async fn dream_consolidation_distinguishes_skips_success_and_store_failure() {
+        let (_directory, state) = test_state().await;
+        let bot = state.store.create_bot(Some("Ada".into())).await.unwrap();
+
+        state.store.set_memory_enabled(false).await.unwrap();
+        assert_eq!(
+            consolidate_bot_memory(&state, &bot).await,
+            BotConsolidationOutcome::Skipped("memory_paused")
+        );
+        state.store.set_memory_enabled(true).await.unwrap();
+
+        state
+            .store
+            .patch_conversation(
+                bot.conversation_id.clone(),
+                None,
+                None,
+                None,
+                Some(false),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            consolidate_bot_memory(&state, &bot).await,
+            BotConsolidationOutcome::Skipped("conversation_incognito")
+        );
+        state
+            .store
+            .patch_conversation(
+                bot.conversation_id.clone(),
+                None,
+                None,
+                None,
+                Some(true),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        state
+            .store
+            .set_folder_memory_mode(bot.folder_id.clone(), "off".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            consolidate_bot_memory(&state, &bot).await,
+            BotConsolidationOutcome::Skipped("folder_memory_off")
+        );
+        state
+            .store
+            .set_folder_memory_mode(bot.folder_id.clone(), "inherit_global".into())
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            consolidate_bot_memory(&state, &bot).await,
+            BotConsolidationOutcome::Consolidated(_)
+        ));
+
+        let connection = rusqlite::Connection::open(state.store.path()).unwrap();
+        connection
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        connection
+            .execute("DROP TABLE memory_maintenance_runs", [])
+            .unwrap();
+        let failed = consolidate_bot_memory(&state, &bot).await;
+        assert_eq!(
+            failed,
+            BotConsolidationOutcome::Failed("consolidation_failed")
+        );
+        assert!(
+            !format!("{failed:?}").contains("no such table"),
+            "failure carries a safe class, not raw store text"
         );
     }
 

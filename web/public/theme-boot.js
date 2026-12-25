@@ -9,7 +9,11 @@
     azure: '#060a12',
     scarlet: '#140705',
     magenta: '#160719',
-    lime: '#0b1104'
+    lime: '#0b1104',
+    paper: '#f4ecdc',
+    mint: '#e9f5ef',
+    blush: '#f9e9ed',
+    slate: '#0d141c'
   };
   var name = 'dark';
   try {

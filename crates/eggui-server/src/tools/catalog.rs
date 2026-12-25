@@ -110,6 +110,9 @@ pub enum Requirement {
     OwnerChat,
     /// A direct owner chat or bot wake, but not an agent or scheduled run.
     OwnerChatOrBot,
+    /// An image-generation connection and model are configured and the
+    /// connection resolves for this account. A setting can never satisfy it.
+    ImageGenerationReady,
     /// This run may propose a revision: a scheduled page refresh, or a direct
     /// owner chat whose conversation carries a page id.
     PageProposalScope,
@@ -153,6 +156,7 @@ impl Requirement {
             Self::MemoryPolicy => "memory_unavailable",
             Self::OwnerChat => "owner_chat_unavailable",
             Self::OwnerChatOrBot => "owner_or_bot_unavailable",
+            Self::ImageGenerationReady => "image_generation_unavailable",
             Self::PageProposalScope => "page_proposal_unavailable",
             Self::ScheduleCreation => "schedule_unavailable",
             Self::Notifications => "notify_unavailable",
@@ -180,6 +184,9 @@ impl Requirement {
             Self::OwnerChat => "This action is available only in direct owner chats.",
             Self::OwnerChatOrBot => {
                 "This action is available only in a direct owner chat or bot wake."
+            }
+            Self::ImageGenerationReady => {
+                "Image generation is not configured. Turn it on and choose a connection and model in Settings → General."
             }
             Self::PageProposalScope => {
                 "This action is available only in a page refresh run or a page chat about a page."
@@ -219,6 +226,7 @@ impl Requirement {
             Self::OwnerChatOrBot => {
                 !facts.agent_identity && !facts.scheduled && !facts.deep_requested
             }
+            Self::ImageGenerationReady => facts.image_generation_ready,
             Self::PageProposalScope => (facts.scheduled && facts.page_refresh) || facts.page_chat,
             Self::ScheduleCreation => facts.schedule_task_allowed,
             Self::Notifications => facts.notify_owner_allowed,
@@ -255,6 +263,9 @@ pub struct ToolAvailability {
     pub attachments_listable: bool,
     pub attachments_readable: bool,
     pub coding_allowed: bool,
+    /// An image-generation connection and model are configured and the
+    /// connection resolves for this account.
+    pub image_generation_ready: bool,
     /// A live coding workspace belongs to this conversation.
     pub workspace_present: bool,
     /// The run belongs to a bot (ADR-0020 grants are applied here).
@@ -766,6 +777,25 @@ pub const CATALOG: &[ToolSpec] = &[
         default_enabled: true,
         requirements: &[Requirement::AttachmentsReadable],
         managed_by: Some("attachment_tools_enabled"),
+        family_prefix: None,
+        execution: ToolExecution::Exclusive,
+        budget: ToolBudgetClass::Calls,
+        tier: ToolTier::Discoverable,
+        core_reason: None,
+        core_on: SurfaceMask::NONE,
+    },
+    ToolSpec {
+        id: "generate_image",
+        wire: "generate_image",
+        action: None,
+        name: "Generate image",
+        description: "Generate one image from a text prompt with the configured image-generation model and attach it to this reply.",
+        category: ToolCategory::Attachments,
+        capability: CapabilityClass::Egress,
+        surfaces: SurfaceMask::CHAT,
+        default_enabled: true,
+        requirements: &[Requirement::OwnerChat, Requirement::ImageGenerationReady],
+        managed_by: None,
         family_prefix: None,
         execution: ToolExecution::Exclusive,
         budget: ToolBudgetClass::Calls,

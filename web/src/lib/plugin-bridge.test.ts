@@ -595,6 +595,23 @@ describe('helpers', () => {
     }
   });
 
+  it('maps the added light and cool-dark palettes to matching host and sandbox colors', () => {
+    const lightPalettes = {
+      paper: { background: '#f4ecdc', text: '#2b2116' },
+      mint: { background: '#e9f5ef', text: '#10261d' },
+      blush: { background: '#f9e9ed', text: '#2e161f' }
+    };
+    for (const [name, colors] of Object.entries(lightPalettes)) {
+      expect(hostTheme(name)).toBe('light');
+      expect(sandboxTheme(name)).toEqual({ theme: 'light', colors });
+    }
+    expect(hostTheme('slate')).toBe('dark');
+    expect(sandboxTheme('slate')).toEqual({
+      theme: 'dark',
+      colors: { background: '#0d141c', text: '#e6eef5' }
+    });
+  });
+
   it('clamps heights', () => {
     expect(clampWidgetHeight(119.4)).toBe(120);
     expect(clampWidgetHeight(300)).toBe(300);

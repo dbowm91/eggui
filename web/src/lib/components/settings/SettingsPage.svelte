@@ -25,6 +25,8 @@
   import ToolsExtensions from './ToolsExtensions.svelte';
   import ToolsSettings from './ToolsSettings.svelte';
   import SearchSettings from './SearchSettings.svelte';
+  import ImageGenerationSettings from './ImageGenerationSettings.svelte';
+  import ReadAloudSettings from './ReadAloudSettings.svelte';
   import SettingsTabs from './SettingsTabs.svelte';
   import { router } from '../../router.svelte';
   import { settingsTabFor, settingsTabs, type SettingsTabId } from '../../settings-tabs';
@@ -343,6 +345,8 @@
         </div>
       </section>
 
+      <ImageGenerationSettings />
+      <ReadAloudSettings />
 
       {/if}
       {#if tab === 'search'}

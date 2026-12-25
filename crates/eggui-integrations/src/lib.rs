@@ -2,7 +2,9 @@
 
 pub mod catalog;
 pub mod eggsearch;
+pub mod images;
 pub mod openai;
+pub mod speech;
 pub mod sse;
 
 use std::{future::Future, path::Path, pin::Pin, sync::Arc};

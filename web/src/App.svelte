@@ -4,7 +4,6 @@
   import { app } from './lib/app-state.svelte';
   import { router } from './lib/router.svelte';
   import type { Route } from './lib/router.svelte';
-  import ChatWorkspace from './lib/components/chat/ChatWorkspace.svelte';
   import CommandPalette from './lib/components/layout/CommandPalette.svelte';
   import ProjectSettingsDialog from './lib/components/layout/ProjectSettingsDialog.svelte';
   import WorkspaceManagerDialog from './lib/components/workspaces/WorkspaceManagerDialog.svelte';
@@ -63,6 +62,7 @@
   let loadingRouteName: Route['name'] | null = null;
   let previousRoutePath: string | null = null;
   let previousRouteName: Route['name'] | null = null;
+  let failedRouteAssets: string[] = [];
   let routeFocusPending = false;
   let routeFocusObserver: MutationObserver | null = null;
 
@@ -79,7 +79,18 @@
       case 'admin': return (await import('./lib/components/admin/AdminConsole.svelte')).default;
       case 'project': return (await import('./lib/components/project/ProjectHome.svelte')).default;
       case 'login': throw new Error('The sign-in screen is outside the app shell.');
-      case 'chat': throw new Error('ChatWorkspace is loaded eagerly.');
+      case 'chat': return (await import('./lib/components/chat/ChatWorkspace.svelte')).default;
+    }
+  }
+
+  function isRouteAssetScript(url: string) {
+    try {
+      const parsed = new URL(url, window.location.href);
+      return parsed.origin === window.location.origin
+        && parsed.pathname.includes('/assets/')
+        && parsed.pathname.endsWith('.js');
+    } catch {
+      return false;
     }
   }
 
@@ -88,21 +99,58 @@
     loadingRouteName = route.name;
     routeLoading = true;
     routeLoadFailed = false;
+    failedRouteAssets = [];
     PageComponent = null;
     loadedRouteName = null;
+    const existingResources = new Set(performance.getEntriesByType('resource').map(entry => entry.name));
+    const failedAssets = new Set<string>();
+    const onResourceError = (event: Event) => {
+      const target = event.target;
+      const url = target instanceof HTMLLinkElement ? target.href : target instanceof HTMLScriptElement ? target.src : '';
+      if (url && isRouteAssetScript(url)) failedAssets.add(url);
+    };
+    window.addEventListener('error', onResourceError, true);
     void importRoutePage(route).then(component => {
       if (attempt === routeLoadAttempt && router.route.name === route.name) {
         PageComponent = component;
         loadedRouteName = route.name;
       }
     }).catch(() => {
-      if (attempt === routeLoadAttempt && router.route.name === route.name) routeLoadFailed = true;
+      if (attempt === routeLoadAttempt && router.route.name === route.name) {
+        routeLoadFailed = true;
+        // WebKit can keep a failed module response cached across a reload and
+        // serve it again without a request. Collect the failed same-origin
+        // script URLs from resource error events and the resource timeline so
+        // retry can refresh them.
+        for (const entry of performance.getEntriesByType('resource')) {
+          const resource = entry as PerformanceResourceTiming;
+          if (!existingResources.has(resource.name)
+            && resource.transferSize === 0
+            && resource.decodedBodySize === 0
+            && isRouteAssetScript(resource.name)) {
+            failedAssets.add(resource.name);
+          }
+        }
+        failedRouteAssets = [...failedAssets];
+      }
     }).finally(() => {
+      window.removeEventListener('error', onResourceError, true);
       if (attempt === routeLoadAttempt) {
         routeLoading = false;
         loadingRouteName = null;
       }
     });
+  }
+
+  async function retryRoutePageLoad() {
+    // Refresh any failed chunk first so WebKit's memory cache holds a good
+    // response before the new document imports it. Other browsers simply
+    // reload into a fresh module map.
+    await Promise.allSettled(failedRouteAssets.map(async (url) => {
+      const response = await fetch(url, { cache: 'reload', credentials: 'same-origin' });
+      await response.body?.cancel();
+    }));
+    window.location.reload();
   }
 
   function hasOpenDialog() {
@@ -160,7 +208,7 @@
       routeLoadFailed = false;
       return;
     }
-    if (route.name === 'chat' || route.name === 'login') {
+    if (route.name === 'login') {
       routeLoadAttempt += 1;
       loadedRouteName = null;
       loadingRouteName = null;
@@ -170,7 +218,7 @@
       // The sign-in screen lives outside the app shell. A live session on the
       // login hash (for example after a reload) belongs in chat; a forced
       // password change keeps its hash until the password is changed.
-      if (route.name === 'login' && !app.session.account.must_change_password) {
+      if (!app.session.account.must_change_password) {
         router.navigate('/chat');
       }
       return;
@@ -258,9 +306,7 @@
         </div>
       {/if}
       <div class="routed-page-host" aria-busy={routeLoading ? 'true' : 'false'}>
-        {#if router.route.name === 'chat'}
-          <ChatWorkspace />
-        {:else if routeLoading}
+        {#if routeLoading}
           <div class="route-loading" role="status" aria-live="polite">Loading page…</div>
         {:else if routeLoadFailed}
           <section class="route-load-error" role="alert" aria-labelledby="route-load-error-title">
@@ -268,7 +314,7 @@
             <div>
               <h1 id="route-load-error-title">This page could not be loaded</h1>
               <p>The local page bundle failed to load. Your chat and saved data are unchanged.</p>
-              <button class="btn btn--secondary btn--sm" type="button" onclick={() => loadRoutePage(router.route)}>Retry page load</button>
+              <button class="btn btn--secondary btn--sm" type="button" onclick={() => void retryRoutePageLoad()}>Retry page load</button>
             </div>
           </section>
         {:else if PageComponent}

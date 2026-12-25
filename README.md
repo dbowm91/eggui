@@ -35,13 +35,23 @@ Scheduled tasks and bots run inside the EggUI server process. They do not run wh
 
 Requirements: Rust 1.89.0, Node.js 22.23.5, and npm. Build instructions and operational details are in [Local operations](docs/local-operations.md).
 
-For frontend development, run `npm ci --prefix web` and `npm --prefix web run dev`. In a second terminal, run:
+The packaged binary serves frontend files embedded at build time, so build `web/dist` before compiling or running the server:
 
 ```sh
+npm ci --prefix web
+npm --prefix web run build
+cargo build --locked --release -p eggui-server
+./target/release/eggui serve
+```
+
+For frontend development, run `npm ci --prefix web` and `npm --prefix web run dev`. In a second terminal, build the embedded assets once and run the server:
+
+```sh
+npm --prefix web run build
 cargo run -p eggui-server -- serve --bind 127.0.0.1:4173
 ```
 
-Open `http://127.0.0.1:5173` for the Vite development UI. The packaged binary serves frontend files embedded at build time.
+Open `http://127.0.0.1:5173` for the Vite development UI.
 
 ## Verify a release
 

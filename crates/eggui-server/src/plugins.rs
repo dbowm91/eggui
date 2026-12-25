@@ -2265,7 +2265,7 @@ fn truncate_bytes(value: &str, limit: usize) -> String {
 // App CSP
 // ---------------------------------------------------------------------------
 
-pub(crate) const BASE_APP_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+pub(crate) const BASE_APP_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 /// The tighter no-network policy for the bounded tabular worker. Both server
 /// roles apply this to the same worker asset through the shared static helper.
@@ -2288,7 +2288,7 @@ pub fn app_csp(widget_origin: Option<&str>, preview_origin: Option<&str>) -> Str
         return BASE_APP_CSP.to_owned();
     }
     format!(
-        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src 'self' {}; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; frame-src 'self' {}; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
         frames.join(" ")
     )
 }
@@ -3008,6 +3008,10 @@ mod tests {
         let base = app_csp(None, None);
         assert!(!base.contains("frame-src"));
         assert!(base.contains("frame-ancestors 'none'"));
+        assert!(
+            base.contains("media-src 'self' blob:;"),
+            "read-aloud audio uses same-origin blobs"
+        );
         assert_eq!(base, BASE_APP_CSP);
 
         // Plugins only.
@@ -3015,6 +3019,7 @@ mod tests {
         assert!(plugins_only.contains("frame-src 'self' http://127.0.0.1:4174;"));
         assert!(!plugins_only.contains("frame-src *"));
         assert!(plugins_only.contains("frame-ancestors 'none'"));
+        assert!(plugins_only.contains("media-src 'self' blob:;"));
         assert!(!plugins_only.contains("unsafe-inline"));
 
         // Preview only. The app

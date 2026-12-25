@@ -1,8 +1,10 @@
 <script lang="ts">
   import { DropdownMenu } from 'bits-ui';
-  import { Copy, Download, Ellipsis, FilePlus2, GitBranch, Info, Pencil, RotateCcw } from '@lucide/svelte';
+  import { Copy, Download, Ellipsis, FilePlus2, GitBranch, Info, Pencil, RotateCcw, Square, Volume2 } from '@lucide/svelte';
   import type { Message } from '../../api';
   import { app } from '../../app-state.svelte';
+  import { messageSpeechText } from '../../read-aloud';
+  import { readAloud } from '../../read-aloud.svelte';
   import { createPage, type Page } from '../../space-api';
   import { spaceState } from '../../space-state.svelte';
   import { downloadUrl, viewerModeFor } from '../../document-viewer';
@@ -64,6 +66,16 @@
   })());
   const roleLabel = $derived(message.role === 'assistant' ? 'Assistant message' : message.role === 'user' ? 'User message' : message.role);
   const timestamp = $derived(formatAbsoluteTimestamp(message.created_at_ms));
+  const speechOwner = $derived(`message:${message.id}`);
+  const speechActive = $derived(readAloud.isActive(speechOwner));
+  const speechError = $derived(readAloud.errorFor(speechOwner));
+
+  // Stop this message's playback when the component unmounts or the message
+  // changes. Nothing here starts playback; only the manual button does.
+  $effect(() => {
+    const owner = speechOwner;
+    return () => readAloud.stopOwner(owner);
+  });
 
   let savePagePending = $state(false);
   let savedPage = $state<Page | null>(null);
@@ -242,6 +254,22 @@
         <FilePlus2 class="icon-sm" aria-hidden="true" />
         Save as page
       </button>
+      <button
+        class="btn btn--ghost btn--sm"
+        type="button"
+        aria-label={speechActive ? 'Stop reading' : 'Read aloud'}
+        title={speechActive ? 'Stop reading' : 'Read aloud'}
+        aria-pressed={speechActive}
+        onclick={() => void readAloud.toggle(speechOwner, messageSpeechText(message.content_json))}
+      >
+        {#if speechActive}
+          <Square class="icon-sm" aria-hidden="true" />
+          Stop reading
+        {:else}
+          <Volume2 class="icon-sm" aria-hidden="true" />
+          Read aloud
+        {/if}
+      </button>
       <DropdownMenu.Root>
         <DropdownMenu.Trigger class="btn btn--ghost btn--icon btn--sm" aria-label="Response actions" title="Response actions">
           <Ellipsis class="icon-sm" aria-hidden="true" />
@@ -259,6 +287,9 @@
       </DropdownMenu.Root>
       {#if !researchPaper}<MessageSources content={sourceContent} />{/if}
     </div>
+    {#if speechError}
+      <p class="error-text message-read-aloud-error" role="alert">{speechError}</p>
+    {/if}
   {:else if message.role === 'user'}
     <div class="message-actions message-actions--user">
       <button
@@ -284,6 +315,7 @@
 </article>
 
 <style>
+  .message-read-aloud-error { margin: 5px 0 0; }
   .attachment-controls { display: flex; flex-wrap: wrap; gap: 6px; }
   .attachment-open { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 24px; min-height: 24px; border: 1px solid var(--border); color: var(--text); cursor: pointer; font: inherit; }
   .attachment-download { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 24px; min-height: 24px; }

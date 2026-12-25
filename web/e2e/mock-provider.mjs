@@ -1,4 +1,5 @@
 import { createServer } from 'node:http';
+import { deflateSync } from 'node:zlib';
 
 let cancellations = 0;
 let retryAttempts = 0;
@@ -25,6 +26,8 @@ let lastRequest = null;
 // assert on.
 let seenToolNames = [];
 let lastAttachmentRequest = null;
+let lastSpeechRequest = null;
+let lastImageRequest = null;
 let batchFetchCalls = [];
 let webFetchUrls = [];
 // Every query the Eggsearch fixture receives, so a test can assert that a
@@ -106,6 +109,8 @@ const FIXTURE_DISCOVERY = {
   // A disabled tool is not in the run's surface at all, so this searches by
   // purpose: the enabled document tool loads and the disabled one stays out.
   'document-model': { query: 'document', wants: ['write_document'] },
+  // Image generation is discoverable and loads through tool search.
+  'image-generation-model': { ids: ['generate_image'] },
   'knowledge-brief-model': { ids: ['knowledge_brief'] },
   'knowledge-brief-empty-model': { ids: ['knowledge_brief'] },
   'knowledge-brief-live-model': { ids: ['knowledge_brief'] },
@@ -540,6 +545,76 @@ const BROWSER_FIXTURE_PAGE = `<!doctype html>
 </script>
 </body></html>`;
 
+// Deterministic image/audio fixtures built in memory so the mock provider
+// needs no binary files on disk. The PNG is 96x64 so a generated image is
+// visibly distinct when rendered in chat or the Library.
+function crc32(buffer) {
+  let crc = 0xffffffff;
+  for (let index = 0; index < buffer.length; index += 1) {
+    crc ^= buffer[index];
+    for (let bit = 0; bit < 8; bit += 1) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+function pngChunk(type, data) {
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(data.length);
+  const body = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(body));
+  return Buffer.concat([length, body, crc]);
+}
+function fixturePng(width = 96, height = 64) {
+  const stride = width * 3 + 1;
+  const raw = Buffer.alloc(stride * height);
+  for (let y = 0; y < height; y += 1) {
+    const row = y * stride;
+    for (let x = 0; x < width; x += 1) {
+      const offset = row + 1 + x * 3;
+      raw[offset] = Math.round(40 + (x / width) * 180);
+      raw[offset + 1] = Math.round(90 + (y / height) * 120);
+      raw[offset + 2] = 190;
+    }
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', deflateSync(raw)),
+    pngChunk('IEND', Buffer.alloc(0))
+  ]);
+}
+function fixtureWav(seconds = 0.3, sampleRate = 8000, frequency = 440) {
+  const samples = Math.floor(seconds * sampleRate);
+  const data = Buffer.alloc(samples * 2);
+  for (let index = 0; index < samples; index += 1) {
+    const fade = Math.min(1, index / 200, (samples - index) / 200);
+    const sample = Math.round(Math.sin((2 * Math.PI * frequency * index) / sampleRate) * 6000 * fade);
+    data.writeInt16LE(sample, index * 2);
+  }
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(36 + data.length, 4);
+  header.write('WAVE', 8, 'ascii');
+  header.write('fmt ', 12, 'ascii');
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write('data', 36, 'ascii');
+  header.writeUInt32LE(data.length, 40);
+  return Buffer.concat([header, data]);
+}
+const FIXTURE_PNG = fixturePng();
+const FIXTURE_WAV = fixtureWav();
+
 const server = createServer(async (request, response) => {
   // The browser fixture site is served from the mock provider's origin, so
   // the gate needs no fifth port; the allowlist in the spec names 127.0.0.1
@@ -681,7 +756,7 @@ const server = createServer(async (request, response) => {
   }
   if (request.url === '/v1/models' && request.method === 'GET') {
     response.writeHead(200, { 'Content-Type': 'application/json' });
-    const ids = ['fixture-model', 'vision-meta-model', 'text-meta-model', 'slow-model', 'throttle-model', 'markdown-model', 'chart-model', 'chart-bad-model', 'chart-encode-model', 'widget-model', 'widget-form-model', 'widget-bad-model', 'ui-chart-model', 'query-chart-model', 'plugin-model', 'plugin-hostile-model', 'plugin-stream-model', 'plugin-chrome-model', 'plugin-unlisted-model', 'plugin-controls-model', 'tool-loop-model', 'task-model', 'question-model', 'freeform-question-model', 'multi-search-model', 'knowledge-brief-model', 'knowledge-brief-empty-model', 'knowledge-brief-live-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-hold-fanout-model', 'deep-all-fail-model', 'deep-verifier-fail', 'deep-audit-fail-model', 'deep-slow-writer', 'attachment-citation-model', 'attachment-no-text-model', 'file-tool-model', 'file-tool-budget-model', 'file-tool-scope-model', 'file-tool-off-model', 'workspace-tool-model', 'mcp-model', 'mcp-orphan-model', 'mcp-crash-model', 'mcp-slow-model', 'mcp-http-model', 'document-model', 'browser-model', 'browser-private-model', 'browser-credential-model', 'bot-model', 'bot-heavy-model', 'bot-unmetered-model', 'bot-slow-wake-model', 'bot-steps-model', 'agent-lead-model', 'agent-delegation-cycle-model', 'thinking-model', 'search-degraded-model', 'search-empty-model', 'research-worker-weak-model', 'research-worker-failed-model', 'research-worker-prior-evidence-model', 'page-create-model', 'page-tool-model', 'page-tool-flow-model', 'page-refresh-model', 'page-agent-model'];
+    const ids = ['fixture-model', 'vision-meta-model', 'text-meta-model', 'slow-model', 'throttle-model', 'markdown-model', 'chart-model', 'chart-bad-model', 'chart-encode-model', 'widget-model', 'widget-form-model', 'widget-bad-model', 'ui-chart-model', 'query-chart-model', 'plugin-model', 'plugin-hostile-model', 'plugin-stream-model', 'plugin-chrome-model', 'plugin-unlisted-model', 'plugin-controls-model', 'tool-loop-model', 'task-model', 'question-model', 'freeform-question-model', 'multi-search-model', 'knowledge-brief-model', 'knowledge-brief-empty-model', 'knowledge-brief-live-model', 'deep-invalid-model', 'deep-partial-model', 'deep-slow-planner', 'deep-hold-fanout-model', 'deep-all-fail-model', 'deep-verifier-fail', 'deep-audit-fail-model', 'deep-slow-writer', 'attachment-citation-model', 'attachment-no-text-model', 'file-tool-model', 'file-tool-budget-model', 'file-tool-scope-model', 'file-tool-off-model', 'workspace-tool-model', 'mcp-model', 'mcp-orphan-model', 'mcp-crash-model', 'mcp-slow-model', 'mcp-http-model', 'document-model', 'browser-model', 'browser-private-model', 'browser-credential-model', 'bot-model', 'bot-heavy-model', 'bot-unmetered-model', 'bot-slow-wake-model', 'bot-steps-model', 'agent-lead-model', 'agent-delegation-cycle-model', 'thinking-model', 'search-degraded-model', 'search-empty-model', 'research-worker-weak-model', 'research-worker-failed-model', 'research-worker-prior-evidence-model', 'page-create-model', 'page-tool-model', 'page-tool-flow-model', 'page-refresh-model', 'page-agent-model', 'image-generation-model', 'tts-model'];
     response.end(JSON.stringify({
       data: ids.map(id => id === 'thinking-model'
         ? { id, owned_by: 'eggui-e2e', capabilities: { reasoning: { supported: true, effort: ['low', 'high', 'max'] } } }
@@ -714,6 +789,8 @@ const server = createServer(async (request, response) => {
     dreamNotes = 0;
     lastRequest = null;
     lastAttachmentRequest = null;
+    lastSpeechRequest = null;
+    lastImageRequest = null;
     batchFetchCalls = [];
     webFetchUrls = [];
     searchQueries = [];
@@ -771,6 +848,85 @@ const server = createServer(async (request, response) => {
   if (request.url === '/__test/file-tools-advertised') {
     response.writeHead(200, { 'Content-Type': 'application/json' });
     response.end(JSON.stringify({ count: fileToolsAdvertised }));
+    return;
+  }
+  if (request.url === '/__test/last-speech-request') {
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify(lastSpeechRequest));
+    return;
+  }
+  if (request.url === '/__test/last-image-request') {
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify(lastImageRequest));
+    return;
+  }
+  if (request.url === '/v1/audio/speech' && request.method === 'POST') {
+    let raw = '';
+    for await (const chunk of request) raw += chunk;
+    let body = null;
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      response.writeHead(400, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ error: { message: 'invalid JSON body' } }));
+      return;
+    }
+    lastSpeechRequest = body;
+    const input = String(body?.input ?? '');
+    if (input.includes('tts-error-fixture')) {
+      response.writeHead(500, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ error: { message: 'fixture speech upstream failure' } }));
+      return;
+    }
+    if (input.includes('tts-invalid-fixture')) {
+      response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      response.end('<html><body>not audio</body></html>');
+      return;
+    }
+    if (input.includes('tts-empty-fixture')) {
+      response.writeHead(200, { 'Content-Type': 'audio/wav' });
+      response.end();
+      return;
+    }
+    response.writeHead(200, { 'Content-Type': 'audio/wav', 'Cache-Control': 'no-store' });
+    response.end(FIXTURE_WAV);
+    return;
+  }
+  if (request.url === '/v1/images/generations' && request.method === 'POST') {
+    let raw = '';
+    for await (const chunk of request) raw += chunk;
+    let body = null;
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      response.writeHead(400, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ error: { message: 'invalid JSON body' } }));
+      return;
+    }
+    lastImageRequest = body;
+    const prompt = String(body?.prompt ?? '');
+    if (prompt.includes('image-error-fixture')) {
+      response.writeHead(500, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ error: { message: 'fixture image upstream failure' } }));
+      return;
+    }
+    if (prompt.includes('image-url-fixture')) {
+      response.writeHead(200, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ created: 1, data: [{ url: 'https://example.invalid/fixture.png' }] }));
+      return;
+    }
+    if (prompt.includes('image-invalid-b64-fixture')) {
+      response.writeHead(200, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ created: 1, data: [{ b64_json: '@@@not-base64@@@' }] }));
+      return;
+    }
+    if (prompt.includes('image-non-image-fixture')) {
+      response.writeHead(200, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ created: 1, data: [{ b64_json: Buffer.from('plain text, not an image').toString('base64') }] }));
+      return;
+    }
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify({ created: 1, data: [{ b64_json: FIXTURE_PNG.toString('base64') }] }));
     return;
   }
   if (request.url !== '/v1/chat/completions' || request.method !== 'POST') {
@@ -2666,6 +2822,45 @@ The report demonstrates a structured academic workflow: discovery, reading, evid
     }
 
     await answer('The delegation fixture received an unrecognized agent turn.');
+    return;
+  }
+  if (body.model === 'image-generation-model') {
+    const toolMessages = toolResults(body);
+    const generateTool = Array.isArray(body.tools)
+      ? body.tools.find(tool => (tool.function?.name ?? tool.name) === 'generate_image')
+      : undefined;
+    const answer = async text => {
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: text }, finish_reason: null }] })}\n\n`);
+      await wait(20);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+    };
+    if (!generateTool) {
+      await answer('Image generation is not available for this run.');
+      return;
+    }
+    if (toolMessages.length === 0) {
+      const call = {
+        id: 'call_generate_image_0',
+        type: 'function',
+        function: { name: 'generate_image', arguments: JSON.stringify({ prompt: 'A fixture lighthouse at dusk', size: '1024x1024' }) }
+      };
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, ...call }] } }] })}\n\n`);
+      await wait(20);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+    let result = null;
+    try {
+      result = JSON.parse(String(toolMessages.at(-1)?.content ?? ''));
+    } catch {
+      result = null;
+    }
+    const failed = !result || typeof result.error === 'string' || result.ok === false;
+    await answer(failed
+      ? `Image generation failed: ${String(result?.error ?? 'unknown error')}.`
+      : 'Generated the requested image and attached it to this reply.');
     return;
   }
   if (body.model === 'bot-model' || body.model === 'bot-heavy-model' || body.model === 'bot-unmetered-model' || body.model === 'bot-slow-wake-model' || body.model === 'bot-steps-model') {

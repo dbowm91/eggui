@@ -532,6 +532,16 @@ class AppState {
   // File tools are a workspace setting, default on.
   attachmentToolsEnabled = $state(true);
   attachmentToolsBusy = $state(false);
+  // Image generation and read-aloud media settings. Both stay off or empty
+  // until the owner picks a connection and model (and voice for read-aloud).
+  imageGenerationEnabled = $state(false);
+  imageGenerationConnectionId = $state('');
+  imageGenerationModel = $state('');
+  imageGenerationBusy = $state(false);
+  ttsConnectionId = $state('');
+  ttsModel = $state('');
+  ttsVoice = $state('');
+  readAloudBusy = $state(false);
   // The browser master switch is default off. The dedicated
   // profile is separate from the owner's browser profile.
   browserEnabled = $state(false);
@@ -691,6 +701,11 @@ class AppState {
   private memoryStatusToken = 0;
   private started = false;
   private effectiveContextRequest = 0;
+  private submissionInFlight = $state(false);
+  private sendOwnerId = '';
+  private webEvidenceToken = 0;
+  private searchRequestToken = 0;
+  private searchScope: { query: string; includeArchived: boolean } | null = null;
   private bootLoaded = false;
   private retryPromise: Promise<void> | null = null;
   private workspaceSubscription: (() => void) | null = null;
@@ -846,7 +861,8 @@ class AppState {
       && Boolean(this.selectedModelId)
       && (Boolean(splitDeepResearchMention(this.messageDraft).content.trim()) || this.pendingAttachments.length > 0)
       && !this.messageDraftOverLimit
-      && !this.isGenerating;
+      && !this.isGenerating
+      && !this.submissionInFlight;
   }
 
   get selectedModelSummary(): Model | undefined {
@@ -1496,6 +1512,12 @@ class AppState {
     this.taskTimezone = typeof settings.timezone === 'string' ? settings.timezone : '';
     this.spaceRefreshEnabled = settings.space_refresh_enabled ?? false;
     this.attachmentToolsEnabled = settings.attachment_tools_enabled ?? true;
+    this.imageGenerationEnabled = settings.image_generation_enabled ?? false;
+    this.imageGenerationConnectionId = boundedTextSetting(settings.image_generation_connection_id, '', 128);
+    this.imageGenerationModel = boundedTextSetting(settings.image_generation_model, '', 300);
+    this.ttsConnectionId = boundedTextSetting(settings.tts_connection_id, '', 128);
+    this.ttsModel = boundedTextSetting(settings.tts_model, '', 300);
+    this.ttsVoice = boundedTextSetting(settings.tts_voice, '', 128);
     this.browserEnabled = settings.browser_enabled ?? false;
     this.browserHeaded = settings.browser_headed ?? false;
     this.browserAttachLive = settings.browser_attach_live ?? false;
@@ -1619,6 +1641,96 @@ class AppState {
       this.fail(cause);
     } finally {
       this.attachmentToolsBusy = false;
+    }
+  }
+
+  async setImageGenerationEnabled(event: Event) {
+    const enabled = (event.currentTarget as HTMLInputElement).checked;
+    this.imageGenerationBusy = true;
+    try {
+      this.applyAppSettings(await updateAppSettings({ image_generation_enabled: enabled }));
+      toasts.success(enabled ? 'Image generation enabled.' : 'Image generation turned off.');
+      return true;
+    } catch (cause) {
+      this.fail(cause);
+      return false;
+    } finally {
+      this.imageGenerationBusy = false;
+    }
+  }
+
+  async setImageGenerationConnection(connectionId: string) {
+    const id = Array.from(connectionId.trim()).slice(0, 128).join('');
+    this.imageGenerationBusy = true;
+    try {
+      this.applyAppSettings(await updateAppSettings({ image_generation_connection_id: id }));
+      toasts.success(id ? 'Image-generation connection saved.' : 'Image-generation connection cleared.');
+      return true;
+    } catch (cause) {
+      this.fail(cause);
+      return false;
+    } finally {
+      this.imageGenerationBusy = false;
+    }
+  }
+
+  async setImageGenerationModel(model: string) {
+    const trimmed = Array.from(model.trim()).slice(0, 300).join('');
+    this.imageGenerationBusy = true;
+    try {
+      this.applyAppSettings(await updateAppSettings({ image_generation_model: trimmed }));
+      toasts.success(trimmed ? 'Image-generation model saved.' : 'Image-generation model cleared.');
+      return true;
+    } catch (cause) {
+      this.fail(cause);
+      return false;
+    } finally {
+      this.imageGenerationBusy = false;
+    }
+  }
+
+  async setTtsConnection(connectionId: string) {
+    const id = Array.from(connectionId.trim()).slice(0, 128).join('');
+    this.readAloudBusy = true;
+    try {
+      this.applyAppSettings(await updateAppSettings({ tts_connection_id: id }));
+      toasts.success(id ? 'Read-aloud connection saved.' : 'Read-aloud connection cleared.');
+      return true;
+    } catch (cause) {
+      this.fail(cause);
+      return false;
+    } finally {
+      this.readAloudBusy = false;
+    }
+  }
+
+  async setTtsModel(model: string) {
+    const trimmed = Array.from(model.trim()).slice(0, 300).join('');
+    this.readAloudBusy = true;
+    try {
+      this.applyAppSettings(await updateAppSettings({ tts_model: trimmed }));
+      toasts.success(trimmed ? 'Read-aloud model saved.' : 'Read-aloud model cleared.');
+      return true;
+    } catch (cause) {
+      this.fail(cause);
+      return false;
+    } finally {
+      this.readAloudBusy = false;
+    }
+  }
+
+  async setTtsVoice(voice: string) {
+    const trimmed = Array.from(voice.trim()).slice(0, 128).join('');
+    this.readAloudBusy = true;
+    try {
+      this.applyAppSettings(await updateAppSettings({ tts_voice: trimmed }));
+      toasts.success(trimmed ? 'Read-aloud voice saved.' : 'Read-aloud voice cleared.');
+      return true;
+    } catch (cause) {
+      this.fail(cause);
+      return false;
+    } finally {
+      this.readAloudBusy = false;
     }
   }
 
@@ -2768,6 +2880,8 @@ class AppState {
     this.liveWidgetIds.clear();
     this.runError = '';
     this.toolActivity = '';
+    this.webEvidenceToken += 1;
+    this.webSearchBusy = false;
     this.webEvidence = [];
     this.selectedEvidenceIds = [];
     this.webWarnings = [];
@@ -2812,8 +2926,10 @@ class AppState {
       void this.loadEffectiveContext(id, detail.conversation.selected_branch_id);
       this.widgetSnapshots = sanitizeWidgetSnapshots(snapshots);
       this.instructionsDraft = detail.conversation.instructions ?? '';
-      this.webEvidence = await conversationEvidence(id).catch(() => []);
+      const evidenceToken = this.webEvidenceToken;
+      const evidence = await conversationEvidence(id).catch(() => [] as WebEvidence[]);
       if (this.selectedConversationId !== id || !this.conversationDetail) return;
+      if (evidenceToken === this.webEvidenceToken) this.webEvidence = evidence;
       void this.loadPendingQuestions(id);
       const savedDraft = await getDraft(id);
       if (this.selectedConversationId !== id || !this.conversationDetail) return;
@@ -2940,8 +3056,11 @@ class AppState {
     this.workEvents = [];
     this.runStartedAt = null;
     this.runFinishedAt = null;
+    this.webEvidenceToken += 1;
+    this.webSearchBusy = false;
     this.webEvidence = [];
     this.selectedEvidenceIds = [];
+    this.webWarnings = [];
     this.widgetSnapshots = {};
     this.snapshotWrites.clear();
     clearWidgetConsent();
@@ -3465,6 +3584,7 @@ class AppState {
   async refreshCurrentConversation() {
     if (!this.selectedConversationId) return;
     const id = this.selectedConversationId;
+    const evidenceToken = this.webEvidenceToken;
     const [detail, snapshots] = await Promise.all([
       fetchConversation(id),
       conversationWidgetSnapshots(id).catch(() => [])
@@ -3473,37 +3593,57 @@ class AppState {
     this.conversationDetail = detail;
     this.widgetSnapshots = sanitizeWidgetSnapshots(snapshots);
     await this.loadEffectiveContext(id, detail.conversation.selected_branch_id);
-    this.webEvidence = await conversationEvidence(id).catch(() => this.webEvidence);
+    const evidence = await conversationEvidence(id).catch(() => this.webEvidence);
     if (this.selectedConversationId !== id || !this.conversationDetail) return;
+    if (evidenceToken === this.webEvidenceToken) this.webEvidence = evidence;
     document.title = `${detail.conversation.title} · EggUI`;
   }
 
   async searchHistory(event?: SubmitEvent) {
     event?.preventDefault();
-    if (!this.searchQuery.trim()) {
+    const query = this.searchQuery;
+    const includeArchived = this.showArchived;
+    if (!query.trim()) {
+      this.searchRequestToken += 1;
+      this.searchScope = null;
       this.searchResults = [];
+      this.searchOffset = 0;
       this.searchHasMore = false;
+      this.searchError = '';
       return;
     }
+    const token = ++this.searchRequestToken;
+    this.searchScope = { query, includeArchived };
+    this.searchError = '';
+    this.searchOffset = 0;
     try {
-      this.searchError = '';
-      this.searchOffset = 0;
-      this.searchResults = await searchMessages(this.searchQuery, 0, this.showArchived);
-      this.searchHasMore = this.searchResults.length === 20;
+      const results = await searchMessages(query, 0, includeArchived);
+      // Only the latest search may paint the dialog; an older query's
+      // response arriving late must never replace a newer query's results.
+      if (token !== this.searchRequestToken) return;
+      this.searchResults = results;
+      this.searchHasMore = results.length === 20;
     } catch (cause) {
-      this.searchError = this.message(cause);
+      if (token === this.searchRequestToken) this.searchError = this.message(cause);
     }
   }
 
   async moreSearchResults() {
-    if (!this.searchQuery.trim()) return;
+    // Paging continues the query/archive scope that produced the current
+    // results, not whatever has since been typed into the input.
+    const scope = this.searchScope ?? { query: this.searchQuery, includeArchived: this.showArchived };
+    if (!scope.query.trim()) return;
+    const token = ++this.searchRequestToken;
+    const offset = this.searchOffset + 20;
     try {
-      this.searchOffset += 20;
-      const next = await searchMessages(this.searchQuery, this.searchOffset, this.showArchived);
+      const next = await searchMessages(scope.query, offset, scope.includeArchived);
+      if (token !== this.searchRequestToken) return;
+      this.searchOffset = offset;
       this.searchResults = [...this.searchResults, ...next];
       this.searchHasMore = next.length === 20;
+      this.searchError = '';
     } catch (cause) {
-      this.searchError = this.message(cause);
+      if (token === this.searchRequestToken) this.searchError = this.message(cause);
     }
   }
 
@@ -3774,10 +3914,15 @@ class AppState {
     // The chat composer owns the draft, so it clears it after the send. A
     // surface that keeps its own text calls `sendText` and the
     // chat draft stays where it is.
-    const sent = await this.sendText(this.messageDraft);
+    const draft = this.messageDraft;
+    const sent = await this.sendText(draft);
     if (!sent) return false;
-    this.messageDraft = '';
-    this.draftOwnerId = '';
+    // The owner may have moved to another chat while the request was in
+    // flight; only clear the draft that belonged to the submitted send.
+    if (this.selectedConversationId === this.sendOwnerId && this.messageDraft === draft) {
+      this.messageDraft = '';
+      this.draftOwnerId = '';
+    }
     return true;
   }
 
@@ -3789,9 +3934,9 @@ class AppState {
    * reads, writes or clears the chat composer's text.
    */
   async sendText(text: string): Promise<boolean> {
+    if (this.submissionInFlight || this.isGenerating) return false;
     const directive = splitDeepResearchMention(text);
     if (!directive.content.trim() && !this.pendingAttachments.length) return false;
-    if (this.isGenerating) return false;
     if (!this.selectedConnectionId || !this.selectedModelId) {
       this.runError = 'Choose a model before sending a message.';
       return false;
@@ -3800,123 +3945,177 @@ class AppState {
       this.runError = 'That message is longer than the limit.';
       return false;
     }
-    this.runError = '';
-    if (this.pendingAttachments.length) {
-      await this.validatePendingAttachments();
-      if (!this.pendingAttachments.length && !directive.content.trim()) {
-        this.runError = 'The attached file is no longer available. Choose another file or type a message.';
-        return false;
-      }
-    }
-    const pending = [...this.pendingAttachments];
+    // Everything this send owns is captured before the first await: the
+    // target conversation, its draft, attachments, evidence and model. The
+    // latch is synchronous, so a second submit cannot start a second run.
+    this.submissionInFlight = true;
+    this.sendOwnerId = '';
+    const submittedConversationId = this.selectedConversationId;
+    const initialPending = [...this.pendingAttachments];
+    const evidenceIds = [...this.selectedEvidenceIds];
+    const connectionId = this.selectedConnectionId;
+    const modelId = this.selectedModelId;
+    const thinkingLevel = this.selectedThinkingLevel;
+    const folderId = this.draftFolderId;
+    const mcpConsent = this.mcpConsent;
+    let ownerId = submittedConversationId;
     try {
-      if (!this.selectedConversationId) {
-        const draft = text;
+      this.runError = '';
+      let pending = initialPending;
+      if (pending.length) {
+        const validated = await this.validateAttachments(pending);
+        pending = validated.valid;
+        if (this.selectedConversationId === submittedConversationId && validated.changed) {
+          this.pendingAttachments = pending;
+          this.persistPendingAttachments();
+        }
+        if (!pending.length && !directive.content.trim()) {
+          this.runError = 'The attached file is no longer available. Choose another file or type a message.';
+          return false;
+        }
+      }
+      if (!ownerId) {
         // The route is the authority on which conversation the
         // owner is sending into. If it names one that the app has not bound
         // yet, bind it instead of making a second conversation for itself.
         // A folder draft is an explicit "new chat" and always makes one.
-        const routed = this.draftFolderId
+        const routed = folderId
           ? ''
           : router.route.name === 'chat'
             ? (router.route.conversationId ?? '')
             : '';
         if (routed) {
+          ownerId = routed;
           await this.selectConversation(routed);
-          this.messageDraft = draft;
-          // Uploads made before the first message belong to this chat.
-          this.pendingAttachments = pending;
-          this.persistPendingAttachments();
+          if (this.selectedConversationId === routed) {
+            this.messageDraft = text;
+            // Uploads made before the first message belong to this chat.
+            this.pendingAttachments = pending;
+            this.persistPendingAttachments();
+          }
           this.removeStorage('eggui.attachments.draft');
         } else {
-          const created = await createConversation(
-            this.draftFolderId ?? undefined,
-            this.mcpConsent
-          );
-          this.draftFolderId = null;
-          this.conversations = [created, ...this.conversations];
-          await this.selectConversation(created.id);
-          router.navigate(`/chat/${encodeURIComponent(created.id)}`);
-          this.messageDraft = draft;
-          // Uploads made before the first message belong to this new chat.
-          this.pendingAttachments = pending;
-          this.persistPendingAttachments();
+          const created = await createConversation(folderId ?? undefined, mcpConsent);
+          ownerId = created.id;
+          if (this.draftFolderId === folderId) this.draftFolderId = null;
+          this.conversations = [created, ...this.conversations.filter(item => item.id !== created.id)];
+          if (this.selectedConversationId === submittedConversationId) {
+            await this.selectConversation(created.id);
+            if (this.selectedConversationId === created.id) {
+              router.navigate(`/chat/${encodeURIComponent(created.id)}`);
+              this.messageDraft = text;
+              // Uploads made before the first message belong to this new chat.
+              this.pendingAttachments = pending;
+              this.persistPendingAttachments();
+            }
+          }
           this.removeStorage('eggui.attachments.draft');
         }
       }
       let run: Run;
       if (this.editingMessageId) {
-        const branch = await createEditMessage(this.selectedConversationId, this.editingMessageId, directive.content, directive.tool);
-        await this.refreshCurrentConversation();
-        run = await generateFromMessage(branch.tip_message_id!, this.selectedConnectionId, this.selectedModelId, this.selectedThinkingLevel || null);
-        this.editingMessageId = '';
+        const editingId = this.editingMessageId;
+        const branch = await createEditMessage(ownerId, editingId, directive.content, directive.tool);
+        if (this.selectedConversationId === ownerId) await this.refreshCurrentConversation();
+        run = await generateFromMessage(branch.tip_message_id!, connectionId, modelId, thinkingLevel || null);
+        if (this.selectedConversationId === ownerId && this.editingMessageId === editingId) {
+          this.editingMessageId = '';
+        }
       } else {
-        run = await startRun(this.selectedConversationId, {
+        run = await startRun(ownerId, {
           user_content: directive.content,
           tool: directive.tool,
           attachment_ids: pending.map(item => item.id),
-          evidence_ids: this.selectedEvidenceIds,
-          model_connection_id: this.selectedConnectionId,
-          model_id: this.selectedModelId,
-          thinking_level: this.selectedThinkingLevel || null
+          evidence_ids: evidenceIds,
+          model_connection_id: connectionId,
+          model_id: modelId,
+          thinking_level: thinkingLevel || null
         });
       }
-      this.removeStorage(`eggui.draft.${this.selectedConversationId}`);
-      this.removeStorage(`eggui.attachments.${this.selectedConversationId}`);
-      this.removeStorage('eggui.attachments.draft');
-      if (this.draftSaveTimer) clearTimeout(this.draftSaveTimer);
-      await clearDraftApi(this.selectedConversationId);
-      this.activeRun = run;
-      this.liveText = '';
-      this.liveReasoning = '';
-      this.liveWidgets = [];
-      this.liveWidgetIds.clear();
-      this.workEvents = [];
-      this.runStartedAt = run.created_at_ms;
-      this.runFinishedAt = null;
-      this.usage = { input: null, output: null };
+      // The server accepted the run: it belongs to `ownerId` from here on.
+      // Track and monitor it before draft cleanup so a failing DELETE cannot
+      // hide the run or invite a second submit.
+      this.sendOwnerId = ownerId;
       this.setConversationGenerating(run.conversation_id, true);
-      this.pendingAttachments = [];
-      this.showJumpToLatest = false;
-      await this.refreshCurrentConversation();
-      await tick();
-      this.scrollToLatest();
-      void this.monitorRun(run);
+      if (this.selectedConversationId === ownerId) {
+        this.activeRun = run;
+        this.liveText = '';
+        this.liveReasoning = '';
+        this.liveWidgets = [];
+        this.liveWidgetIds.clear();
+        this.workEvents = [];
+        this.runStartedAt = run.created_at_ms;
+        this.runFinishedAt = null;
+        this.usage = { input: null, output: null };
+        this.pendingAttachments = [];
+        this.showJumpToLatest = false;
+        void this.monitorRun(run);
+      }
+      // Draft cleanup is best effort and strictly for the submitted
+      // conversation; a rejected DELETE must not fail the send.
+      try {
+        this.removeStorage(`eggui.draft.${ownerId}`);
+        this.removeStorage(`eggui.attachments.${ownerId}`);
+        this.removeStorage('eggui.attachments.draft');
+        if (this.selectedConversationId === ownerId && this.draftSaveTimer) {
+          clearTimeout(this.draftSaveTimer);
+          this.draftSaveTimer = undefined;
+        }
+        await clearDraftApi(ownerId);
+      } catch {
+        // The run is already tracked; cleanup stays non-fatal.
+      }
+      if (this.selectedConversationId === ownerId) {
+        await this.refreshCurrentConversation();
+        await tick();
+        this.scrollToLatest();
+      }
       return true;
     } catch (cause) {
-      this.runError = this.message(cause);
+      if (this.selectedConversationId === ownerId) this.runError = this.message(cause);
       return false;
+    } finally {
+      this.submissionInFlight = false;
     }
   }
 
   async runWebSearch(event: SubmitEvent) {
     event.preventDefault();
-    if (!this.selectedConversationId || !this.webSearchQuery.trim() || !this.eggsearchEnabled) return;
+    const conversationId = this.selectedConversationId;
+    const query = this.webSearchQuery;
+    if (!conversationId || !query.trim() || !this.eggsearchEnabled) return;
+    const request = ++this.webEvidenceToken;
     this.webSearchBusy = true;
     this.webWarnings = [];
     try {
-      const response = await searchWeb(this.selectedConversationId, this.webSearchQuery);
+      const response = await searchWeb(conversationId, query);
+      // A late answer for another chat (or a superseded request) must never
+      // replace the evidence or open Sources for the current conversation.
+      if (request !== this.webEvidenceToken || this.selectedConversationId !== conversationId) return;
       this.webEvidence = response.results;
       this.webWarnings = response.warnings;
       this.selectedEvidenceIds = [];
       this.contextPanel = 'sources';
     } catch (cause) {
-      this.fail(cause);
+      if (request === this.webEvidenceToken && this.selectedConversationId === conversationId) this.fail(cause);
     } finally {
-      this.webSearchBusy = false;
+      if (request === this.webEvidenceToken) this.webSearchBusy = false;
     }
   }
 
   async fetchWebSource(id: string) {
-    if (!this.selectedConversationId) return;
+    const conversationId = this.selectedConversationId;
+    if (!conversationId) return;
+    const request = ++this.webEvidenceToken;
     this.webSearchBusy = true;
     try {
-      const fetched = await fetchEvidence(this.selectedConversationId, id);
+      const fetched = await fetchEvidence(conversationId, id);
+      if (request !== this.webEvidenceToken || this.selectedConversationId !== conversationId) return;
       this.webEvidence = this.webEvidence.map(item => item.id === fetched.id ? fetched : item);
     } catch (cause) {
-      this.fail(cause);
+      if (request === this.webEvidenceToken && this.selectedConversationId === conversationId) this.fail(cause);
     } finally {
-      this.webSearchBusy = false;
+      if (request === this.webEvidenceToken) this.webSearchBusy = false;
     }
   }
 
@@ -4088,12 +4287,10 @@ class AppState {
     router.navigate(conversationId ? `/chat/${encodeURIComponent(conversationId)}` : '/chat');
   }
 
-  async validatePendingAttachments() {
-    if (!this.pendingAttachments.length) return;
-    const current = [...this.pendingAttachments];
+  private async validateAttachments(items: Attachment[]): Promise<{ valid: Attachment[]; changed: boolean }> {
     const valid: Attachment[] = [];
     let changed = false;
-    for (const item of current) {
+    for (const item of items) {
       try {
         const meta = await fetchAttachmentMeta(item.id);
         valid.push({ ...item, kind: meta.kind, extraction: meta.extraction });
@@ -4105,10 +4302,18 @@ class AppState {
         }
       }
     }
-    if (changed) {
-      this.pendingAttachments = valid;
-      this.persistPendingAttachments();
-    }
+    return { valid, changed };
+  }
+
+  async validatePendingAttachments() {
+    if (!this.pendingAttachments.length) return;
+    const ownerId = this.selectedConversationId;
+    const validated = await this.validateAttachments([...this.pendingAttachments]);
+    // The owner can move to another chat while attachment metadata is in
+    // flight; a stale answer must not rewrite the new chat's pending files.
+    if (!validated.changed || this.selectedConversationId !== ownerId) return;
+    this.pendingAttachments = validated.valid;
+    this.persistPendingAttachments();
   }
 
   async removePendingAttachment(id: string) {
@@ -4316,7 +4521,6 @@ class AppState {
       const controller = new AbortController();
       this.monitorControllers.set(run.id, controller);
       try {
-        attempts = 0;
         const received = await streamRunEvents(run.id, cursor, controller.signal, item => {
           if (this.activeRun?.id !== run.id) return;
           cursor = item.sequence;
@@ -4377,6 +4581,9 @@ class AppState {
             this.activeRun = { ...this.activeRun!, last_sequence: cursor };
           }
         });
+        // A completed stream attempt resets the consecutive-failure count;
+        // failures accumulate across loop iterations until the limit.
+        attempts = 0;
         if (!received && await this.reconcileRun(run)) break;
         if (!received) await new Promise(resolve => setTimeout(resolve, 250));
       } catch (cause) {
@@ -4855,7 +5062,7 @@ class AppState {
   async sendWidgetText(text: string, focusTarget?: HTMLElement | null): Promise<boolean> {
     const value = text;
     if (!value.trim()) return false;
-    if (!this.online || !this.selectedConversationId || !this.selectedConnectionId || !this.selectedModelId || this.isGenerating || this.editingMessageId) {
+    if (!this.online || !this.selectedConversationId || !this.selectedConnectionId || !this.selectedModelId || this.isGenerating || this.submissionInFlight || this.editingMessageId) {
       toasts.error('This widget message cannot be sent right now.');
       afterFrame(() => focusTarget?.focus());
       return false;

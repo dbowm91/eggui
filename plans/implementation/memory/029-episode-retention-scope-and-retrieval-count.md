@@ -1,9 +1,13 @@
 # Memory M029 — Episode retention class, agent folder scope, and the plain-chat retrieval count
 
-Status: **ready** (2026-12-03), planning only; nothing here is implemented. No new
-migration; the schema stays at 61. No API, no event, no export-format bump.
-Repository baseline `56e0bab` plus the uncommitted Memory M028 working tree
-(schema 61, migration `0061_memory_episode_fts.sql`). Preserve all of it.
+> **2026-12-24 reconciliation:** superseded in part by [Bots M032](../bots/032-autonomous-memory-correctness.md). B1 fixes the agent folder fallback and B2 carries `retention_class` through the portable export/import with fail-closed legacy/checksum handling. The plain-chat 5-result slice is **withdrawn**: current `memory_search` defaults to 8 and the handler uses it; no 5-result change is authorized. No schema migration or portable format bump was added by M032; the current portable format ladder is 11–13 (Space M002 raised it to 13). See [Bots M032 closure](../../closure/bots/032-status.md). The historical planning text below is retained for reference and its status, schema and format statements describe the 2026-12-03 tree.
+
+Historical status: **ready** (2026-12-03), planning only; not implemented as a
+standalone plan and superseded in part on 2026-12-24 by Bots M032 (see the
+reconciliation note above). The historical plan assumed no new migration, no
+API/event/export-format bump, and repository baseline `56e0bab` plus the
+uncommitted Memory M028 working tree (schema 61, migration
+`0061_memory_episode_fts.sql`).
 
 Companion plan: [Memory M028](028-episode-retrieval.md).
 Companion research: [2026-12-01 audit](../../research/2026-12-01-bot-memory-delegation-and-tool-use-audit.md) (F6).

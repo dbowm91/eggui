@@ -1251,6 +1251,18 @@ pub struct AppSettings {
     pub coding_turn_timeout_seconds: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coding_max_calls_per_run: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_generation_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_generation_connection_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_generation_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_connection_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_voice: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]

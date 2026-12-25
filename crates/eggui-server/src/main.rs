@@ -38,7 +38,9 @@ use eggui_integrations::openai::{
     ChatMessage, ChatRequest, ModelDescriptor, ToolCallFunctionMessage, ToolCallMessage,
     ToolDefinition, ToolFunctionDefinition,
 };
-use eggui_integrations::{ProviderManager, catalog::ConnectionInput, openai::ProviderError};
+use eggui_integrations::{
+    ProviderManager, catalog::ConnectionInput, images, openai::ProviderError, speech,
+};
 use eggui_store::{
     BeginRun, ExportBundle, ImportMode, MemoryAwarenessCursorOwner, MemoryAwarenessPolicy,
     MemoryPatch, MemoryQuery, MemorySnapshot, MemorySubject, MemoryUnifiedFilter,
@@ -2609,6 +2611,9 @@ fn app(state: AppState) -> Router {
         .route("/api/v1/favicons", get(remote_favicon))
         .route("/api/v1/images", get(remote_image))
         .route("/api/v1/settings", get(get_settings).patch(patch_settings))
+        // Configured server text-to-speech. Session-gated; returns transient
+        // audio bytes only and never persists the text or audio.
+        .route("/api/v1/tts/speech", post(tts_speech))
         // The only browser route. It deletes the dedicated
         // profile and is refused while a run holds it.
         .route("/api/v1/browser/profile/reset", post(reset_browser_profile))
@@ -9517,6 +9522,25 @@ async fn get_settings(state: AppState) -> Response {
     let Ok(attachment_tools_enabled) = state.store.attachment_tools_enabled().await else {
         return store_error();
     };
+    let Ok(image_generation_enabled) = state.store.image_generation_enabled().await else {
+        return store_error();
+    };
+    let Ok(image_generation_connection_id) = state.store.image_generation_connection_id().await
+    else {
+        return store_error();
+    };
+    let Ok(image_generation_model) = state.store.image_generation_model().await else {
+        return store_error();
+    };
+    let Ok(tts_connection_id) = state.store.tts_connection_id().await else {
+        return store_error();
+    };
+    let Ok(tts_model) = state.store.tts_model().await else {
+        return store_error();
+    };
+    let Ok(tts_voice) = state.store.tts_voice().await else {
+        return store_error();
+    };
     let Ok(scheduled_tasks_enabled) = state.store.scheduled_tasks_enabled().await else {
         return store_error();
     };
@@ -9636,6 +9660,12 @@ async fn get_settings(state: AppState) -> Response {
         "web_search_subagent_max_per_run":web_search_subagent_max_per_run,
         "attachment_capabilities":attachment_capabilities,
         "attachment_tools_enabled":attachment_tools_enabled,
+        "image_generation_enabled":image_generation_enabled,
+        "image_generation_connection_id":image_generation_connection_id,
+        "image_generation_model":image_generation_model,
+        "tts_connection_id":tts_connection_id,
+        "tts_model":tts_model,
+        "tts_voice":tts_voice,
         "browser_enabled":browser_enabled,
         "browser_headed":browser_headed,
         "browser_attach_live":browser_attach_live,
@@ -9747,6 +9777,32 @@ struct PatchSettings {
     coding_turn_timeout_seconds: Option<u64>,
     #[serde(default)]
     coding_max_calls_per_run: Option<u64>,
+    #[serde(default)]
+    image_generation_enabled: Option<bool>,
+    #[serde(default)]
+    image_generation_connection_id: Option<String>,
+    #[serde(default)]
+    image_generation_model: Option<String>,
+    #[serde(default)]
+    tts_connection_id: Option<String>,
+    #[serde(default)]
+    tts_model: Option<String>,
+    #[serde(default)]
+    tts_voice: Option<String>,
+}
+
+fn media_setting_patch(value: Option<&str>, max_chars: usize) -> Result<Option<String>, ()> {
+    match value {
+        None => Ok(None),
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.chars().count() > max_chars || trimmed.chars().any(char::is_control) {
+                Err(())
+            } else {
+                Ok(Some(trimmed.to_owned()))
+            }
+        }
+    }
 }
 
 async fn patch_settings(state: AppState, Json(input): Json<PatchSettings>) -> Response {
@@ -9790,6 +9846,12 @@ async fn patch_settings(state: AppState, Json(input): Json<PatchSettings>) -> Re
         && input.coding_proxy_url.is_none()
         && input.coding_turn_timeout_seconds.is_none()
         && input.coding_max_calls_per_run.is_none()
+        && input.image_generation_enabled.is_none()
+        && input.image_generation_connection_id.is_none()
+        && input.image_generation_model.is_none()
+        && input.tts_connection_id.is_none()
+        && input.tts_model.is_none()
+        && input.tts_voice.is_none()
     {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -10048,6 +10110,62 @@ async fn patch_settings(state: AppState, Json(input): Json<PatchSettings>) -> Re
             "coding_max_calls_per_run must be between 1 and 5.",
         );
     }
+    let image_generation_connection_id = match media_setting_patch(
+        input.image_generation_connection_id.as_deref(),
+        128,
+    ) {
+        Ok(value) => value,
+        Err(()) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_settings",
+                "image_generation_connection_id must be at most 128 characters with no control characters.",
+            );
+        }
+    };
+    let image_generation_model = match media_setting_patch(
+        input.image_generation_model.as_deref(),
+        300,
+    ) {
+        Ok(value) => value,
+        Err(()) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_settings",
+                "image_generation_model must be at most 300 characters with no control characters.",
+            );
+        }
+    };
+    let tts_connection_id = match media_setting_patch(input.tts_connection_id.as_deref(), 128) {
+        Ok(value) => value,
+        Err(()) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_settings",
+                "tts_connection_id must be at most 128 characters with no control characters.",
+            );
+        }
+    };
+    let tts_model = match media_setting_patch(input.tts_model.as_deref(), 300) {
+        Ok(value) => value,
+        Err(()) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_settings",
+                "tts_model must be at most 300 characters with no control characters.",
+            );
+        }
+    };
+    let tts_voice = match media_setting_patch(input.tts_voice.as_deref(), 128) {
+        Ok(value) => value,
+        Err(()) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_settings",
+                "tts_voice must be at most 128 characters with no control characters.",
+            );
+        }
+    };
     if let Some(enabled) = input.web_search_enabled
         && state.store.set_web_search_enabled(enabled).await.is_err()
     {
@@ -10369,6 +10487,44 @@ async fn patch_settings(state: AppState, Json(input): Json<PatchSettings>) -> Re
     }
     if let Some(value) = timezone
         && state.store.set_task_timezone(value).await.is_err()
+    {
+        return store_error();
+    }
+    if let Some(enabled) = input.image_generation_enabled
+        && state
+            .store
+            .set_image_generation_enabled(enabled)
+            .await
+            .is_err()
+    {
+        return store_error();
+    }
+    if let Some(value) = image_generation_connection_id.as_deref()
+        && state
+            .store
+            .set_image_generation_connection_id(value)
+            .await
+            .is_err()
+    {
+        return store_error();
+    }
+    if let Some(value) = image_generation_model.as_deref()
+        && state.store.set_image_generation_model(value).await.is_err()
+    {
+        return store_error();
+    }
+    if let Some(value) = tts_connection_id.as_deref()
+        && state.store.set_tts_connection_id(value).await.is_err()
+    {
+        return store_error();
+    }
+    if let Some(value) = tts_model.as_deref()
+        && state.store.set_tts_model(value).await.is_err()
+    {
+        return store_error();
+    }
+    if let Some(value) = tts_voice.as_deref()
+        && state.store.set_tts_voice(value).await.is_err()
     {
         return store_error();
     }
@@ -11173,6 +11329,482 @@ fn provider_access_refusal(
         global_providers::refusal_code(refusal),
         message,
     )
+}
+
+#[derive(Debug)]
+enum MediaConnectionError {
+    NotFound,
+    Refused(eggui_control::provider_access::ProviderAccessRefusal),
+}
+
+/// Resolve one explicitly configured media connection: a local connection
+/// first, then a granted global provider under the account's access rules.
+/// No fallback endpoint or inferred credential exists.
+async fn resolve_media_connection(
+    state: &AppState,
+    connection_id: &str,
+) -> Result<eggui_integrations::catalog::ProviderConnection, MediaConnectionError> {
+    if let Some(connection) = state.providers.connection(connection_id).await {
+        return Ok(connection);
+    }
+    if !global_providers::has_global_provider(state, connection_id).await {
+        return Err(MediaConnectionError::NotFound);
+    }
+    global_providers::resolve_global_connection(state, connection_id)
+        .await
+        .map_err(MediaConnectionError::Refused)
+}
+
+/// The image-generation tool is available only when the owner enabled it,
+/// chose a connection and model, and the connection resolves for this account.
+async fn image_generation_ready_for_run(state: &AppState) -> bool {
+    let Ok(enabled) = state.store.image_generation_enabled().await else {
+        return false;
+    };
+    if !enabled {
+        return false;
+    }
+    let (Ok(Some(connection_id)), Ok(Some(model))) = (
+        state.store.image_generation_connection_id().await,
+        state.store.image_generation_model().await,
+    ) else {
+        return false;
+    };
+    if model.trim().is_empty() {
+        return false;
+    }
+    resolve_media_connection(state, &connection_id)
+        .await
+        .is_ok()
+}
+
+const MAX_GENERATE_IMAGE_ARGUMENT_BYTES: usize = 8 * 1024;
+
+fn generate_image_error(error: &ProviderError) -> (&'static str, &'static str) {
+    match error {
+        ProviderError::Timeout => (
+            "image_generation_timeout",
+            "The image-generation provider timed out.",
+        ),
+        ProviderError::ResponseTooLarge => (
+            "image_generation_response_too_large",
+            "The image-generation provider returned an image larger than the allowed limit.",
+        ),
+        ProviderError::MalformedResponse => (
+            "image_generation_invalid_response",
+            "The image-generation provider returned an image that could not be read.",
+        ),
+        ProviderError::RateLimited => (
+            "image_generation_rate_limited",
+            "The image-generation provider is rate limiting requests. Try again shortly.",
+        ),
+        ProviderError::InvalidProfile
+        | ProviderError::MissingSecret
+        | ProviderError::InvalidModel
+        | ProviderError::InvalidRequestOptions { .. } => (
+            "image_generation_unavailable",
+            "Image generation is not configured correctly. Check the connection and model in Settings → General.",
+        ),
+        ProviderError::Unauthorized | ProviderError::Forbidden => (
+            "image_generation_unavailable",
+            "The image-generation provider refused the configured connection. Check the connection in Settings → General.",
+        ),
+        ProviderError::Upstream { .. } | ProviderError::Transport => (
+            "image_generation_failed",
+            "The image-generation provider could not complete the request.",
+        ),
+        _ => (
+            "image_generation_failed",
+            "The image-generation provider could not complete the request.",
+        ),
+    }
+}
+
+fn generated_image_title(prompt: &str) -> String {
+    let collapsed = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed: String = collapsed.chars().take(120).collect();
+    let trimmed = trimmed.trim_end();
+    if trimmed.is_empty() {
+        "Generated image".into()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn generated_image_name(media_type: &str) -> &'static str {
+    match media_type {
+        "image/png" => "generated-image.png",
+        "image/jpeg" => "generated-image.jpg",
+        "image/gif" => "generated-image.gif",
+        "image/webp" => "generated-image.webp",
+        _ => "generated-image.png",
+    }
+}
+
+/// One generated image as a durable attachment, Library asset and pending
+/// assistant-message part. Success is reported only after all three exist.
+async fn handle_generate_image(
+    state: &AppState,
+    run: &eggui_core::RunRecord,
+    call: &ToolCallReady,
+    tools: &mut ToolRunState,
+    cancel: &tokio::sync::watch::Receiver<bool>,
+) -> ChatMessage {
+    if *cancel.borrow() {
+        mark_tool_cancelled(tools, call);
+        return file_tool_error(
+            call,
+            "image_generation_cancelled",
+            "The run was cancelled before the image call ran.",
+        );
+    }
+    let Some(arguments) = parse_tool_arguments(call, MAX_GENERATE_IMAGE_ARGUMENT_BYTES) else {
+        return file_tool_error(
+            call,
+            "image_generation_invalid_arguments",
+            "generate_image arguments must be one JSON object of at most 8192 bytes.",
+        );
+    };
+    if arguments
+        .as_object()
+        .is_some_and(|object| object.keys().any(|key| key != "prompt" && key != "size"))
+    {
+        return file_tool_error(
+            call,
+            "image_generation_invalid_arguments",
+            "generate_image accepts only prompt and optional size.",
+        );
+    }
+    let Some(prompt) = arguments.get("prompt").and_then(serde_json::Value::as_str) else {
+        return file_tool_error(
+            call,
+            "image_generation_invalid_arguments",
+            "generate_image requires a prompt string.",
+        );
+    };
+    let prompt = prompt.trim();
+    if prompt.is_empty() || prompt.chars().count() > images::IMAGE_PROMPT_MAX_CHARS {
+        return file_tool_error(
+            call,
+            "image_generation_invalid_arguments",
+            "The prompt must be between 1 and 2000 characters.",
+        );
+    }
+    let size = match arguments.get("size") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(size)) if images::IMAGE_SIZES.contains(&size.as_str()) => {
+            Some(size.as_str())
+        }
+        Some(_) => {
+            return file_tool_error(
+                call,
+                "image_generation_invalid_arguments",
+                "size must be one of 1024x1024, 1536x1024 or 1024x1536.",
+            );
+        }
+    };
+    let (Ok(enabled), Ok(connection_id), Ok(model)) = (
+        state.store.image_generation_enabled().await,
+        state.store.image_generation_connection_id().await,
+        state.store.image_generation_model().await,
+    ) else {
+        return file_tool_error(
+            call,
+            "image_generation_unavailable",
+            "Image generation settings could not be read.",
+        );
+    };
+    let (true, Some(connection_id), Some(model)) = (enabled, connection_id, model) else {
+        return file_tool_error(
+            call,
+            "image_generation_unavailable",
+            "Image generation is not configured. Turn it on and choose a connection and model in Settings → General.",
+        );
+    };
+    let connection = match resolve_media_connection(state, &connection_id).await {
+        Ok(connection) => connection,
+        Err(MediaConnectionError::NotFound) => {
+            return file_tool_error(
+                call,
+                "image_generation_unavailable",
+                "The configured image-generation connection was not found. Check Settings → General.",
+            );
+        }
+        Err(MediaConnectionError::Refused(_)) => {
+            return file_tool_error(
+                call,
+                "image_generation_unavailable",
+                "The configured image-generation provider is not available for this account.",
+            );
+        }
+    };
+    let generated = match cancellable(
+        cancel,
+        images::generate_image(&connection, &model, prompt, size),
+    )
+    .await
+    {
+        Some(Ok(generated)) => generated,
+        Some(Err(error)) => {
+            let (code, message) = generate_image_error(&error);
+            let _ = append_activity(
+                state,
+                &run.id,
+                "error",
+                &tool_label(&format!("Image error: {code}")),
+            )
+            .await;
+            return file_tool_error(call, code, message);
+        }
+        None => {
+            mark_tool_cancelled(tools, call);
+            return file_tool_error(
+                call,
+                "image_generation_cancelled",
+                "The run was cancelled before the image was generated.",
+            );
+        }
+    };
+    if generated.bytes.is_empty() || generated.bytes.len() > images::IMAGE_OUTPUT_MAX_BYTES {
+        return file_tool_error(
+            call,
+            "image_generation_invalid_response",
+            "The image-generation provider returned an image that could not be read.",
+        );
+    }
+    if *cancel.borrow() {
+        mark_tool_cancelled(tools, call);
+        return file_tool_error(
+            call,
+            "image_generation_cancelled",
+            "The run was cancelled before the image was stored.",
+        );
+    }
+    let title = generated_image_title(prompt);
+    let name = generated_image_name(generated.media_type);
+    let additional = (generated.bytes.len() as u64).saturating_add(16 * 1024);
+    let _storage_guard = match quotas::reserve_storage(state, additional).await {
+        Ok(guard) => guard,
+        Err(refusal) => return file_tool_error(call, refusal.code(), refusal.message()),
+    };
+    let stored_kind = StoredKind::from_media_type(generated.media_type);
+    let record = match state
+        .attachments
+        .persist(name.to_owned(), stored_kind, &generated.bytes)
+        .await
+    {
+        Ok(record) => record,
+        Err(failure) => {
+            let (code, message) = match failure {
+                AttachmentFailure::Quota(message) => ("attachment_storage_full", message),
+                _ => (
+                    "image_generation_write_failed",
+                    "The generated image could not be stored as an attachment.".to_owned(),
+                ),
+            };
+            return file_tool_error(call, code, &message);
+        }
+    };
+    if state
+        .store
+        .register_attachment(
+            record.id.clone(),
+            record.name.clone(),
+            record.media_type.clone(),
+            record.bytes,
+            record.sha256.clone(),
+            record.kind().as_str().into(),
+        )
+        .await
+        .is_err()
+    {
+        let _ = state.attachments.delete_record(&record).await;
+        return file_tool_error(
+            call,
+            "image_generation_write_failed",
+            "The generated image attachment row could not be recorded.",
+        );
+    }
+    let library_kind = eggui_store::library_kind_for(&record.media_type, &record.name);
+    let library_asset = match library::capture_generated_asset_with_row_reserved(
+        state,
+        &run.id,
+        &run.conversation_id,
+        &record.id,
+        &title,
+        library_kind,
+    )
+    .await
+    {
+        Ok(asset) => asset,
+        Err(_) => {
+            crate::rollback_registered_attachment(state, &record).await;
+            return file_tool_error(
+                call,
+                "image_generation_write_failed",
+                "The generated image could not be captured to the Library.",
+            );
+        }
+    };
+    let attachment_id = record.id.clone();
+    let library_asset_id = library_asset.id.clone();
+    let media_type = record.media_type.clone();
+    let record_name = record.name.clone();
+    let byte_length = record.bytes;
+    let part = serde_json::json!({
+        "type": "attachment",
+        "attachment_id": attachment_id,
+        "library_asset_id": library_asset_id,
+        "name": record_name,
+        "media_type": media_type,
+        "bytes": byte_length,
+        "title": title,
+    });
+    state.document_parts.record(&run.id, part);
+    let label = format!("Generated image {record_name}");
+    let _ = append_activity(state, &run.id, "file", &tool_label(&label)).await;
+    success_file_tool_message(
+        tools,
+        call,
+        serde_json::json!({
+            "untrusted": true,
+            "tool": call.name,
+            "attachment_id": attachment_id,
+            "library_asset_id": library_asset_id,
+            "name": record_name,
+            "media_type": media_type,
+            "bytes": byte_length,
+            "title": title,
+            "note": "The image is attached to this reply. Describe how it answers the owner's request; do not return base64 or claim a host path.",
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+struct TtsSpeechRequest {
+    #[serde(default)]
+    text: String,
+}
+
+fn tts_provider_error(error: &ProviderError) -> (StatusCode, &'static str, &'static str) {
+    match error {
+        ProviderError::Timeout => (
+            StatusCode::GATEWAY_TIMEOUT,
+            "tts_timeout",
+            "The read-aloud provider timed out.",
+        ),
+        ProviderError::ResponseTooLarge => (
+            StatusCode::BAD_GATEWAY,
+            "tts_response_too_large",
+            "The read-aloud provider returned audio larger than the allowed limit.",
+        ),
+        ProviderError::MalformedResponse => (
+            StatusCode::BAD_GATEWAY,
+            "tts_invalid_audio",
+            "The read-aloud provider returned audio that could not be read.",
+        ),
+        ProviderError::InvalidProfile
+        | ProviderError::MissingSecret
+        | ProviderError::InvalidModel
+        | ProviderError::InvalidRequestOptions { .. } => (
+            StatusCode::CONFLICT,
+            "tts_not_configured",
+            "Read-aloud settings could not be used. Check the connection, model and voice in Settings → General.",
+        ),
+        ProviderError::Unauthorized | ProviderError::Forbidden => (
+            StatusCode::BAD_GATEWAY,
+            "tts_provider_error",
+            "The read-aloud provider refused the configured connection.",
+        ),
+        ProviderError::RateLimited => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "tts_provider_error",
+            "The read-aloud provider is rate limiting requests. Try again shortly.",
+        ),
+        ProviderError::Upstream { .. } | ProviderError::Transport => (
+            StatusCode::BAD_GATEWAY,
+            "tts_provider_error",
+            "The read-aloud provider could not complete the request.",
+        ),
+        _ => (
+            StatusCode::BAD_GATEWAY,
+            "tts_provider_error",
+            "The read-aloud provider could not complete the request.",
+        ),
+    }
+}
+
+/// Session-gated read-aloud synthesis using only the owner-configured TTS
+/// connection, model and voice. The audio is transient: nothing is persisted,
+/// logged or metered, and the request drop cancels the upstream call.
+async fn tts_speech(state: AppState, Json(input): Json<TtsSpeechRequest>) -> Response {
+    if input.text.trim().is_empty() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "tts_text_empty",
+            "Provide text to read aloud.",
+        );
+    }
+    if input.text.chars().count() > speech::SPEECH_TEXT_MAX_CHARS {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "tts_text_too_long",
+            "Text to read aloud must be 4,096 characters or fewer. Shorten the selection and try again.",
+        );
+    }
+    let (Ok(connection_id), Ok(model), Ok(voice)) = (
+        state.store.tts_connection_id().await,
+        state.store.tts_model().await,
+        state.store.tts_voice().await,
+    ) else {
+        return store_error();
+    };
+    let (Some(connection_id), Some(model)) = (connection_id, model) else {
+        return api_error(
+            StatusCode::CONFLICT,
+            "tts_not_configured",
+            "Read-aloud is not configured. Choose a connection and model in Settings → General.",
+        );
+    };
+    let Some(voice) = voice else {
+        return api_error(
+            StatusCode::CONFLICT,
+            "tts_voice_required",
+            "Read-aloud needs a voice name. Add one in Settings → General.",
+        );
+    };
+    let connection = match resolve_media_connection(&state, &connection_id).await {
+        Ok(connection) => connection,
+        Err(MediaConnectionError::NotFound) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "tts_connection_not_found",
+                "The configured read-aloud provider connection was not found.",
+            );
+        }
+        Err(MediaConnectionError::Refused(refusal)) => return provider_access_refusal(refusal),
+    };
+    let audio =
+        match speech::synthesize_speech(&connection, &model, Some(&voice), &input.text).await {
+            Ok(audio) => audio,
+            Err(error) => {
+                let (status, code, message) = tts_provider_error(&error);
+                return api_error(status, code, message);
+            }
+        };
+    let mut response = Response::new(Body::from(audio.bytes));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(audio.media_type),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    response
 }
 
 fn current_time_ms() -> i64 {
@@ -12776,6 +13408,7 @@ fn tool_definition_candidates(id: &str) -> Vec<ToolDefinition> {
         "list_attachments" => vec![list_attachments_definition()],
         "search_attachments" => vec![search_attachments_definition()],
         "read_attachment" => vec![read_attachment_definition()],
+        "generate_image" => vec![generate_image_definition()],
         "page_search"
         | "page_read"
         | "page_create"
@@ -13363,6 +13996,27 @@ fn read_attachment_definition() -> ToolDefinition {
                     "max_chars": { "type": "integer", "minimum": 1000, "maximum": 12000, "description": "Maximum characters to return, 1000-12000. Default 8000." }
                 },
                 "required": ["attachment_id"],
+                "additionalProperties": false
+            }),
+        },
+    }
+}
+
+/// One image from the owner-configured image-generation connection.
+/// The result is an attached asset, never base64 or a provider URL.
+fn generate_image_definition() -> ToolDefinition {
+    ToolDefinition {
+        tool_type: "function".into(),
+        function: ToolFunctionDefinition {
+            name: "generate_image".into(),
+            description: "Generate one image from a text prompt with the owner-configured image-generation connection and model, and attach it to this reply as a durable image attachment. The result carries IDs and metadata only, never base64. One image per call; sizes are 1024x1024, 1536x1024 and 1024x1536. Use it when the owner asks for a new image or illustration.".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string", "minLength": 1, "maxLength": 2000, "description": "What the image should show, 1-2000 characters." },
+                    "size": { "type": "string", "enum": ["1024x1024", "1536x1024", "1024x1536"], "description": "Optional output size. Defaults to the provider's square size." }
+                },
+                "required": ["prompt"],
                 "additionalProperties": false
             }),
         },
@@ -21108,6 +21762,7 @@ enum ToolHandler {
     NotifyOwner,
     ToolSearch,
     Attachments,
+    GenerateImage,
     Documents,
     Pages,
     BuildSoftware,
@@ -21141,6 +21796,7 @@ const TOOL_HANDLER_REGISTRY: &[(&str, ToolHandler)] = &[
     ("list_attachments", ToolHandler::Attachments),
     ("search_attachments", ToolHandler::Attachments),
     ("read_attachment", ToolHandler::Attachments),
+    ("generate_image", ToolHandler::GenerateImage),
     ("page_search", ToolHandler::Pages),
     ("page_read", ToolHandler::Pages),
     ("page_create", ToolHandler::Pages),
@@ -21637,6 +22293,13 @@ async fn execute_tool_calls_sequential(
         }
         if handler == Some(ToolHandler::Pages) {
             out.push(handle_page_tool_call(state, run, &call, tools).await);
+            continue;
+        }
+        if handler == Some(ToolHandler::GenerateImage) {
+            push_tool_result!(
+                &call,
+                handle_generate_image(state, run, &call, tools, cancel).await
+            );
             continue;
         }
 
@@ -24450,6 +25113,7 @@ async fn dispatch_run_inner(state: AppState, mut run: eggui_core::RunRecord) -> 
     // requirements. Each browser catalog entry defaults on once both are ready.
     let browser_ready = state.store.browser_enabled().await.unwrap_or(false)
         && browser::launch::installed().is_some();
+    let image_generation_ready = image_generation_ready_for_run(&state).await;
     let availability = ToolAvailability {
         eggsearch_ready,
         // The brief is offered only when the live server
@@ -24463,6 +25127,7 @@ async fn dispatch_run_inner(state: AppState, mut run: eggui_core::RunRecord) -> 
         attachments_listable,
         attachments_readable,
         coding_allowed,
+        image_generation_ready,
         workspace_present,
         bot_identity: bot.is_some(),
         scheduled: scheduled_task.is_some(),
@@ -25033,15 +25698,19 @@ async fn dispatch_run_inner(state: AppState, mut run: eggui_core::RunRecord) -> 
         }
         let mut messages = base_messages;
         messages.extend(extra.iter().cloned());
+        let context_bytes = provider_messages_len(&messages);
         if state
             .store
-            .set_run_context_bytes(run.id.clone(), provider_messages_bytes(&messages))
+            .set_run_context_bytes(
+                run.id.clone(),
+                provider_messages_bytes_for_len(context_bytes),
+            )
             .await
             .is_err()
         {
             tracing::warn!(run_id = %run.id, "a run context measure was not recorded");
         }
-        if bot.is_none() && context_exceeds_budget(&messages) {
+        if bot.is_none() && context_exceeds_budget_for_len(context_bytes) {
             let blocking_message_id = run.parent_message_id.as_deref().unwrap_or("unknown");
             let preflight_failure = if context_preflight_attempted {
                 None
@@ -26608,19 +27277,34 @@ async fn provider_content(
     })
 }
 
-fn context_exceeds_budget(messages: &[ChatMessage]) -> bool {
+/// Serializes the provider messages once and returns their wire byte length.
+/// `None` means serialization failed, which callers map to the previous
+/// conservative fallbacks: 0 recorded bytes and a failed budget check.
+fn provider_messages_len(messages: &[ChatMessage]) -> Option<usize> {
     serde_json::to_vec(messages)
-        .map(|context| context.len() > MAX_CHAT_CONTEXT_BYTES)
-        .unwrap_or(true)
+        .ok()
+        .map(|context| context.len())
+}
+
+fn provider_messages_bytes_for_len(len: Option<usize>) -> i64 {
+    len.map_or(0, |bytes| bytes as i64)
+}
+
+fn context_exceeds_budget_for_len(len: Option<usize>) -> bool {
+    len.is_none_or(|bytes| bytes > MAX_CHAT_CONTEXT_BYTES)
+}
+
+#[cfg(test)]
+fn context_exceeds_budget(messages: &[ChatMessage]) -> bool {
+    context_exceeds_budget_for_len(provider_messages_len(messages))
 }
 
 /// The bytes this round will actually send. The value is recorded on
 /// the run so the effective-context measure never rebuilds a prompt to report
 /// it, and an oversized failed run keeps the number that failed.
+#[cfg(test)]
 fn provider_messages_bytes(messages: &[ChatMessage]) -> i64 {
-    serde_json::to_vec(messages)
-        .map(|context| context.len() as i64)
-        .unwrap_or(0)
+    provider_messages_bytes_for_len(provider_messages_len(messages))
 }
 
 fn vision_model_is_qualified(connection_id: &str, model_id: &str) -> bool {
@@ -30254,6 +30938,12 @@ mod tests {
                 space_refresh_enabled: None,
                 task_notifications_enabled: None,
                 timezone: None,
+                image_generation_enabled: None,
+                image_generation_connection_id: None,
+                image_generation_model: None,
+                tts_connection_id: None,
+                tts_model: None,
+                tts_voice: None,
             }),
         )
         .await;
@@ -36915,6 +37605,51 @@ Body text.
         assert!(context_exceeds_budget(&over));
     }
 
+    fn provider_messages_with_serialized_len(len: usize) -> Vec<ChatMessage> {
+        let empty = vec![ChatMessage {
+            role: "user".into(),
+            content: serde_json::Value::String(String::new()),
+            ..Default::default()
+        }];
+        let base = serde_json::to_vec(&empty).unwrap().len();
+        assert!(len >= base);
+        vec![ChatMessage {
+            role: "user".into(),
+            content: serde_json::Value::String("x".repeat(len - base)),
+            ..Default::default()
+        }]
+    }
+
+    #[test]
+    fn provider_context_measurement_matches_serialized_bytes_at_every_boundary() {
+        let base = serde_json::to_vec(&vec![ChatMessage {
+            role: "user".into(),
+            content: serde_json::Value::String(String::new()),
+            ..Default::default()
+        }])
+        .unwrap()
+        .len();
+        for (len, exceeds) in [
+            (base + 16, false),
+            (MAX_CHAT_CONTEXT_BYTES - 1, false),
+            (MAX_CHAT_CONTEXT_BYTES, false),
+            (MAX_CHAT_CONTEXT_BYTES + 1, true),
+        ] {
+            let messages = provider_messages_with_serialized_len(len);
+            assert_eq!(serde_json::to_vec(&messages).unwrap().len(), len, "{len}");
+            assert_eq!(provider_messages_len(&messages), Some(len), "{len}");
+            assert_eq!(provider_messages_bytes(&messages), len as i64, "{len}");
+            assert_eq!(context_exceeds_budget(&messages), exceeds, "{len}");
+            assert_eq!(
+                context_exceeds_budget_for_len(Some(len)),
+                len > MAX_CHAT_CONTEXT_BYTES,
+                "{len}"
+            );
+        }
+        assert_eq!(provider_messages_bytes_for_len(None), 0);
+        assert!(context_exceeds_budget_for_len(None));
+    }
+
     async fn mock_models() -> Json<serde_json::Value> {
         Json(serde_json::json!({"data":[{"id":"fixture-model","owned_by":"eggui-test"}]}))
     }
@@ -37427,6 +38162,97 @@ Body text.
         let replay = String::from_utf8(replay.to_vec()).unwrap();
         assert!(replay.contains("durable hello"));
         assert!(replay.contains("completed"));
+        provider_task.abort();
+    }
+
+    async fn capturing_chat(
+        State(captured): State<Arc<Mutex<Option<serde_json::Value>>>>,
+        Json(body): Json<serde_json::Value>,
+    ) -> Response {
+        *captured.lock().unwrap() = Some(body);
+        mock_chat().await
+    }
+
+    #[tokio::test]
+    async fn a_provider_round_records_the_exact_serialized_context_length() {
+        let provider_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider_address = provider_listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(None));
+        let provider_captured = captured.clone();
+        let provider_task = tokio::spawn(async move {
+            let provider_app = Router::new()
+                .route("/v1/models", get(mock_models))
+                .route("/v1/chat/completions", post(capturing_chat))
+                .with_state(provider_captured);
+            let _ = axum::serve(provider_listener, provider_app).await;
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let providers = ProviderManager::open(directory.path().join("providers.toml"))
+            .await
+            .unwrap();
+        let connection = providers
+            .create(ConnectionInput {
+                name: "Mock provider".into(),
+                base_url: format!("http://{provider_address}/v1"),
+                models_url: None,
+                api_key_env: None,
+                api_key: None,
+                clear_credentials: false,
+                clear_models_url: false,
+                send_opencode_session: None,
+            })
+            .await
+            .unwrap();
+        let store = Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let conversation = store.create_conversation().await.unwrap();
+        let branch_id = conversation.selected_branch_id.clone();
+        let router = app(AppState::new("127.0.0.1:1", providers, store.clone()));
+        let response = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/conversations/{}/runs", conversation.id))
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "user_content": "Measure this prompt.",
+                            "model_connection_id": connection.id,
+                            "model_id": "fixture-model"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let started: eggui_core::RunRecord = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let completed = wait_for_run(&store, &started.id).await;
+        assert_eq!(completed.status, eggui_core::RunStatus::Completed);
+        let request = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the provider round was sent");
+        let sent_messages = request.get("messages").expect("provider messages");
+        let expected = serde_json::to_vec(sent_messages).unwrap().len() as i64;
+        assert!(expected > 0);
+        assert_eq!(
+            store
+                .branch_run_context_bytes(conversation.id, branch_id)
+                .await
+                .unwrap(),
+            Some(expected)
+        );
         provider_task.abort();
     }
 
@@ -43481,6 +44307,7 @@ Body text.
             attachments_listable: false,
             attachments_readable: false,
             coding_allowed: false,
+            image_generation_ready: false,
             workspace_present: false,
             bot_identity: false,
             scheduled: false,
@@ -47326,6 +48153,12 @@ Body text.
                 coding_proxy_url: None,
                 coding_turn_timeout_seconds: None,
                 coding_max_calls_per_run: None,
+                image_generation_enabled: None,
+                image_generation_connection_id: None,
+                image_generation_model: None,
+                tts_connection_id: None,
+                tts_model: None,
+                tts_voice: None,
             }),
         )
         .await;
@@ -47373,6 +48206,12 @@ Body text.
                 coding_proxy_url: None,
                 coding_turn_timeout_seconds: None,
                 coding_max_calls_per_run: None,
+                image_generation_enabled: None,
+                image_generation_connection_id: None,
+                image_generation_model: None,
+                tts_connection_id: None,
+                tts_model: None,
+                tts_voice: None,
             }),
         )
         .await;
@@ -47528,6 +48367,7 @@ Body text.
                 attachments_listable: false,
                 attachments_readable: false,
                 coding_allowed: true,
+                image_generation_ready: false,
                 workspace_present: false,
                 bot_identity: false,
                 scheduled: false,
@@ -47572,6 +48412,7 @@ Body text.
             attachments_listable: false,
             attachments_readable: false,
             coding_allowed: false,
+            image_generation_ready: false,
             workspace_present: false,
             bot_identity: false,
             scheduled: false,
@@ -49017,6 +49858,12 @@ Body text.
             coding_proxy_url: None,
             coding_turn_timeout_seconds: None,
             coding_max_calls_per_run: None,
+            image_generation_enabled: None,
+            image_generation_connection_id: None,
+            image_generation_model: None,
+            tts_connection_id: None,
+            tts_model: None,
+            tts_voice: None,
         };
         for (input, reason) in [
             (
@@ -54717,6 +55564,7 @@ Body text.
             attachments_listable: true,
             attachments_readable: true,
             coding_allowed: true,
+            image_generation_ready: true,
             workspace_present: true,
             bot_identity: true,
             scheduled: false,
@@ -59055,6 +59903,766 @@ most discoverable on one surface {largest_gap}",
                 .collect::<Vec<_>>(),
             vec![1, 2]
         );
+    }
+    fn tiny_wav_fixture() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&36u32.to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&8000u32.to_le_bytes());
+        bytes.extend_from_slice(&8000u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&8u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes
+    }
+
+    async fn media_provider_fixture() -> (
+        std::net::SocketAddr,
+        Arc<Mutex<Vec<serde_json::Value>>>,
+        Arc<Mutex<Vec<serde_json::Value>>>,
+    ) {
+        let image_requests = Arc::new(Mutex::new(Vec::new()));
+        let speech_requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded_images = image_requests.clone();
+        let recorded_speech = speech_requests.clone();
+        let router = Router::new()
+            .route(
+                "/v1/images/generations",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let recorded = recorded_images.clone();
+                    async move {
+                        let prompt = body
+                            .get("prompt")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        recorded.lock().unwrap().push(body);
+                        match prompt.as_str() {
+                            "fail" => (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(serde_json::json!({"error":"upstream"})),
+                            )
+                                .into_response(),
+                            "malformed" => Json(serde_json::json!({
+                                "data": [{"url": "https://example.invalid/image.png"}]
+                            }))
+                            .into_response(),
+                            "slow" => {
+                                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                                Json(serde_json::json!({
+                                    "data": [{
+                                        "b64_json": base64::engine::general_purpose::STANDARD.encode(sample_png())
+                                    }]
+                                }))
+                                .into_response()
+                            }
+                            _ => Json(serde_json::json!({
+                                "data": [{
+                                    "b64_json": base64::engine::general_purpose::STANDARD.encode(sample_png())
+                                }]
+                            }))
+                            .into_response(),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/audio/speech",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let recorded = recorded_speech.clone();
+                    async move {
+                        let input = body
+                            .get("input")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        recorded.lock().unwrap().push(body);
+                        match input.as_str() {
+                            "fail" => (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(serde_json::json!({"error":"upstream"})),
+                            )
+                                .into_response(),
+                            "invalid audio" => {
+                                let mut headers = HeaderMap::new();
+                                headers.insert(
+                                    header::CONTENT_TYPE,
+                                    HeaderValue::from_static("text/html"),
+                                );
+                                (headers, "<html>not audio</html>").into_response()
+                            }
+                            _ => {
+                                let mut headers = HeaderMap::new();
+                                headers.insert(
+                                    header::CONTENT_TYPE,
+                                    HeaderValue::from_static("application/octet-stream"),
+                                );
+                                (headers, tiny_wav_fixture()).into_response()
+                            }
+                        }
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (address, image_requests, speech_requests)
+    }
+
+    async fn media_connection(state: &AppState, address: std::net::SocketAddr) -> String {
+        state
+            .providers
+            .create(ConnectionInput {
+                name: "Media fixture".into(),
+                base_url: format!("http://{address}/v1"),
+                models_url: None,
+                api_key_env: None,
+                api_key: Some("media-secret".into()),
+                clear_credentials: false,
+                clear_models_url: false,
+                send_opencode_session: None,
+            })
+            .await
+            .unwrap()
+            .id
+    }
+
+    #[tokio::test]
+    async fn image_generation_requires_explicit_configuration_and_owner_chat() {
+        let (_directory, state) = test_state().await;
+        assert!(!image_generation_ready_for_run(&state).await);
+        let (address, _, _) = media_provider_fixture().await;
+        let connection_id = media_connection(&state, address).await;
+        state
+            .store
+            .set_image_generation_enabled(true)
+            .await
+            .unwrap();
+        state
+            .store
+            .set_image_generation_connection_id(&connection_id)
+            .await
+            .unwrap();
+        state
+            .store
+            .set_image_generation_model("image-generation-model")
+            .await
+            .unwrap();
+        assert!(image_generation_ready_for_run(&state).await);
+
+        let ready = ToolAvailability {
+            image_generation_ready: true,
+            ..Default::default()
+        };
+        let set = ToolSet::resolve(&ready, &ToolSettings::default());
+        assert!(set.contains("generate_image"));
+        let bot = ToolAvailability {
+            image_generation_ready: true,
+            bot_identity: true,
+            ..Default::default()
+        };
+        assert!(
+            !ToolSet::resolve(&bot, &ToolSettings::default()).contains("generate_image"),
+            "Phase 1 generate_image is owner-chat only"
+        );
+        assert!(
+            !ToolSet::resolve(&ToolAvailability::default(), &ToolSettings::default())
+                .contains("generate_image"),
+            "the tool must be unavailable until configured"
+        );
+        let definitions = tool_definition_candidates("generate_image");
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].function.name, "generate_image");
+        assert_eq!(
+            definitions[0].function.parameters["properties"]["prompt"]["maxLength"],
+            2000
+        );
+        assert_eq!(
+            definitions[0].function.parameters["properties"]["size"]["enum"],
+            serde_json::json!(["1024x1024", "1536x1024", "1024x1536"])
+        );
+
+        state
+            .store
+            .set_image_generation_enabled(false)
+            .await
+            .unwrap();
+        assert!(!image_generation_ready_for_run(&state).await);
+    }
+
+    #[tokio::test]
+    async fn generate_image_delivers_an_attachment_library_asset_and_message_part() {
+        let (_directory, state) = test_state().await;
+        let (address, image_requests, _) = media_provider_fixture().await;
+        let connection_id = media_connection(&state, address).await;
+        state
+            .store
+            .set_image_generation_enabled(true)
+            .await
+            .unwrap();
+        state
+            .store
+            .set_image_generation_connection_id(&connection_id)
+            .await
+            .unwrap();
+        state
+            .store
+            .set_image_generation_model("image-generation-model")
+            .await
+            .unwrap();
+        let run = m004_run(&state, vec![]).await;
+        let mut tools =
+            worker_tool_state(ResearchBudget::standard(Duration::from_secs(180)), false);
+        let call = ToolCallReady {
+            id: "call-generate-image".into(),
+            name: "generate_image".into(),
+            arguments: serde_json::json!({
+                "prompt": "  A lighthouse at dawn  ",
+                "size": "1536x1024"
+            })
+            .to_string(),
+        };
+        let (_cancel_tx, cancel) = tokio::sync::watch::channel(false);
+        let message = handle_generate_image(&state, &run, &call, &mut tools, &cancel).await;
+        assert_eq!(
+            tools.call_outcomes.get(&call.id),
+            Some(&ToolCallOutcome::Success)
+        );
+        let payload: serde_json::Value =
+            serde_json::from_str(message.content.as_str().unwrap()).unwrap();
+        assert_eq!(payload["tool"], "generate_image");
+        assert_eq!(payload["media_type"], "image/png");
+        assert_eq!(payload["name"], "generated-image.png");
+        assert_eq!(payload["title"], "A lighthouse at dawn");
+        assert_eq!(
+            payload["bytes"].as_u64().unwrap() as usize,
+            sample_png().len()
+        );
+        assert!(payload.get("base64").is_none());
+
+        let requests = image_requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["model"], "image-generation-model");
+        assert_eq!(requests[0]["prompt"], "A lighthouse at dawn");
+        assert_eq!(requests[0]["size"], "1536x1024");
+        assert_eq!(requests[0]["n"], 1);
+
+        let attachment_id = payload["attachment_id"].as_str().unwrap().to_owned();
+        let meta = state
+            .store
+            .attachment_meta(attachment_id.clone())
+            .await
+            .unwrap()
+            .expect("the generated image has an attachment row");
+        assert_eq!(meta.media_type, "image/png");
+        assert_eq!(meta.bytes, sample_png().len());
+        assert!(meta.kind.starts_with("image_"), "kind was {}", meta.kind);
+        let asset = state
+            .store
+            .library_asset_for_attachment(attachment_id.clone())
+            .await
+            .unwrap()
+            .expect("the generated image has a Library asset");
+        assert_eq!(asset.origin, "generated");
+        assert_eq!(state.document_parts.pending(&run.id), 1);
+
+        let sequence = next_event_sequence(&state, &run.id).await.unwrap();
+        append_run_event(
+            &state,
+            GenerationEvent {
+                version: eggui_core::GENERATION_EVENT_VERSION,
+                run_id: run.id.clone(),
+                sequence,
+                event: GenerationEventKind::Completed {
+                    finish_reason: Some("stop".into()),
+                    final_text: Some("Here is the image.".into()),
+                    research_paper: None,
+                    gaps: Vec::new(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.document_parts.pending(&run.id), 0);
+        let conversation = state
+            .store
+            .get_conversation(run.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let message = conversation
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "assistant")
+            .expect("the completed run stored an assistant message");
+        let parts: Vec<serde_json::Value> = serde_json::from_str(&message.content_json).unwrap();
+        assert!(parts.iter().any(|part| {
+            part["type"] == "attachment" && part["attachment_id"] == attachment_id
+        }));
+        let db = rusqlite::Connection::open(state.store.path()).unwrap();
+        let linked: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM message_attachments WHERE message_id=?1 AND attachment_id=?2",
+                rusqlite::params![message.id, attachment_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(linked, 1);
+    }
+
+    #[tokio::test]
+    async fn generate_image_rejects_invalid_arguments_and_provider_failures_cleanly() {
+        let (_directory, state) = test_state().await;
+        let (address, image_requests, _) = media_provider_fixture().await;
+        let connection_id = media_connection(&state, address).await;
+        state
+            .store
+            .set_image_generation_enabled(true)
+            .await
+            .unwrap();
+        state
+            .store
+            .set_image_generation_connection_id(&connection_id)
+            .await
+            .unwrap();
+        state
+            .store
+            .set_image_generation_model("image-generation-model")
+            .await
+            .unwrap();
+        let run = m004_run(&state, vec![]).await;
+        let mut tools =
+            worker_tool_state(ResearchBudget::standard(Duration::from_secs(180)), false);
+        let (_cancel_tx, cancel) = tokio::sync::watch::channel(false);
+        let call_with = |arguments: serde_json::Value| ToolCallReady {
+            id: "call-image".into(),
+            name: "generate_image".into(),
+            arguments: arguments.to_string(),
+        };
+        for arguments in [
+            serde_json::json!({"prompt": ""}),
+            serde_json::json!({"prompt": "x".repeat(2001)}),
+            serde_json::json!({"prompt": "ok", "size": "512x512"}),
+            serde_json::json!({"prompt": "ok", "style": "vivid"}),
+        ] {
+            let call = call_with(arguments);
+            let message = handle_generate_image(&state, &run, &call, &mut tools, &cancel).await;
+            let payload: serde_json::Value =
+                serde_json::from_str(message.content.as_str().unwrap()).unwrap();
+            assert_eq!(payload["error"], "image_generation_invalid_arguments");
+        }
+        assert!(
+            image_requests.lock().unwrap().is_empty(),
+            "invalid arguments never call the provider"
+        );
+
+        let call = call_with(serde_json::json!({"prompt": "fail"}));
+        let message = handle_generate_image(&state, &run, &call, &mut tools, &cancel).await;
+        let payload: serde_json::Value =
+            serde_json::from_str(message.content.as_str().unwrap()).unwrap();
+        assert_eq!(payload["error"], "image_generation_failed");
+        assert_eq!(state.document_parts.pending(&run.id), 0);
+        assert!(state.store.attachment_ids().await.unwrap().is_empty());
+
+        let call = call_with(serde_json::json!({"prompt": "malformed"}));
+        let message = handle_generate_image(&state, &run, &call, &mut tools, &cancel).await;
+        let payload: serde_json::Value =
+            serde_json::from_str(message.content.as_str().unwrap()).unwrap();
+        assert_eq!(payload["error"], "image_generation_invalid_response");
+        assert_eq!(state.document_parts.pending(&run.id), 0);
+        assert!(state.store.attachment_ids().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn generate_image_quota_refusal_leaves_no_attachment_library_asset_or_part() {
+        let (_directory, state) = test_state().await;
+        let (address, image_requests, _) = media_provider_fixture().await;
+        let connection_id = media_connection(&state, address).await;
+        state
+            .store
+            .set_image_generation_enabled(true)
+            .await
+            .unwrap();
+        state
+            .store
+            .set_image_generation_connection_id(&connection_id)
+            .await
+            .unwrap();
+        state
+            .store
+            .set_image_generation_model("image-generation-model")
+            .await
+            .unwrap();
+        let run = m004_run(&state, vec![]).await;
+        let mut tools =
+            worker_tool_state(ResearchBudget::standard(Duration::from_secs(180)), false);
+        let (_cancel_tx, cancel) = tokio::sync::watch::channel(false);
+        set_test_storage_quota(&state, 0).await;
+        let call = ToolCallReady {
+            id: "call-image-quota".into(),
+            name: "generate_image".into(),
+            arguments: serde_json::json!({"prompt": "a quota-refused lighthouse"}).to_string(),
+        };
+        let message = handle_generate_image(&state, &run, &call, &mut tools, &cancel).await;
+        let payload: serde_json::Value =
+            serde_json::from_str(message.content.as_str().unwrap()).unwrap();
+        assert_eq!(payload["error"], "quota_exceeded");
+        assert!(
+            payload["message"]
+                .as_str()
+                .unwrap()
+                .contains("storage_bytes")
+        );
+        assert_eq!(
+            image_requests.lock().unwrap().len(),
+            1,
+            "the provider is called before the storage reservation is checked"
+        );
+        assert_eq!(state.document_parts.pending(&run.id), 0);
+        assert!(state.store.attachment_ids().await.unwrap().is_empty());
+        let db = rusqlite::Connection::open(state.store.path()).unwrap();
+        let library_count: i64 = db
+            .query_row("SELECT COUNT(*) FROM library_assets", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(library_count, 0);
+        drop(db);
+
+        // The refused reservation is released: raising the quota lets the same
+        // call succeed without a stale lock or dangling rows.
+        state
+            .auth
+            .control
+            .set_account_quota(
+                "local",
+                eggui_control::provider_access::AccountQuota {
+                    storage_bytes: Some(64 * 1024 * 1024),
+                    ..Default::default()
+                },
+                None,
+                None,
+                now_ms(),
+            )
+            .await
+            .unwrap();
+        let retry = ToolCallReady {
+            id: "call-image-quota-retry".into(),
+            name: "generate_image".into(),
+            arguments: serde_json::json!({"prompt": "a quota-refused lighthouse"}).to_string(),
+        };
+        let message = handle_generate_image(&state, &run, &retry, &mut tools, &cancel).await;
+        let payload: serde_json::Value =
+            serde_json::from_str(message.content.as_str().unwrap()).unwrap();
+        assert!(payload.get("error").is_none(), "retry payload: {payload}");
+        assert_eq!(payload["media_type"], "image/png");
+        assert_eq!(state.store.attachment_ids().await.unwrap().len(), 1);
+        assert_eq!(state.document_parts.pending(&run.id), 1);
+    }
+
+    #[tokio::test]
+    async fn generate_image_cancellation_leaves_no_attachment_library_asset_or_part() {
+        let (_directory, state) = test_state().await;
+        let (address, image_requests, _) = media_provider_fixture().await;
+        let connection_id = media_connection(&state, address).await;
+        state
+            .store
+            .set_image_generation_enabled(true)
+            .await
+            .unwrap();
+        state
+            .store
+            .set_image_generation_connection_id(&connection_id)
+            .await
+            .unwrap();
+        state
+            .store
+            .set_image_generation_model("image-generation-model")
+            .await
+            .unwrap();
+        let run = m004_run(&state, vec![]).await;
+        let mut tools =
+            worker_tool_state(ResearchBudget::standard(Duration::from_secs(180)), false);
+
+        let (_pre_tx, pre_cancel) = tokio::sync::watch::channel(true);
+        let pre_call = ToolCallReady {
+            id: "call-image-pre-cancel".into(),
+            name: "generate_image".into(),
+            arguments: serde_json::json!({"prompt": "a cancelled lighthouse"}).to_string(),
+        };
+        let message = handle_generate_image(&state, &run, &pre_call, &mut tools, &pre_cancel).await;
+        let payload: serde_json::Value =
+            serde_json::from_str(message.content.as_str().unwrap()).unwrap();
+        assert_eq!(payload["error"], "image_generation_cancelled");
+        assert_eq!(
+            tools.call_outcomes.get(&pre_call.id),
+            Some(&ToolCallOutcome::Cancelled)
+        );
+        assert!(
+            image_requests.lock().unwrap().is_empty(),
+            "a pre-cancelled call never reaches the provider"
+        );
+        assert_eq!(state.document_parts.pending(&run.id), 0);
+        assert!(state.store.attachment_ids().await.unwrap().is_empty());
+
+        let (cancel_tx, cancel) = tokio::sync::watch::channel(false);
+        let slow_call = ToolCallReady {
+            id: "call-image-mid-cancel".into(),
+            name: "generate_image".into(),
+            arguments: serde_json::json!({"prompt": "slow"}).to_string(),
+        };
+        let cancel_when_requested = async {
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    if !image_requests.lock().unwrap().is_empty() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the slow image request reached the fixture provider");
+            cancel_tx.send(true).unwrap();
+        };
+        let (message, ()) = tokio::join!(
+            handle_generate_image(&state, &run, &slow_call, &mut tools, &cancel),
+            cancel_when_requested,
+        );
+        let payload: serde_json::Value =
+            serde_json::from_str(message.content.as_str().unwrap()).unwrap();
+        assert_eq!(payload["error"], "image_generation_cancelled");
+        assert_eq!(
+            tools.call_outcomes.get(&slow_call.id),
+            Some(&ToolCallOutcome::Cancelled)
+        );
+        assert_eq!(state.document_parts.pending(&run.id), 0);
+        assert!(state.store.attachment_ids().await.unwrap().is_empty());
+        let db = rusqlite::Connection::open(state.store.path()).unwrap();
+        let library_count: i64 = db
+            .query_row("SELECT COUNT(*) FROM library_assets", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(library_count, 0);
+    }
+
+    async fn tts_json_response(response: Response) -> (StatusCode, serde_json::Value) {
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn tts_speech_validates_input_configuration_and_returns_bounded_audio() {
+        let (_directory, state) = test_state().await;
+        let (address, _, speech_requests) = media_provider_fixture().await;
+        let request = |text: &str| TtsSpeechRequest {
+            text: text.to_owned(),
+        };
+        let (status, body) =
+            tts_json_response(tts_speech(state.clone(), Json(request("   "))).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "tts_text_empty");
+
+        let too_long = "a".repeat(4097);
+        let (status, body) =
+            tts_json_response(tts_speech(state.clone(), Json(request(&too_long))).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "tts_text_too_long");
+
+        let (status, body) =
+            tts_json_response(tts_speech(state.clone(), Json(request("hello"))).await).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "tts_not_configured");
+
+        let connection_id = media_connection(&state, address).await;
+        state
+            .store
+            .set_tts_connection_id(&connection_id)
+            .await
+            .unwrap();
+        state.store.set_tts_model("tts-model").await.unwrap();
+        let (status, body) =
+            tts_json_response(tts_speech(state.clone(), Json(request("hello"))).await).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "tts_voice_required");
+
+        state
+            .store
+            .set_tts_connection_id("missing-connection")
+            .await
+            .unwrap();
+        state.store.set_tts_voice("alloy").await.unwrap();
+        let (status, body) =
+            tts_json_response(tts_speech(state.clone(), Json(request("hello"))).await).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["code"], "tts_connection_not_found");
+
+        state
+            .store
+            .set_tts_connection_id(&connection_id)
+            .await
+            .unwrap();
+        let response = tts_speech(
+            state.clone(),
+            Json(request("Hello from the configured provider.")),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "audio/wav");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        let audio = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(audio.as_ref(), tiny_wav_fixture().as_slice());
+        let sent = speech_requests.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["model"], "tts-model");
+        assert_eq!(sent[0]["voice"], "alloy");
+        assert_eq!(sent[0]["input"], "Hello from the configured provider.");
+        assert_eq!(sent[0]["response_format"], "mp3");
+
+        let edge = "b".repeat(4096);
+        let response = tts_speech(state.clone(), Json(request(&edge))).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let sent = speech_requests.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1]["input"].as_str().unwrap().len(), 4096);
+
+        let (status, body) =
+            tts_json_response(tts_speech(state.clone(), Json(request("fail"))).await).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(body["code"], "tts_provider_error");
+        let (status, body) =
+            tts_json_response(tts_speech(state.clone(), Json(request("invalid audio"))).await)
+                .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(body["code"], "tts_invalid_audio");
+    }
+
+    #[tokio::test]
+    async fn tts_route_requires_a_session() {
+        let (_directory, mut state) = test_state().await;
+        // The crate's unit-test build leaves the gate off for route tests;
+        // this assertion is about the gate itself.
+        state.auth.enforce = true;
+        let response = app(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/tts/speech")
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"text":"hello"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn tts_client_disconnect_cancels_the_inflight_provider_request() {
+        let (entered_tx, mut entered_rx) = mpsc::unbounded_channel::<()>();
+        let (dropped_tx, mut dropped_rx) = mpsc::unbounded_channel::<oneshot::Receiver<()>>();
+        let provider_router = Router::new().route(
+            "/v1/audio/speech",
+            post(move || {
+                let entered = entered_tx.clone();
+                let dropped = dropped_tx.clone();
+                async move {
+                    let (drop_sender, drop_receiver) = oneshot::channel();
+                    let _guard = DropNotice(Some(drop_sender));
+                    let _ = entered.send(());
+                    let _ = dropped.send(drop_receiver);
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    let mut headers = HeaderMap::new();
+                    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("audio/wav"));
+                    (headers, tiny_wav_fixture()).into_response()
+                }
+            }),
+        );
+        let provider_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider_address = provider_listener.local_addr().unwrap();
+        let provider_server = tokio::spawn(async move {
+            let _ = axum::serve(provider_listener, provider_router).await;
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let providers = ProviderManager::open(directory.path().join("providers.toml"))
+            .await
+            .unwrap();
+        let store = Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let allowed_host = address.to_string();
+        let base = format!("http://{allowed_host}");
+        let state = AppState::new(allowed_host.clone(), providers, store);
+        let connection_id = media_connection(&state, provider_address).await;
+        state
+            .store
+            .set_tts_connection_id(&connection_id)
+            .await
+            .unwrap();
+        state.store.set_tts_model("tts-model").await.unwrap();
+        state.store.set_tts_voice("alloy").await.unwrap();
+        let runtime = RuntimeConfig::builder()
+            .bind(address)
+            .max_request_body_bytes(1 << 20)
+            .graceful_shutdown_timeout(Duration::from_millis(100))
+            .build()
+            .unwrap();
+        let server = Server::builder()
+            .runtime(runtime)
+            .from_listener(listener)
+            .build()
+            .unwrap();
+        let handle = server
+            .start_with_service(TowerToEggserve::new(AxumService(app(state))))
+            .await
+            .unwrap();
+
+        let client = reqwest::Client::new();
+        let dropped = {
+            let request = client
+                .post(format!("{base}/api/v1/tts/speech"))
+                .header(header::HOST, &allowed_host)
+                .header(header::ORIGIN, &base)
+                .json(&serde_json::json!({"text": "disconnect me"}))
+                .send();
+            tokio::pin!(request);
+            tokio::select! {
+                entered = entered_rx.recv() => {
+                    assert!(entered.is_some(), "the provider observed the speech request");
+                }
+                result = &mut request => {
+                    panic!("the speech request completed instead of waiting: {result:?}");
+                }
+            }
+            tokio::time::timeout(Duration::from_secs(2), dropped_rx.recv())
+                .await
+                .expect("the provider queued its drop notice")
+                .expect("the drop notice channel stayed open")
+        };
+        tokio::time::timeout(Duration::from_secs(3), dropped)
+            .await
+            .expect("the client disconnect reached the provider request")
+            .expect("the provider request dropped cleanly");
+
+        handle.shutdown();
+        handle.wait().await;
+        provider_server.abort();
     }
 }
 

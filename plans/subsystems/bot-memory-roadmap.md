@@ -1,6 +1,6 @@
 # Long-Running Bot Memory Roadmap
 
-Status: **closed**, 2026-11-24, schema 54.
+Status: **closed** for the M015–M027 line, 2026-11-24, schema 54; a 2026-12-24 follow-up adds Bots M032 and corrects Bots M030's acceptance scope (see below).
 [ADR-0031](../adrs/ADR-0031-long-running-bot-memory-and-bounded-harness-self-improvement.md)
 authorizes the M015–M021 line. All seven milestones are implemented and carry
 closure records; M015 closes outright and M016–M021 close with the exceptions
@@ -105,6 +105,12 @@ plan's own requirement was unsatisfiable as committed. `0054` (54) cascades a
 playbook's runs and proposals with the playbook: the `0051` foreign keys were
 `ON DELETE RESTRICT`, which made a bot with an admitted playbook impossible to
 delete. Both are recorded in the M020, M022 and M027 closure records.
+
+## 2026-12-24 follow-up: M030 acceptance correction and Bots M032
+
+**Bots M030 — Demonstration capture into playbook drafts** (closed; no schema). The original 2026-12-08 closure was conditional because fallback tool-call captures carry no per-step evidence. [Bots M032](../implementation/bots/032-autonomous-memory-correctness.md) B3 narrows acceptance item 1 to verified-work-item captures and keeps deterministic admission refusing fallback captures as `steps_unmapped` by design without weakening admission. The store p95 guard that was red at the milestone closure passes in the merged tree's serial full gate (store 457 passed, including `retrieval_p95_stays_within_host_noise_bound_at_five_thousand_memories`), and the aggregate browser suite remains green with Chat M021. See [M030 closure](../closure/bots/030-status.md).
+
+**Bots M032 — Autonomous memory correctness: folder fallback, portable retention, episode provenance, and dream outcomes** (corrective; closed; no schema migration or portable format-version bump). B1 resolves a NULL-folder persistent agent's bot-folder episode scope; B2 round-trips `retention_class` (`hot|warm|cold|archive`) with legacy missing values importing fail-closed as `archive` and older readers refusing the new-shape bundle through the checksum; B3 corrects M030's acceptance scope and admission tests; B4 adds stable `episode:<id>` provenance within the existing 2 KiB/five-line cap; B5 returns distinct dream skip/success/failure outcomes with bounded safe logging. It also records Memory M029's 5-result slice as withdrawn because current `memory_search` defaults to 8. See [the M032 plan](../implementation/bots/032-autonomous-memory-correctness.md) and [closure record](../closure/bots/032-status.md).
 
 ## Milestones
 

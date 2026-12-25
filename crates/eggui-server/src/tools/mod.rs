@@ -388,6 +388,7 @@ impl Requirement {
             Self::ResearchSubagent,
             Self::MemoryPolicy,
             Self::OwnerChat,
+            Self::ImageGenerationReady,
             Self::ScheduleCreation,
             Self::Notifications,
             Self::AttachmentsListable,

@@ -1,11 +1,6 @@
 # Bots M030 — Demonstration capture into playbook drafts: closure record
 
-Status: **conditionally closed**, 2026-12-08. No database migration and no export field. Item 1 is met
-for captures backed by verified work items, but not for the fallback tool-call steps: those steps have
-no per-step evidence and deterministic admission refuses them. Item 8 is met for M030's own gates — the
-milestone now has its own browser gate, `web/e2e/bots-m030.spec.ts` — and the aggregate browser suite is
-green with [Chat M021](../chat/021-status.md); the store performance gate is still failing for a reason
-that predates this milestone. Conditions are stated in the recommendation below.
+Status: **closed**, 2026-12-24 (acceptance scope corrected by [Bots M032](032-status.md) B3; originally recorded conditionally closed on 2026-12-08). No database migration and no export field. Item 1 is **met as narrowed**: captures backed by verified work items name their evidence; fallback tool-call steps carry no per-step evidence and deterministic admission refuses them as `steps_unmapped` by design, with admission unchanged. Item 8 is met — the milestone has its own browser gate, `web/e2e/bots-m030.spec.ts`, the aggregate browser suite is green with [Chat M021](../chat/021-status.md), and the store p95 guard now passes in the merged tree's serial full Rust gate (2,309 passed, 0 failed, 13 ignored; store 457 passed). See [Bots M032 closure](032-status.md).
 
 Plan: [030-demonstration-capture](../../implementation/bots/030-demonstration-capture.md).
 Source roadmap: [bots roadmap](../../subsystems/bots-roadmap.md), [bot memory roadmap](../../subsystems/bot-memory-roadmap.md).
@@ -60,6 +55,7 @@ Every row below was run in this session. The Rust and web gates ran on the miles
 | cargo clippy --workspace --all-targets -- -D warnings | pass |
 | cargo test -p eggui-server --bin eggui -- --test-threads=2 | 1288 passed, 0 failed, 10 ignored (511.50s, exit 0) on an otherwise quiet machine. An earlier run under heavy load failed only `memory_eval::long_horizon::long_horizon_standard`, a load-sensitive timing guard. |
 | cargo test -p eggui-store -- --test-threads=4 | 397 passed, 1 failed: tests::retrieval_p95_stays_within_host_noise_bound_at_five_thousand_memories (name also recorded at plans/closure/hosting/005-status.md:199). Re-run on a quiet machine: the same 397 passed, 1 failed, the same guard (205.76s, exit 101, target/store-rerun-quiet.log). Load-sensitive performance guard; the same test also failed at the pre-hosting baseline `aa21f0f` (376 passed, 1 failed; `target/prehost-store.log`) and at `bb163f4` (391 passed, 2 failed), so this predates M030. The suite is not green. |
+| cargo test --workspace --all-targets --locked -- --test-threads=1 (2026-12-24 merged-tree gate) | pass — 2,309 passed, 0 failed, 13 ignored; store 457 passed including `retrieval_p95_stays_within_host_noise_bound_at_five_thousand_memories` (log `/tmp/eggui-rust-final.log`, exit 0). |
 | npm --prefix web run check | 0 errors, 0 warnings |
 | npm --prefix web run test | 1199 passed across 129 files |
 | npm --prefix web run build | pass |
@@ -77,7 +73,7 @@ M030 “Save as draft” action. The same spec's M027 admission test writes 02-p
 
 ## Known limits and risks
 
-- Fallback tool-call steps carry no evidence and admission refuses them; item 1 is not met on that path.
+- Fallback tool-call steps carry no evidence and admission refuses them as `steps_unmapped` by design (Bots M032 B3); item 1 is met on the verified-work-item path and this refusal is intended, not an unmet M030 criterion.
 - The capture route's run_not_capturable checks are visible in code, but no focused in-flight/failed capture rejection test was found in the inspected tests.
 - Store validation does not prevent a manually submitted task-result ID from mapping multiple steps; capture-generated steps do use distinct run-linked task items.
 - Idempotency has a persisted marker and immediate transaction, but no unique capture-key constraint for independent stores/databases.
@@ -88,4 +84,4 @@ M030 “Save as draft” action. The same spec's M027 admission test writes 02-p
 
 ## Recommendation
 
-**conditionally closed.** The capture, its redaction, its no-model-call guarantee, its refusal of in-flight runs and its refusal to promote are enforced and tested, and the milestone now has its own browser gate. The closure stays conditional because acceptance item 1 is met only on the per-step-evidence path — fallback tool-call steps carry no evidence and deterministic admission refuses them — and because one shared gate is still red for a reason that predates this milestone: the store suite's load-sensitive p95 guard (397 passed, 1 failed), which failed the same way at the pre-hosting baseline `aa21f0f`. The aggregate browser suite is no longer a reason: it is green with [Chat M021](../chat/021-status.md) — 248 tests, 247 passed, 1 skipped, 0 failed — and the routing defect it exposed is corrected in the product rather than in the harness. Keep M030 in closing/active status in the roadmap/registry until the fallback is corrected or item 1's accepted behavior is re-worded.
+**closed** (2026-12-24 acceptance-scope correction). The capture, its redaction, its no-model-call guarantee, its refusal of in-flight runs and its refusal to promote are enforced and tested, and the milestone has its own browser gate. Acceptance item 1 was narrowed by [Bots M032](032-status.md) B3 to the verified-work-item path: fallback tool-call steps still carry no evidence and deterministic admission refuses them as `steps_unmapped` by design, without weakening admission. The store suite's load-sensitive p95 guard that failed at the original 2026-12-08 closure now passes in the merged tree's serial full Rust gate (2,309 passed, 0 failed, 13 ignored; store 457 passed), and the aggregate browser suite remains green with Chat M021. See [Bots M032 closure](032-status.md). The 2026-12-08 conditions are discharged; M030 is closed.

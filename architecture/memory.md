@@ -241,7 +241,9 @@ rendered as quoted single-line data.
   reserves. Snapshot bounds use indexed `LIMIT 1` and `COUNT(*)` queries and
   never materialize every row in a scope; dirty-scope reconciliation has one
   10,000-row budget across facts, episodes and summaries for a scope, and a
-  capped scope stays dirty and is reported as updating. When the map is
+  capped scope stays dirty and is reported as updating with the bounded
+  `reconcile_cap_exceeded` stale reason; a dirty scope awaiting reconciliation
+  reports `reconcile_pending`. When the map is
   omitted from a bot block, the ordinary memory block is re-rendered without
   the awareness reserve, matching the chat path.
 - **Drill-down.** `memory_search` accepts an optional query plus
@@ -1163,3 +1165,67 @@ to a valid previous profile for the same model key, or to the default, and
 records the `canary_unsettled` fallback. The fallback is read-only and the
 next successful settlement clears it. A decision is recorded once and is
 idempotent, and a model change or a disable still reverts immediately.
+
+## Chat memory hardening (Memory M030)
+
+The 2026-12-24 review left default retrieval at version 4 with embeddings off
+and retrieval v5 opt-in; M030 changes no schema, migration or ranking weights.
+
+- **Unified lexical base (C1).** `Store::memory_unified_search` evaluates the
+  effective fact/episode/summary lexical base once in a single statement using
+  materialized CTEs for the upper bound, exact total count and page. Existing
+  result ordering, cursors, totals, empty-page metadata and `since_ms` filters
+  are preserved. The opt-in latency fixture could not produce p95 measurements
+  because it fails before timing on a pre-existing harness probe
+  (`probe 1000 returned no rows`); no latency improvement is claimed.
+- **Awareness freshness (C2).** Dirty-scope reconciliation keeps the existing
+  10,000-row combined cap. When a scope hits the cap, its stored
+  `rebuilt_at_ms` is set to the bounded sentinel `-1` and
+  `MemoryAwareness.stale_reason` reports `reconcile_cap_exceeded`; a scope that
+  is merely dirty reports `reconcile_pending`. Exact counts, cursors and
+  byte/facet caps remain unchanged, and the rendered awareness map names the cap
+  in its state line.
+- **Safe failure classes (C3).** Chat memory reads record fixed reason classes
+  in the run's `MemorySnapshot.source`: `summary_unavailable` (conversation or
+  project summary read failed), `retrieval_unavailable` (retrieval read failed;
+  snapshot status `unavailable`), `awareness_unavailable` (only the awareness
+  map was omitted; chat continues) and `memory_unavailable` (block overhead or
+  snapshot write failed). Raw store errors, SQL, paths and memory text never
+  enter the snapshot or prompt; chat continues on every failure.
+- **Global-scope decision (C4).** Global chats intentionally receive no
+  awareness map; the existing project-folder gate is retained and locked by
+  scope tests covering global, project, inherited, paused, incognito and off
+  cases. This avoids widening global memory exposure without a separate policy
+  decision.
+- **Cursor contract (C5).** Tests cover `since_ms` windows, equal timestamps,
+  paging within a window and cursor refusal when the filter, subject or scope
+  changes; no cursor contract change was required.
+
+## Autonomous memory correctness (Bots M032)
+
+- **Episode folder fallback (B1).** The agent-scoped fallback now joins the
+  bot's folder through the bot relationship rather than matching the bot row id,
+  so a persistent agent with no folder of its own inherits its bot's folder
+  episodes without exposing sibling or other-bot folders.
+- **Portable retention class (B2).** `PortableMemoryEpisode` carries
+  `retention_class` through export and import. A legacy bundle without the field
+  imports fail-closed as `archive`, which is not model-searchable. The bundle
+  format version is unchanged; an older reader that drops the unknown field
+  recomputes a different checksum and refuses the new-shape bundle before
+  writing anything.
+- **Demonstration capture acceptance (B3).** Bots M030's acceptance item 1 is
+  narrowed to the verified-work-item path: fallback tool-call steps carry no
+  per-step evidence and deterministic admission refuses them as
+  `steps_unmapped`. Evidence checks and admission are unchanged.
+- **Episode provenance (B4).** The recent-episode tail renders a compact
+  `episode:<id>` reference, end timestamp and source alongside the sanitized
+  title and summary under the same 2 KiB / five-line section cap, with
+  reference-data framing (not instructions). The section inspector detail lists
+  exactly the episode references whose complete lines survived truncation and
+  keeps the truncation marker.
+- **Dream consolidation outcomes (B5).** Completed-dream consolidation returns
+  distinct `Skipped(reason)`, `Consolidated(ConsolidationOutcome)` and
+  `Failed(class)` outcomes with bounded safe reason/failure classes (for
+  example `memory_paused`, `conversation_incognito`, `folder_memory_off`,
+  `consolidation_failed`), logged at the appropriate level. Scheduling, wake
+  behavior and model calls are unchanged.

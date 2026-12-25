@@ -3180,6 +3180,24 @@
           "format": "double",
           "type": "number"
         },
+        "image_generation_connection_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "image_generation_enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "image_generation_model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "memory_auto_capture": {
           "type": "boolean"
         },
@@ -3214,6 +3232,24 @@
           ]
         },
         "timezone": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tts_connection_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tts_model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tts_voice": {
           "type": [
             "string",
             "null"

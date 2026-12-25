@@ -1,5 +1,6 @@
 export type ThemeName = 'light' | 'dark' | 'tidal' | 'plum' | 'ember' | 'pine'
-  | 'azure' | 'scarlet' | 'magenta' | 'lime';
+  | 'azure' | 'scarlet' | 'magenta' | 'lime'
+  | 'paper' | 'mint' | 'blush' | 'slate';
 
 export type ThemeDefinition = {
   value: ThemeName;
@@ -17,7 +18,11 @@ export const themes: ThemeDefinition[] = [
   { value: 'azure', label: 'Azure Ink', description: 'Azure · periwinkle' },
   { value: 'scarlet', label: 'Scarlet Ink', description: 'Scarlet · copper' },
   { value: 'magenta', label: 'Magenta Ink', description: 'Magenta · sky' },
-  { value: 'lime', label: 'Lime Ink', description: 'Lime · gold' }
+  { value: 'lime', label: 'Lime Ink', description: 'Lime · gold' },
+  { value: 'paper', label: 'Paper', description: 'Warm cream · brass' },
+  { value: 'mint', label: 'Mint', description: 'Airy mint · sage' },
+  { value: 'blush', label: 'Blush', description: 'Soft rose · berry' },
+  { value: 'slate', label: 'Slate', description: 'Cool slate · steel' }
 ];
 
 export const defaultTheme: ThemeName = 'dark';
@@ -32,7 +37,11 @@ const themeColors: Record<ThemeName, string> = {
   azure: '#060a12',
   scarlet: '#140705',
   magenta: '#160719',
-  lime: '#0b1104'
+  lime: '#0b1104',
+  paper: '#f4ecdc',
+  mint: '#e9f5ef',
+  blush: '#f9e9ed',
+  slate: '#0d141c'
 };
 
 function isTheme(value: string | null): value is ThemeName {
@@ -45,7 +54,11 @@ function isTheme(value: string | null): value is ThemeName {
     || value === 'azure'
     || value === 'scarlet'
     || value === 'magenta'
-    || value === 'lime';
+    || value === 'lime'
+    || value === 'paper'
+    || value === 'mint'
+    || value === 'blush'
+    || value === 'slate';
 }
 
 function prefersDark(): boolean {

@@ -409,7 +409,7 @@ impl Store {
                 .query_row(
                     "SELECT a.id,COALESCE(a.folder_id,bf.id)
                      FROM agents a LEFT JOIN bots b ON b.id=a.bot_id
-                     LEFT JOIN folders bf ON bf.id=b.id
+                     LEFT JOIN folders bf ON bf.bot_id=b.id
                      WHERE a.conversation_id=?1 AND a.lifetime='persistent'
                        AND a.state='active' AND a.superseded_by IS NULL
                      ORDER BY a.created_at_ms,a.id LIMIT 1",
@@ -1183,6 +1183,9 @@ pub struct MemoryAwareness {
     pub quarantined_items: i64,
     pub changes_since_cursor: Option<i64>,
     pub stale: bool,
+    /// Bounded reason class for a stale awareness map. `None` when current.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_reason: Option<String>,
     pub upper_bounds: Vec<MemoryAwarenessUpperBound>,
 }
 
@@ -1712,20 +1715,40 @@ fn compute_memory_awareness(
     let mut cold_items = 0_i64;
     let mut quarantined_items = 0_i64;
     let mut stale = false;
+    let mut stale_reason: Option<String> = None;
     let mut topics = Vec::new();
     let mut entities = Vec::new();
     let mut upper_bounds = Vec::new();
     let mut changes = 0_i64;
     let mut any_cursor = false;
     for (scope_key, _) in &scopes {
-        let state: Option<(i64,)> = connection
+        let state: Option<(i64, Option<i64>)> = connection
             .query_row(
-                "SELECT facets_dirty FROM memory_awareness_state WHERE scope_key=?1",
+                "SELECT facets_dirty,rebuilt_at_ms FROM memory_awareness_state WHERE scope_key=?1",
                 [scope_key],
-                |row| Ok((row.get(0)?,)),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        stale |= state.map(|row| row.0 != 0).unwrap_or(true);
+        // A negative `rebuilt_at_ms` is the bounded "reconciliation cap
+        // reached" marker; a complete rebuild replaces it with a timestamp.
+        let scope_stale_reason = match state {
+            Some((dirty, rebuilt_at_ms)) => {
+                if rebuilt_at_ms.is_some_and(|value| value < 0) {
+                    Some("reconcile_cap_exceeded")
+                } else if dirty != 0 {
+                    Some("reconcile_pending")
+                } else {
+                    None
+                }
+            }
+            None => Some("reconcile_pending"),
+        };
+        if let Some(reason) = scope_stale_reason {
+            stale = true;
+            if stale_reason.as_deref() != Some("reconcile_cap_exceeded") {
+                stale_reason = Some(reason.into());
+            }
+        }
         for artifact in ["fact", "episode", "summary"] {
             let statuses: &[&str] = if artifact == "fact" {
                 &["active", "superseded", "quarantined"]
@@ -1806,6 +1829,7 @@ fn compute_memory_awareness(
         quarantined_items,
         changes_since_cursor: if any_cursor { Some(changes) } else { None },
         stale,
+        stale_reason,
         upper_bounds,
     }))
 }
@@ -2029,8 +2053,10 @@ fn reconcile_awareness_scope(
         }
     }
     if overflow {
+        // Negative `rebuilt_at_ms` is a bounded overflow marker; the next
+        // complete rebuild replaces it with the rebuild timestamp.
         connection.execute(
-            "UPDATE memory_awareness_state SET facets_dirty=1,updated_at_ms=?2 WHERE scope_key=?1",
+            "UPDATE memory_awareness_state SET facets_dirty=1,rebuilt_at_ms=-1,updated_at_ms=?2 WHERE scope_key=?1",
             params![scope_key, now_ms()],
         )?;
         return Ok(false);
@@ -2258,34 +2284,188 @@ impl Store {
             let fts_owned=fts.as_deref();
             let base=unified_base_sql(fts_owned);
             let scope_hash=memory_scope_hash(&policy,folder)?;
-            let decoded=if let Some(cursor)=filter.cursor.as_deref(){
-                if cursor.len()>512 { return Err(StoreError("Invalid memory search cursor.".into())); }
-                let bytes=decode_base64url(cursor).ok_or_else(||StoreError("Invalid memory search cursor.".into()))?;
-                let token:UnifiedCursor=serde_json::from_slice(&bytes).map_err(|_|StoreError("Invalid memory search cursor.".into()))?;
-                if token.filter_hash!=filter_hash || token.scope_hash!=scope_hash { return Err(StoreError("Invalid memory search cursor.".into())); }
+            let decoded = if let Some(cursor) = filter.cursor.as_deref() {
+                if cursor.len() > 512 {
+                    return Err(StoreError("Invalid memory search cursor.".into()));
+                }
+                let bytes = decode_base64url(cursor)
+                    .ok_or_else(|| StoreError("Invalid memory search cursor.".into()))?;
+                let token: UnifiedCursor = serde_json::from_slice(&bytes)
+                    .map_err(|_| StoreError("Invalid memory search cursor.".into()))?;
+                if token.filter_hash != filter_hash || token.scope_hash != scope_hash {
+                    return Err(StoreError("Invalid memory search cursor.".into()));
+                }
                 Some(token)
-            }else{None};
-            let upper=if let Some(cursor)=decoded.as_ref(){cursor.upper_at_ms}else{
-                connection.query_row(&format!("SELECT COALESCE(MAX(updated_at_ms),0) FROM ({base})"),params![fts_owned,folder,i64::from(allow_global),agent,filter.object_type.as_deref(),filter.status.as_deref(),filter.kind.as_deref(),filter.since_ms],|row|row.get(0))?
+            } else {
+                None
             };
-            let total:i64=connection.query_row(&format!("SELECT count(*) FROM ({base}) WHERE updated_at_ms<=?9"),params![fts_owned,folder,i64::from(allow_global),agent,filter.object_type.as_deref(),filter.status.as_deref(),filter.kind.as_deref(),filter.since_ms,upper],|row|row.get(0))?;
-            let (last_at,last_type,last_id)=decoded.as_ref().map(|value|(Some(value.last_at_ms),Some(value.last_type.as_str()),Some(value.last_id.as_str()))).unwrap_or((None,None,None));
-            let sql=format!("SELECT object_type,object_id,title,body,status,kind,updated_at_ms,source_label,cold_at_ms FROM ({base}) WHERE updated_at_ms<=?9 AND (?10 IS NULL OR updated_at_ms<?11 OR (updated_at_ms=?11 AND (object_type>?12 OR (object_type=?12 AND object_id>?13)))) ORDER BY updated_at_ms DESC,object_type,object_id LIMIT ?14");
-            let mut statement=connection.prepare(&sql)?;
-            let rows=statement.query_map(params![fts_owned,folder,i64::from(allow_global),agent,filter.object_type.as_deref(),filter.status.as_deref(),filter.kind.as_deref(),filter.since_ms,upper,last_at,last_at,last_type,last_id,(filter.limit+1) as i64],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,String>(4)?,row.get::<_,Option<String>>(5)?,row.get::<_,i64>(6)?,row.get::<_,Option<String>>(7)?,row.get::<_,Option<i64>>(8)?)))?.collect::<Result<Vec<_>,_>>()?;
-            let has_more=rows.len()>filter.limit;
-            let mut items=rows.into_iter().take(filter.limit).map(|(kind,id,title,body,status,item_kind,updated_at_ms,source_label,cold_at_ms)|MemoryUnifiedItem{
-                id:format!("{}:{}",match kind.as_str(){"fact"=>"mem","episode"=>"episode",_=>"summary"},id),object_type:kind,title:byte_bounded_single_line(&title,200),snippet:byte_bounded_single_line(&body,512),status:Some(status),kind:item_kind,updated_at_ms,source_label:source_label.map(|value|byte_bounded_single_line(&value,300)),cold:cold_at_ms.is_some(),cold_at_ms,
-            }).collect::<Vec<_>>();
-            let next_cursor=if has_more {
-                let last=items.last().ok_or_else(||StoreError("Cannot encode empty memory page.".into()))?;
-                let (_,last_id)=last.id.split_once(':').unwrap_or(("",last.id.as_str()));
-                let token=UnifiedCursor{filter_hash,scope_hash,upper_at_ms:upper,last_at_ms:last.updated_at_ms,last_type:last.object_type.clone(),last_id:last_id.to_owned()};
-                let encoded=encode_base64url(&serde_json::to_vec(&token).map_err(|_|StoreError("Cannot encode memory cursor.".into()))?);
-                if encoded.len()>512 { return Err(StoreError("Memory search cursor exceeds 512 bytes.".into())); }
+            let (last_at, last_type, last_id) = decoded
+                .as_ref()
+                .map(|value| {
+                    (
+                        Some(value.last_at_ms),
+                        Some(value.last_type.as_str()),
+                        Some(value.last_id.as_str()),
+                    )
+                })
+                .unwrap_or((None, None, None));
+            let cursor_upper = decoded.as_ref().map(|cursor| cursor.upper_at_ms);
+            // One prepared statement evaluates the shared lexical base once.
+            // `base` is materialized so the FTS/union work feeds the upper
+            // bound, exact total and page from one read snapshot; the LEFT JOIN
+            // keeps the metadata row when the page is empty.
+            let sql = format!(
+                "WITH base AS MATERIALIZED ({base}),
+                 meta AS MATERIALIZED (SELECT COALESCE(MAX(updated_at_ms),0) AS upper FROM base),
+                 bounded AS MATERIALIZED (SELECT b.* FROM base b, meta WHERE b.updated_at_ms<=CASE WHEN ?9 IS NULL THEN meta.upper ELSE ?9 END),
+                 page AS MATERIALIZED (SELECT object_type,object_id,title,body,status,kind,updated_at_ms,source_label,cold_at_ms FROM bounded WHERE (?10 IS NULL OR updated_at_ms<?11 OR (updated_at_ms=?11 AND (object_type>?12 OR (object_type=?12 AND object_id>?13)))) ORDER BY updated_at_ms DESC,object_type,object_id LIMIT ?14)
+                 SELECT meta.upper,(SELECT COUNT(*) FROM bounded) AS total,p.object_type,p.object_id,p.title,p.body,p.status,p.kind,p.updated_at_ms,p.source_label,p.cold_at_ms
+                 FROM meta LEFT JOIN page p ON 1=1
+                 ORDER BY p.updated_at_ms DESC,p.object_type,p.object_id"
+            );
+            let mut statement = connection.prepare(&sql)?;
+            let rows = statement.query_map(
+                params![
+                    fts_owned,
+                    folder,
+                    i64::from(allow_global),
+                    agent,
+                    filter.object_type.as_deref(),
+                    filter.status.as_deref(),
+                    filter.kind.as_deref(),
+                    filter.since_ms,
+                    cursor_upper,
+                    last_at,
+                    last_at,
+                    last_type,
+                    last_id,
+                    (filter.limit + 1) as i64
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, Option<i64>>(8)?,
+                        row.get::<_, Option<String>>(9)?,
+                        row.get::<_, Option<i64>>(10)?,
+                    ))
+                },
+            )?;
+            let mut upper = 0_i64;
+            let mut total = 0_i64;
+            let mut page_rows = Vec::new();
+            for row in rows {
+                let (
+                    row_upper,
+                    row_total,
+                    object_type,
+                    object_id,
+                    title,
+                    body,
+                    status,
+                    item_kind,
+                    updated_at_ms,
+                    source_label,
+                    cold_at_ms,
+                ) = row?;
+                upper = row_upper;
+                total = row_total;
+                if let (
+                    Some(object_type),
+                    Some(object_id),
+                    Some(title),
+                    Some(body),
+                    Some(status),
+                    Some(updated_at_ms),
+                ) = (object_type, object_id, title, body, status, updated_at_ms)
+                {
+                    page_rows.push((
+                        object_type,
+                        object_id,
+                        title,
+                        body,
+                        status,
+                        item_kind,
+                        updated_at_ms,
+                        source_label,
+                        cold_at_ms,
+                    ));
+                }
+            }
+            let has_more = page_rows.len() > filter.limit;
+            let items = page_rows
+                .into_iter()
+                .take(filter.limit)
+                .map(
+                    |(
+                        kind,
+                        id,
+                        title,
+                        body,
+                        status,
+                        item_kind,
+                        updated_at_ms,
+                        source_label,
+                        cold_at_ms,
+                    )| MemoryUnifiedItem {
+                        id: format!(
+                            "{}:{}",
+                            match kind.as_str() {
+                                "fact" => "mem",
+                                "episode" => "episode",
+                                _ => "summary",
+                            },
+                            id
+                        ),
+                        object_type: kind,
+                        title: byte_bounded_single_line(&title, 200),
+                        snippet: byte_bounded_single_line(&body, 512),
+                        status: Some(status),
+                        kind: item_kind,
+                        updated_at_ms,
+                        source_label: source_label
+                            .map(|value| byte_bounded_single_line(&value, 300)),
+                        cold: cold_at_ms.is_some(),
+                        cold_at_ms,
+                    },
+                )
+                .collect::<Vec<_>>();
+            let next_cursor = if has_more {
+                let last = items
+                    .last()
+                    .ok_or_else(|| StoreError("Cannot encode empty memory page.".into()))?;
+                let (_, last_id) = last.id.split_once(':').unwrap_or(("", last.id.as_str()));
+                let token = UnifiedCursor {
+                    filter_hash,
+                    scope_hash,
+                    upper_at_ms: upper,
+                    last_at_ms: last.updated_at_ms,
+                    last_type: last.object_type.clone(),
+                    last_id: last_id.to_owned(),
+                };
+                let encoded = encode_base64url(
+                    &serde_json::to_vec(&token)
+                        .map_err(|_| StoreError("Cannot encode memory cursor.".into()))?,
+                );
+                if encoded.len() > 512 {
+                    return Err(StoreError("Memory search cursor exceeds 512 bytes.".into()));
+                }
                 Some(encoded)
-            }else{None};
-            Ok(MemoryUnifiedPage{items:std::mem::take(&mut items),total,next_cursor,snapshot_upper_bound_ms:upper})
+            } else {
+                None
+            };
+            Ok(MemoryUnifiedPage {
+                items,
+                total,
+                next_cursor,
+                snapshot_upper_bound_ms: upper,
+            })
         }).await
     }
 
@@ -2849,6 +3029,112 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "a parent reads none of the bot folder"
+        );
+    }
+
+    #[tokio::test]
+    async fn persistent_agent_without_its_own_folder_inherits_its_bots_folder_only() {
+        let (_directory, store, root, _lead, _ephemeral) = agents().await;
+        let bot = store
+            .get_bot(root.bot_id.clone().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let other_bot = bot_scope(&store, "Other folder fallback").await.0;
+        // The root agent is the one persistent agent attached to this bot. Give
+        // it a conversation of its own (not the bot's main conversation) and no
+        // folder, so the scope resolves only through the bot-folder fallback.
+        let agent_conversation = store.create_conversation().await.unwrap();
+        store
+            .call({
+                let agent_id = root.id.clone();
+                let conversation_id = agent_conversation.id.clone();
+                move |connection| {
+                    connection.execute(
+                        "UPDATE agents SET folder_id=NULL, conversation_id=?2 WHERE id=?1",
+                        params![agent_id, conversation_id],
+                    )?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        let scope = store
+            .episode_scope_for_conversation(agent_conversation.id.clone())
+            .await
+            .unwrap()
+            .expect("a persistent agent attached to a bot has a scope");
+        assert_eq!(scope.agent_id, root.id);
+        assert_eq!(
+            scope.folder_id, bot.folder_id,
+            "the fallback resolves the attached bot's folder, not the bot row id"
+        );
+        assert_ne!(scope.folder_id, other_bot.folder_id);
+
+        insert_episode(
+            &store,
+            &scope.agent_id,
+            &scope.folder_id,
+            "episode:fallback",
+            "Harbour fallback",
+            "The fallback finds this episode.",
+            "warm",
+            5_000,
+        )
+        .await;
+        let hits = store
+            .search_episodes(scope.clone(), "harbour fallback".into(), 8)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].episode.id, "episode:fallback");
+
+        let other = store
+            .episode_scope_for_conversation(other_bot.conversation_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(other.folder_id, scope.folder_id);
+        assert!(
+            store
+                .search_episodes(other, "harbour fallback".into(), 8)
+                .await
+                .unwrap()
+                .is_empty(),
+            "another bot's folder cannot see the fallback episode"
+        );
+
+        let mismatched = store
+            .create_folder("Mismatched folder".into())
+            .await
+            .unwrap();
+        store
+            .call({
+                let agent_id = root.id.clone();
+                let folder_id = mismatched.id.clone();
+                move |connection| {
+                    connection.execute(
+                        "UPDATE agents SET folder_id=?2 WHERE id=?1",
+                        params![agent_id, folder_id],
+                    )?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        let mismatched_scope = store
+            .episode_scope_for_conversation(agent_conversation.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mismatched_scope.folder_id, mismatched.id);
+        assert!(
+            store
+                .search_episodes(mismatched_scope, "harbour fallback".into(), 8)
+                .await
+                .unwrap()
+                .is_empty(),
+            "an explicit mismatched folder never widens into the bot folder"
         );
     }
 

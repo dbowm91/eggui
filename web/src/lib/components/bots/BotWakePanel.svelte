@@ -305,6 +305,11 @@
   }
 
   .bot-wake-cap .field {
+    width: min(100%, 140px);
+    max-width: 140px;
+  }
+
+  .bot-wake-cap .field .input {
     max-width: 140px;
   }
 

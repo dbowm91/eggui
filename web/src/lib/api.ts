@@ -1249,6 +1249,24 @@ export async function setMcpConsent(conversationId: string, allowed: boolean): P
   });
 }
 export async function updateAppSettings(input: Partial<AppSettings>): Promise<AppSettings> { return request('/api/v1/settings', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) }); }
+/**
+ * Request transient read-aloud audio for the given text. The server sends the
+ * text only to the configured provider and returns audio bytes or a typed JSON
+ * error carrying a safe message.
+ */
+export async function synthesizeSpeech(text: string, signal?: AbortSignal): Promise<Blob> {
+  const response = await fetch('/api/v1/tts/speech', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { Accept: 'audio/*, application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text }),
+    signal
+  });
+  if (!response.ok) {
+    throw await apiErrorFromResponse(response, `Read-aloud could not be prepared (${response.status}).`);
+  }
+  return response.blob();
+}
 /** Deletes the dedicated browser profile. Refused while a run holds it. */
 export async function resetBrowserProfile(): Promise<{ reset: boolean }> { return request('/api/v1/browser/profile/reset', { method: 'POST' }); }
 export async function codingRuntime(): Promise<CodingRuntimeStatus> { return request('/api/v1/coding/runtime'); }

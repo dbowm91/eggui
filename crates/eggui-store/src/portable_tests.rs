@@ -2,6 +2,7 @@ use super::*;
 use tempfile::tempdir;
 
 struct Fixture {
+    store: Store,
     bundle: ExportBundle,
     bot_id: String,
     root_id: String,
@@ -99,6 +100,7 @@ async fn fixture() -> Fixture {
         .unwrap();
     let bundle = store.export_bundle().await.unwrap();
     Fixture {
+        store,
         bundle,
         bot_id,
         root_id,
@@ -2476,4 +2478,180 @@ async fn schema_64_fixture_migrates_to_the_current_schema_without_foreign_key_vi
     assert!(page_id);
     assert!(source_run_id);
     assert_eq!(violations, 0);
+}
+
+#[tokio::test]
+async fn portable_round_trip_preserves_episode_retention_classes_and_archive_stays_unsearchable() {
+    let fixture = fixture().await;
+    fixture.store.clone().call({
+        move |c| {
+            c.execute(
+                "UPDATE memory_episodes SET title='Hot episode', summary='A durable episode hot', retention_class='hot'",
+                [],
+            )?;
+            let (agent_id, folder_id): (String, String) = c.query_row(
+                "SELECT agent_id, folder_id FROM memory_episodes WHERE title='Hot episode'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            for (class, title) in [
+                ("warm", "Warm episode"),
+                ("cold", "Cold episode"),
+                ("archive", "Archive episode"),
+            ] {
+                c.execute(
+                    "INSERT INTO memory_episodes(id,agent_id,scope,folder_id,title,summary,source,started_at_ms,ended_at_ms,created_at_ms,retention_class) VALUES(?1,?2,'project',?3,?4,'A durable episode','task',1800000000000,1800000000000,1800000000000,?5)",
+                    params![Uuid::new_v4().to_string(), agent_id, folder_id, title, class],
+                )?;
+            }
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+    let bundle = fixture.store.export_bundle().await.unwrap();
+    let mut exported = bundle
+        .data
+        .episodes
+        .iter()
+        .map(|episode| {
+            episode
+                .retention_class
+                .clone()
+                .expect("export carries the class")
+        })
+        .collect::<Vec<_>>();
+    exported.sort();
+    assert_eq!(exported, vec!["archive", "cold", "hot", "warm"]);
+
+    let directory = tempdir().unwrap();
+    let target = Store::open(directory.path().join("retention-target.sqlite"))
+        .await
+        .unwrap();
+    target
+        .import_bundle(bundle, ImportMode::Merge, false)
+        .await
+        .unwrap();
+    let imported: Vec<String> = target
+        .call(|c| {
+            let mut statement =
+                c.prepare("SELECT retention_class FROM memory_episodes ORDER BY retention_class")?;
+            let rows = statement
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+        .unwrap();
+    assert_eq!(imported, vec!["archive", "cold", "hot", "warm"]);
+
+    let scope = target
+        .call(|c| {
+            let (agent_id, folder_id): (String, String) = c.query_row(
+                "SELECT agent_id, folder_id FROM memory_episodes WHERE title='Hot episode'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            Ok(EpisodeScope {
+                folder_id,
+                agent_id,
+            })
+        })
+        .await
+        .unwrap();
+    let hits = target
+        .search_episodes(scope, "episode".into(), 20)
+        .await
+        .unwrap();
+    let titles = hits
+        .iter()
+        .map(|hit| hit.episode.title.as_str())
+        .collect::<Vec<_>>();
+    assert!(titles.contains(&"Hot episode"));
+    assert!(titles.contains(&"Warm episode"));
+    assert!(titles.contains(&"Cold episode"));
+    assert!(
+        !titles.contains(&"Archive episode"),
+        "archive episodes stay out of model retrieval"
+    );
+}
+
+#[tokio::test]
+async fn legacy_bundle_without_episode_retention_imports_fail_closed_as_archive() {
+    let fixture = fixture().await;
+    let mut legacy = fixture.bundle.clone();
+    assert_eq!(legacy.data.episodes.len(), 1);
+    for episode in &mut legacy.data.episodes {
+        episode.retention_class = None;
+    }
+    legacy.sha256 = checksum(&legacy.data).unwrap();
+    let json = serde_json::to_vec(&legacy).unwrap();
+    assert!(
+        !String::from_utf8(json.clone())
+            .unwrap()
+            .contains("retention_class"),
+        "a legacy bundle has no retention_class field on the wire"
+    );
+    let decoded: ExportBundle = serde_json::from_slice(&json).unwrap();
+    assert!(
+        decoded
+            .data
+            .episodes
+            .iter()
+            .all(|episode| episode.retention_class.is_none())
+    );
+    let directory = tempdir().unwrap();
+    let target = Store::open(directory.path().join("legacy-target.sqlite"))
+        .await
+        .unwrap();
+    target
+        .import_bundle(decoded, ImportMode::Merge, false)
+        .await
+        .unwrap();
+    let class: String = target
+        .call(|c| {
+            Ok(
+                c.query_row("SELECT retention_class FROM memory_episodes", [], |row| {
+                    row.get(0)
+                })?,
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(class, "archive");
+}
+
+#[tokio::test]
+async fn a_new_shape_bundle_is_refused_by_an_old_reader_checksum() {
+    let fixture = fixture().await;
+    let mut bundle = fixture.bundle.clone();
+    bundle.data.episodes[0].retention_class = Some("cold".into());
+    bundle.sha256 = checksum(&bundle.data).unwrap();
+
+    // An old reader's typed struct has no retention_class field, so it drops
+    // the unknown field on deserialization and re-serializes the old shape.
+    let mut value = serde_json::to_value(&bundle).unwrap();
+    for episode in value["data"]["episodes"].as_array_mut().unwrap() {
+        episode.as_object_mut().unwrap().remove("retention_class");
+    }
+    let old_reader_bundle: ExportBundle = serde_json::from_value(value).unwrap();
+    assert!(old_reader_bundle.data.episodes[0].retention_class.is_none());
+    let old_reader_checksum = checksum(&old_reader_bundle.data).unwrap();
+    assert_ne!(old_reader_checksum, bundle.sha256);
+
+    let mut refused = old_reader_bundle;
+    refused.sha256 = bundle.sha256.clone();
+    let directory = tempdir().unwrap();
+    let target = Store::open(directory.path().join("old-reader.sqlite"))
+        .await
+        .unwrap();
+    let error = target
+        .import_bundle(refused, ImportMode::Merge, false)
+        .await
+        .unwrap_err();
+    assert!(
+        error.0.contains("checksum"),
+        "old reader refuses the new shape: {}",
+        error.0
+    );
 }

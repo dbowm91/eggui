@@ -137,9 +137,15 @@ test('Space M016 folds the phone bar into one row', async ({ page, request }) =>
   });
   expect(overflow, 'the bar does not overflow the phone').toBeLessThanOrEqual(0);
 
-  // The document starts near the top of the screen.
+  // The document starts after the two-row editor head, near the top of the
+  // screen.
+  const head = await page.locator('.space-editor-head').boundingBox();
+  expect(head, 'the editor head is laid out').not.toBeNull();
   const document = await page.locator('.space-document').boundingBox();
-  expect(document!.y, 'the document starts near the top of a phone').toBeLessThanOrEqual(160);
+  expect(document, 'the document is laid out').not.toBeNull();
+  expect(document!.y, 'the document starts after the editor head')
+    .toBeGreaterThanOrEqual(head!.y + head!.height - 1);
+  expect(document!.y, 'the document starts near the top of a phone').toBeLessThanOrEqual(200);
 
   // And the page the owner opened is on the screen.
   const editor = await page.locator('.space-editor').boundingBox();

@@ -1,6 +1,6 @@
 # Bots M030 — Demonstration capture into playbook drafts
 
-Status: **conditionally closed** (2026-12-08). Implemented with no schema and no export change; acceptance item 1 is met only on the per-step-evidence path, while fallback tool-call steps carry no evidence and deterministic admission refuses the draft. The browser gate `web/e2e/bots-m030.spec.ts` captures a completed run as a draft from the bot memory panel and shows that the capture never promotes it. Closure record: [closure record](../../closure/bots/030-status.md).
+Status: **closed** (2026-12-24; acceptance scope corrected by [Bots M032](032-autonomous-memory-correctness.md) B3; originally conditionally closed 2026-12-08). Implemented with no schema and no export change; acceptance item 1 is met on the verified-work-item path, while fallback tool-call steps carry no per-step evidence and deterministic admission refuses the draft as `steps_unmapped` by design without weakening admission. The browser gate `web/e2e/bots-m030.spec.ts` captures a completed run as a draft from the bot memory panel and shows that the capture never promotes it. Closure record: [closure record](../../closure/bots/030-status.md).
 
 Baseline `7c58094` plus the uncommitted Integration M019 tree; preserve it.
 
@@ -53,8 +53,10 @@ promoted automatically.
   never calls a model and never promotes.
 - No secret, credential, token, cookie, attachment byte or full web page enters
   the draft. Arguments are summarised, not copied.
-- Every step names its evidence; a run with too little evidence produces a
-  draft that admission will refuse, with the reason, not a fabricated step.
+- On the per-step-evidence path every step names its evidence; a run whose
+  steps map to tool calls without a verified work-item or owner-instruction
+  reference is reported as `steps_unmapped` and produces a draft that admission
+  will refuse, with the reason, not a fabricated step.
 - The draft is bounded: at most 40 steps and 16 KiB, with named omissions.
 - **Non-goals:** executing a playbook, recording the owner's desktop, watching a
   browser session, auto-capturing every successful run, or a new memory scope.
@@ -132,8 +134,11 @@ npm --prefix web run test:e2e
 
 ## 10. Acceptance
 
-1. A completed successful run produces a draft with at most 40 steps and 16 KiB,
-   and every step names its evidence.
+1. A completed successful run produces a draft with at most 40 steps and 16 KiB.
+   On the verified-work-item path every step names its evidence; steps with no
+   portable evidence reference are counted and reported in `steps_unmapped`,
+   and deterministic admission refuses the draft rather than inventing one
+   (Bots M032 B3).
 2. A secret-bearing run produces a draft with the secret absent from the row,
    the response and the rendered text.
 3. A draft is never promoted by capture; admission is the only path and its

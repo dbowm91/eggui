@@ -7297,7 +7297,10 @@ async fn measure_replay_evidence() -> Result<ReplayEvidence, String> {
 const LATENCY_SIZES: [usize; 4] = [1_000, 10_000, 50_000, 100_000];
 const LATENCY_WARMUP: usize = 5;
 const LATENCY_SAMPLES: usize = 40;
-const LATENCY_SEEDED_AT_MS: i64 = 1_700_000_000_000;
+/// Seed rows are anchored one day before the run so they stay inside the
+/// store's 180-day unused-retention window on any calendar date. All rows
+/// share one timestamp, preserving deterministic ordering.
+const LATENCY_SEED_AGE_MS: i64 = 86_400_000;
 const LATENCY_RECONCILE_MAX_ROWS: usize = 10_000;
 const LATENCY_QUERIES: [&str; 8] = [
     "Ledger42 settlement",
@@ -7457,6 +7460,11 @@ fn latency_report_json(evidence: &LatencyEvidence) -> serde_json::Value {
 }
 
 async fn seed_latency_store(store: &Store, folder: &str, items_n: usize) -> Result<(), String> {
+    let seeded_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| format!("latency fixture clock: {error}"))?
+        .as_millis() as i64
+        - LATENCY_SEED_AGE_MS;
     let mut rows = Vec::with_capacity(items_n);
     for index in 0..items_n {
         let id = format!("latency-{index:06}");
@@ -7489,7 +7497,7 @@ async fn seed_latency_store(store: &Store, folder: &str, items_n: usize) -> Resu
             superseded_by: None,
             superseded_reason: None,
             valid_to_ms: None,
-            updated_at_ms: LATENCY_SEEDED_AT_MS,
+            updated_at_ms: seeded_at_ms,
             cold_at_ms: None,
             entities: if selective {
                 vec!["Ledger42".to_owned()]

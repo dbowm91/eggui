@@ -80,7 +80,7 @@ test('Space M014 reads the page as a document and never as Markdown', async ({ p
   await expect(page.locator('.space-document .page-block-marker')).toHaveCount(2);
   await expect(page.locator('.space-document input.page-task-item')).toHaveCount(2);
   await expect(page.locator('.space-document blockquote')).toHaveCount(1);
-  await expect(page.locator('.space-document textarea:visible')).toHaveCount(0);
+  await expect(page.locator('.space-document textarea:visible:not(#space-page-title)')).toHaveCount(0);
 
   // No source pane and no preview pane survive beside the document.
   await expect(page.locator('.space-editor-source, .space-editor-preview')).toHaveCount(0);

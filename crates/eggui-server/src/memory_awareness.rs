@@ -63,6 +63,16 @@ pub(crate) fn render_memory_awareness_map(
     let fact_total = count(awareness, "fact", "active") + count(awareness, "fact", "superseded");
     let episode_total = count(awareness, "episode", "active");
     let summary_total = count(awareness, "summary", "active");
+    let index_state = if awareness.stale {
+        if awareness.stale_reason.as_deref() == Some("reconcile_cap_exceeded") {
+            "Index state: updating; facets may be incomplete (reconciliation cap reached)."
+                .to_owned()
+        } else {
+            "Index state: updating; facets may be incomplete.".to_owned()
+        }
+    } else {
+        "Index state: current.".to_owned()
+    };
     let mut output = String::new();
     for line in [
         MAP_HEADER.to_owned(),
@@ -85,11 +95,7 @@ pub(crate) fn render_memory_awareness_map(
             count(awareness, "episode", "active"),
             count(awareness, "summary", "active")
         ),
-        if awareness.stale {
-            "Index state: updating; facets may be incomplete.".into()
-        } else {
-            "Index state: current.".into()
-        },
+        index_state,
         TOOL_SENTENCE.into(),
     ] {
         if !append_line(&mut output, &line, budget) {
@@ -210,8 +216,28 @@ mod tests {
             quarantined_items: 1,
             changes_since_cursor: Some(3),
             stale: false,
+            stale_reason: None,
             upper_bounds: Vec::new(),
         }
+    }
+
+    #[test]
+    fn stale_reason_surfaces_the_cap_without_breaking_the_budget() {
+        let mut value = awareness();
+        value.stale = true;
+        value.stale_reason = Some("reconcile_cap_exceeded".into());
+        let map = render_memory_awareness_map(&value, BOT_AWARENESS_BYTES).unwrap();
+        assert!(map.len() <= BOT_AWARENESS_BYTES);
+        assert!(map.contains("reconciliation cap reached"));
+        assert!(map.contains(TOOL_SENTENCE));
+        value.stale_reason = Some("reconcile_pending".into());
+        let pending = render_memory_awareness_map(&value, BOT_AWARENESS_BYTES).unwrap();
+        assert!(pending.contains("Index state: updating; facets may be incomplete."));
+        assert!(!pending.contains("reconciliation cap reached"));
+        value.stale = false;
+        value.stale_reason = None;
+        let current = render_memory_awareness_map(&value, BOT_AWARENESS_BYTES).unwrap();
+        assert!(current.contains("Index state: current."));
     }
 
     #[test]

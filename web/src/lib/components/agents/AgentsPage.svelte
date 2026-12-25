@@ -192,7 +192,9 @@
                     <ul>{#each team.agents as agent (agent.id)}<li><a href={'#/agents/' + encodeURIComponent(agent.id)}>{agent.name}</a><span>{agent.kind} · {agent.state} · {agent.slots_used} of {agent.slot_budget} slots used</span></li>{/each}</ul>
                   {:else}<p class="agents-muted">No agents in this team.</p>{/if}
                 </section>
-                <button class="btn btn--secondary" type="button" onclick={() => inspectActivity(team.root_agent_id)}>View root activity</button>
+                <div class="team-card-actions">
+                  <button class="btn btn--secondary btn--sm team-card-action" type="button" onclick={() => inspectActivity(team.root_agent_id)}>View root activity</button>
+                </div>
               </article>
             </li>
           {/each}
@@ -319,6 +321,8 @@
   .agents-tabpanel { padding-top: .25rem; }
   .team-list { display: grid; gap: 1rem; margin: 1rem 0; padding: 0; list-style: none; }
   .team-card { display: grid; gap: .85rem; padding: 1rem; border: 1px solid var(--border, #d5d5d5); border-radius: .75rem; }
+  .team-card-actions { display: flex; justify-content: flex-end; }
+  .team-card-action { flex: 0 0 auto; max-width: 100%; }
   .team-card-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
   .team-card-heading h2, .team-subsection h3 { margin: 0; }
   .team-card-heading p { margin: .35rem 0 0; color: var(--muted); }

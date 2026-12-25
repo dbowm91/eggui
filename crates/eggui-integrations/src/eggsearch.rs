@@ -1,5 +1,6 @@
 //! Optional, loopback-only Eggsearch Streamable HTTP client.
 
+use futures_util::StreamExt;
 use reqwest::{Client, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -924,11 +925,8 @@ impl EggsearchClient {
             .get("Mcp-Session-Id")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let bytes = response.bytes().await.map_err(|_| RpcError::Transport)?;
-        if bytes.len() > MAX_RPC_BYTES {
-            return Err(RpcError::Malformed);
-        }
-        let body = String::from_utf8(bytes.to_vec()).map_err(|_| RpcError::Malformed)?;
+        let bytes = read_rpc_bounded(response, MAX_RPC_BYTES).await?;
+        let body = String::from_utf8(bytes).map_err(|_| RpcError::Malformed)?;
         let mut parsed = None;
         for line in body.lines().filter_map(|line| line.strip_prefix("data: ")) {
             let line = line.trim();
@@ -946,6 +944,33 @@ impl EggsearchClient {
             .ok_or(RpcError::Malformed)?;
         Ok((value, session))
     }
+}
+
+/// Consumes the RPC response incrementally so an oversized or chunked body is
+/// refused before it can be buffered past the cap. Content-Length is only a
+/// fast refusal; responses without a length are bounded chunk by chunk.
+async fn read_rpc_bounded(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, RpcError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(RpcError::Malformed);
+    }
+    let mut stream = response.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| RpcError::Transport)?;
+        append_bounded(&mut body, &chunk, limit)?;
+    }
+    Ok(body)
+}
+
+fn append_bounded(body: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<(), RpcError> {
+    if body.len().saturating_add(chunk.len()) > limit {
+        return Err(RpcError::Malformed);
+    }
+    body.extend_from_slice(chunk);
+    Ok(())
 }
 
 fn parse_provider_status(value: &Value) -> Result<Vec<EggsearchProviderStatus>, String> {
@@ -2629,5 +2654,137 @@ mod tests {
         assert!(!brief.has_no_cutoff());
         assert!(!brief.has_no_timestamp_providers());
         assert!(valid_evidence_id(&delta.id));
+    }
+
+    async fn serve_rpc_body(body: Vec<u8>) -> String {
+        async fn handle(
+            axum::extract::State(body): axum::extract::State<Vec<u8>>,
+        ) -> axum::response::Response {
+            axum::http::Response::builder()
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(body))
+                .unwrap()
+        }
+        let app = axum::Router::new()
+            .route("/mcp", axum::routing::post(handle))
+            .with_state(body);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{address}/mcp")
+    }
+
+    async fn serve_rpc_stream<S>(stream: S) -> String
+    where
+        S: futures_util::Stream<Item = Result<axum::body::Bytes, std::convert::Infallible>>
+            + Send
+            + 'static,
+    {
+        struct StreamFixture {
+            body: std::sync::Mutex<Option<axum::body::Body>>,
+        }
+        async fn handle(
+            axum::extract::State(fixture): axum::extract::State<Arc<StreamFixture>>,
+        ) -> axum::response::Response {
+            let body = fixture
+                .body
+                .lock()
+                .unwrap()
+                .take()
+                .expect("stream fixture serves one request");
+            axum::http::Response::builder()
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(body)
+                .unwrap()
+        }
+        let fixture = Arc::new(StreamFixture {
+            body: std::sync::Mutex::new(Some(axum::body::Body::from_stream(stream))),
+        });
+        let app = axum::Router::new()
+            .route("/mcp", axum::routing::post(handle))
+            .with_state(fixture);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{address}/mcp")
+    }
+
+    #[test]
+    fn bounded_rpc_append_never_grows_past_the_limit() {
+        let mut body = Vec::new();
+        assert!(append_bounded(&mut body, b"abc", 4).is_ok());
+        assert_eq!(body.as_slice(), b"abc");
+        assert!(matches!(
+            append_bounded(&mut body, b"de", 4),
+            Err(RpcError::Malformed)
+        ));
+        assert_eq!(body.as_slice(), b"abc");
+        assert!(append_bounded(&mut body, b"d", 4).is_ok());
+        assert_eq!(body.len(), 4);
+        assert!(matches!(
+            append_bounded(&mut body, b"e", 4),
+            Err(RpcError::Malformed)
+        ));
+        assert_eq!(body.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn rpc_responses_are_accepted_up_to_the_cap() {
+        let payload = br#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
+        for len in [payload.len(), MAX_RPC_BYTES] {
+            let mut body = payload.to_vec();
+            body.resize(len, b' ');
+            let endpoint = serve_rpc_body(body).await;
+            let client = EggsearchClient::new(&endpoint).unwrap();
+            let (value, session) = client
+                .post_rpc(json!({"jsonrpc":"2.0","id":1,"method":"ping"}), None, None)
+                .await
+                .unwrap();
+            assert_eq!(value["result"]["ok"], true, "{len}");
+            assert!(session.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_rpc_responses_stop_reading_at_the_cap() {
+        const CHUNK_BYTES: usize = 64 * 1024;
+        const TOTAL_CHUNKS: usize = 512;
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stream_sent = sent.clone();
+        let stream = futures_util::stream::unfold(0usize, move |index| {
+            let sent = stream_sent.clone();
+            async move {
+                if index >= TOTAL_CHUNKS {
+                    return None;
+                }
+                sent.fetch_add(CHUNK_BYTES, std::sync::atomic::Ordering::SeqCst);
+                Some((
+                    Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(vec![
+                        b'x';
+                        CHUNK_BYTES
+                    ])),
+                    index + 1,
+                ))
+            }
+        });
+        let endpoint = serve_rpc_stream(stream).await;
+        let client = EggsearchClient::new(&endpoint).unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.post_rpc(json!({"jsonrpc":"2.0","id":1,"method":"ping"}), None, None),
+        )
+        .await
+        .expect("the bounded reader must stop on its own");
+        assert!(matches!(result, Err(RpcError::Malformed)));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let sent = sent.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            sent < TOTAL_CHUNKS * CHUNK_BYTES,
+            "the response stream was drained past the cap: {sent} bytes"
+        );
     }
 }

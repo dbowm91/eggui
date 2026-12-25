@@ -87,3 +87,38 @@ Use these connection values, and enable **Send an OpenCode session id with chat 
 | First model to try | `glm-5.3-flash`, if that id is still in the catalog |
 
 The outbound `User-Agent` is `EggUI/0.1`. The session header value is the conversation id, not a credential, and it is not written to API responses or error text. The live smoke steps are in `docs/local-operations.md`. Automated tests use a loopback fixture and do not call `opencode.ai`.
+
+## Image and speech adapters (Attachments M007, Provider M005)
+
+`eggui-integrations::images` is a bounded OpenAI-compatible image-generation
+adapter. `generate_image` uses the explicitly saved connection and model and
+asks for one image (`model`, `prompt`, `n: 1`, optional `size`). It reads only
+base64 `data[0].b64_json`, enforces the connection's timeout and response cap
+plus a 12 MiB decoded-image cap, and sniffs the actual PNG/JPEG/GIF/WebP
+signature; a URL-only, empty, malformed or non-image response is refused and
+provider URLs are never fetched. Errors map to fixed safe classes, and neither
+prompts, image bytes, provider URLs nor credentials are logged.
+
+`eggui-integrations::speech` is the read-aloud adapter. It uses the explicitly
+configured `tts_connection_id`, `tts_model` and `tts_voice` settings (no
+hard-coded model or voice), refuses empty or over-4,096-character text instead
+of truncating it, and posts one `/audio/speech` request with
+`response_format: "mp3"`. The response is bounded at 8 MiB and sniffed as
+WAV/OGG/FLAC/MPEG audio; a JSON or HTML error page is never treated as audio.
+
+`POST /api/v1/tts/speech` is session-gated with the `chat.use` permission. It
+reads those settings on every request, requires a voice (otherwise
+`409 tts_voice_required`), resolves the connection from the local or granted
+global-provider boundary, and returns transient audio bytes with the sniffed
+`Content-Type`, `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+Errors are safe JSON classes (`tts_text_empty`, `tts_text_too_long`,
+`tts_not_configured`, `tts_voice_required`, `tts_connection_not_found`,
+`tts_provider_error`, `tts_timeout`, `tts_invalid_audio`,
+`tts_response_too_large`). Text, audio and credentials are never logged,
+persisted or metered. The web UI offers read-aloud only as a manual action on
+completed assistant messages and Space pages; bots and unattended runs never
+auto-speak, and there is no browser SpeechSynthesis fallback. The app shell CSP
+allows `media-src 'self' blob:` for the transient Blob URL; widget and preview
+CSPs are unchanged.
+
+## OpenCode Go

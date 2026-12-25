@@ -1,11 +1,11 @@
-use std::{collections::BTreeMap, env, time::Duration};
+use std::{borrow::Cow, collections::BTreeMap, env, time::Duration};
 
 use eggfetch_core::{Client, Timeout};
 use eggui_core::{
     GENERATION_EVENT_VERSION, GenerationEvent, GenerationEventKind, ToolCallReady, provider_failure,
 };
 use futures_util::StreamExt;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -304,14 +304,9 @@ impl Default for OpenAiCompatible {
         // Local Ops 004: eggfetch-core's native client never reads ambient
         // proxy environment variables, so provider egress is direct by default.
         // An explicit proxy feature needs its own owner settings and plan.
-        let client = Client::builder()
-            .timeout(Timeout::from_secs(60))
-            .follow_redirects(false)
-            .automatic_decompression(false)
-            .retry_canceled_requests(false)
-            .user_agent("EggUI/0.1")
-            .build();
-        Self { client }
+        Self {
+            client: bounded_client(),
+        }
     }
 }
 
@@ -765,14 +760,14 @@ async fn stream_chat_task(
     send_terminal(&sender, &run_id, sequence, GenerationEventKind::Interrupted).await;
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq)]
 struct ParsedFrame {
     events: Vec<GenerationEventKind>,
     finish_reason: Option<String>,
     tool_deltas: Vec<ToolDelta>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 struct ToolDelta {
     index: u32,
     id: Option<String>,
@@ -787,7 +782,168 @@ struct PendingToolFragment {
     arguments: String,
 }
 
+/// Narrow frame shapes for the common OpenAI-compatible chat chunks. Unknown
+/// fields are ignored; shapes these structs cannot represent fall back to the
+/// tolerant `Value` parser below so error classification never changes.
+#[derive(Deserialize)]
+struct ChatFrame<'a> {
+    #[serde(default, deserialize_with = "deserialize_present_error")]
+    error: Option<IgnoredAny>,
+    #[serde(default)]
+    usage: Option<UsageFrame>,
+    #[serde(default, borrow)]
+    choices: Option<Vec<ChoiceFrame<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct UsageFrame {
+    #[serde(default)]
+    prompt_tokens: Option<u64>,
+    #[serde(default)]
+    completion_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ChoiceFrame<'a> {
+    #[serde(default, borrow)]
+    finish_reason: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    delta: Option<DeltaFrame<'a>>,
+}
+
+#[derive(Deserialize)]
+struct DeltaFrame<'a> {
+    #[serde(default, borrow)]
+    content: Option<Cow<'a, str>>,
+    #[serde(default, deserialize_with = "deserialize_strict_cow")]
+    reasoning_content: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    reasoning: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    tool_calls: Option<Vec<ToolCallFrame<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct ToolCallFrame<'a> {
+    #[serde(default)]
+    index: Option<u64>,
+    #[serde(default, borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    function: Option<FunctionFrame<'a>>,
+}
+
+#[derive(Deserialize)]
+struct FunctionFrame<'a> {
+    #[serde(default, borrow)]
+    name: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    arguments: Option<Cow<'a, str>>,
+}
+
+fn deserialize_present_error<'de, D>(deserializer: D) -> Result<Option<IgnoredAny>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    IgnoredAny::deserialize(deserializer).map(|_| Some(IgnoredAny))
+}
+
+/// A present `reasoning_content` suppresses the legacy `reasoning` alias even
+/// when its value is null, so reject null here and let the fallback parser
+/// preserve that exact behavior.
+fn deserialize_strict_cow<'de, D>(deserializer: D) -> Result<Option<Cow<'de, str>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Cow::<'de, str>::deserialize(deserializer).map(Some)
+}
+
 fn parse_chat_frame(data: &str) -> Result<ParsedFrame, ProviderError> {
+    match serde_json::from_str::<ChatFrame<'_>>(data) {
+        Ok(frame) => parse_typed_chat_frame(frame),
+        Err(error) if error.is_data() => parse_chat_frame_fallback(data),
+        Err(_) => Err(ProviderError::MalformedResponse),
+    }
+}
+
+fn parse_typed_chat_frame(frame: ChatFrame<'_>) -> Result<ParsedFrame, ProviderError> {
+    if frame.error.is_some() {
+        return Err(ProviderError::MalformedResponse);
+    }
+    let mut parsed = ParsedFrame::default();
+    if let Some(usage) = frame.usage {
+        let input_tokens = usage.prompt_tokens;
+        let output_tokens = usage.completion_tokens;
+        if input_tokens.is_some() || output_tokens.is_some() {
+            parsed.events.push(GenerationEventKind::Usage {
+                input_tokens,
+                output_tokens,
+            });
+        }
+    }
+    if let Some(choices) = frame.choices {
+        for choice in choices {
+            if let Some(reason) = choice.finish_reason {
+                parsed.finish_reason = Some(reason.chars().take(80).collect());
+            }
+            let Some(delta) = choice.delta else {
+                continue;
+            };
+            if let Some(text) = delta.content
+                && !text.is_empty()
+            {
+                parsed.events.push(GenerationEventKind::TextDelta {
+                    text: text.into_owned(),
+                });
+            }
+            if let Some(text) = delta.reasoning_content.or(delta.reasoning)
+                && !text.is_empty()
+            {
+                parsed.events.push(GenerationEventKind::ReasoningDelta {
+                    text: text.into_owned(),
+                });
+            }
+            if let Some(tool_calls) = delta.tool_calls {
+                for tool_call in tool_calls {
+                    let Some(index) = tool_call.index else {
+                        continue;
+                    };
+                    let index: u32 = index
+                        .try_into()
+                        .map_err(|_| ProviderError::MalformedResponse)?;
+                    let id = tool_call
+                        .id
+                        .filter(|value| !value.is_empty())
+                        .map(|value| value.chars().take(128).collect());
+                    let (name, arguments) = tool_call
+                        .function
+                        .map(|function| {
+                            (
+                                function
+                                    .name
+                                    .filter(|value| !value.is_empty())
+                                    .map(|value| value.chars().take(128).collect()),
+                                function.arguments.map(Cow::into_owned),
+                            )
+                        })
+                        .unwrap_or((None, None));
+                    parsed.tool_deltas.push(ToolDelta {
+                        index,
+                        id,
+                        name,
+                        arguments,
+                    });
+                }
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+/// Tolerant fallback for frame shapes the typed structs do not cover (for
+/// example wrong-typed extension fields or non-object frames). Malformed JSON
+/// never reaches this path.
+fn parse_chat_frame_fallback(data: &str) -> Result<ParsedFrame, ProviderError> {
     let value: serde_json::Value =
         serde_json::from_str(data).map_err(|_| ProviderError::MalformedResponse)?;
     if value.get("error").is_some() {
@@ -1000,7 +1156,19 @@ fn session_header_value(value: &str) -> Option<&str> {
     }
 }
 
-fn secret(connection: &ProviderConnection) -> Result<Option<String>, ProviderError> {
+/// The shared bounded provider HTTP client: direct egress, no redirects, no
+/// automatic decompression, and no request retry at the transport layer.
+pub(crate) fn bounded_client() -> Client {
+    Client::builder()
+        .timeout(Timeout::from_secs(60))
+        .follow_redirects(false)
+        .automatic_decompression(false)
+        .retry_canceled_requests(false)
+        .user_agent("EggUI/0.1")
+        .build()
+}
+
+pub(crate) fn secret(connection: &ProviderConnection) -> Result<Option<String>, ProviderError> {
     if let Some(api_key) = &connection.api_key {
         return Ok(Some(api_key.clone()));
     }
@@ -1055,7 +1223,7 @@ async fn provider_request(
     Ok(response)
 }
 
-fn classify_transport(error: impl std::fmt::Display) -> ProviderError {
+pub(crate) fn classify_transport(error: impl std::fmt::Display) -> ProviderError {
     if error.to_string().to_ascii_lowercase().contains("timeout") {
         ProviderError::Timeout
     } else {
@@ -1063,7 +1231,7 @@ fn classify_transport(error: impl std::fmt::Display) -> ProviderError {
     }
 }
 
-fn check_status(status: u16) -> Result<(), ProviderError> {
+pub(crate) fn check_status(status: u16) -> Result<(), ProviderError> {
     match status {
         200..=299 => Ok(()),
         401 => Err(ProviderError::Unauthorized),
@@ -1073,7 +1241,7 @@ fn check_status(status: u16) -> Result<(), ProviderError> {
     }
 }
 
-async fn read_bounded(
+pub(crate) async fn read_bounded(
     response: &mut eggfetch_core::Response,
     limit: usize,
 ) -> Result<Vec<u8>, ProviderError> {
@@ -1541,6 +1709,176 @@ mod tests {
         );
         assert_eq!(parsed.finish_reason.as_deref(), Some("stop"));
         assert!(parse_chat_frame("[DONE]").is_err());
+    }
+
+    fn chat_frame_fixtures() -> Vec<&'static str> {
+        vec![
+            r#"{"choices":[{"delta":{"content":"hello"},"finish_reason":null}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_content":"think"}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning":"think"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"escaped \"quote\" and\nnewline","reasoning":"r"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"hi","reasoning_content":"think"},"finish_reason":"stop"}],"vendor":{"x":1}}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}"#,
+            r#"{"usage":{"prompt_tokens":7}}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0}}"#,
+            "{}",
+            r#"{"choices":[]}"#,
+            r#"{"error":{"message":"bad"}}"#,
+            r#"{"error":null}"#,
+            r#"{"choices":[{"delta":{"content":"hi","vendor_extension":{"nested":[1,2]}},"extra":true}],"top":"ignored"}"#,
+            r#"{"choices":[{"delta":{}}]}"#,
+            r#"{"choices":[{}]}"#,
+            "[DONE]",
+            "{not json",
+            "",
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"web_search"}}]},"finish_reason":null}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"query\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"x\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            r#"{"choices":[{"delta":{"content":"first","content":"second"}}]}"#,
+            "[]",
+            "null",
+            "42",
+            "\"text\"",
+            r#"{"choices":"not-an-array"}"#,
+            r#"{"usage":"not-an-object"}"#,
+            r#"{"choices":[5]}"#,
+            r#"{"choices":[null]}"#,
+            r#"{"choices":[{"delta":{"content":5}}]}"#,
+            r#"{"choices":[{"finish_reason":7}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_content":null,"reasoning":"suppressed"}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_content":5,"reasoning":"suppressed"}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":"zero"}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":4294967296}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":5,"function":{"name":7,"arguments":8}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":2.0}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":null}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"a","arguments":"{\"x\":\"é\\n\"}"}}]}}]}"#,
+        ]
+    }
+
+    #[test]
+    fn common_chat_frames_parse_into_the_typed_structs() {
+        for fixture in [
+            r#"{"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_content":"think"}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning":"think"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"escaped \"quote\" and\nnewline"}}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#,
+            "{}",
+            r#"{"choices":[{"delta":{"content":"hi","vendor_extension":{"x":1}},"extra":true}],"top":1}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"web_search","arguments":"{\"query\":"}}]}}]}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ChatFrame<'_>>(fixture).is_ok(),
+                "typed path rejected: {fixture}"
+            );
+        }
+    }
+
+    #[test]
+    fn typed_chat_frames_match_the_tolerant_parser_for_every_fixture() {
+        for fixture in chat_frame_fixtures() {
+            assert_eq!(
+                parse_chat_frame(fixture).map_err(|error| format!("{error:?}")),
+                parse_chat_frame_fallback(fixture).map_err(|error| format!("{error:?}")),
+                "fixture: {fixture}"
+            );
+        }
+    }
+
+    #[test]
+    fn typed_chat_frame_fixtures_preserve_events_errors_and_split_tool_deltas() {
+        let text = parse_chat_frame(
+            r#"{"choices":[{"delta":{"content":"hi","reasoning_content":"think"},"finish_reason":"stop"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(text.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(
+            text.events,
+            vec![
+                GenerationEventKind::TextDelta { text: "hi".into() },
+                GenerationEventKind::ReasoningDelta {
+                    text: "think".into()
+                }
+            ]
+        );
+
+        let usage = parse_chat_frame(r#"{"choices":[],"usage":{"prompt_tokens":7}}"#).unwrap();
+        assert_eq!(
+            usage.events,
+            vec![GenerationEventKind::Usage {
+                input_tokens: Some(7),
+                output_tokens: None,
+            }]
+        );
+
+        let empty = parse_chat_frame("{}").unwrap();
+        assert!(empty.events.is_empty());
+        assert!(empty.tool_deltas.is_empty());
+        assert!(empty.finish_reason.is_none());
+
+        assert!(parse_chat_frame(r#"{"error":{"message":"bad"}}"#).is_err());
+        assert!(parse_chat_frame(r#"{"error":null}"#).is_err());
+        assert!(parse_chat_frame("{broken").is_err());
+        assert!(parse_chat_frame("").is_err());
+
+        let first = parse_chat_frame(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"web_search"}}]}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            first.tool_deltas,
+            vec![ToolDelta {
+                index: 0,
+                id: Some("call_1".into()),
+                name: Some("web_search".into()),
+                arguments: None,
+            }]
+        );
+        let second = parse_chat_frame(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"query\":"}}]}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            second.tool_deltas,
+            vec![ToolDelta {
+                index: 0,
+                id: None,
+                name: None,
+                arguments: Some("{\"query\":".into()),
+            }]
+        );
+        let third = parse_chat_frame(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"x\"}"}}]}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(third.tool_deltas[0].arguments.as_deref(), Some("\"x\"}"));
+
+        let mut pending = BTreeMap::new();
+        for delta in first
+            .tool_deltas
+            .into_iter()
+            .chain(second.tool_deltas)
+            .chain(third.tool_deltas)
+        {
+            merge_tool_delta(&mut pending, delta).unwrap();
+        }
+        let calls = finalize_tool_calls(&pending).unwrap();
+        assert_eq!(calls[0].id, "call_1");
+        assert_eq!(calls[0].name, "web_search");
+        assert_eq!(calls[0].arguments, "{\"query\":\"x\"}");
+    }
+
+    #[test]
+    fn typed_chat_frame_parsing_loop_counts_fixture_events() {
+        const ITERATIONS: usize = 1_000;
+        let fixture = r#"{"choices":[{"delta":{"content":"hi","reasoning_content":"think"},"finish_reason":"stop"}]}"#;
+        let mut events = 0;
+        for _ in 0..ITERATIONS {
+            events += parse_chat_frame(fixture).unwrap().events.len();
+        }
+        assert_eq!(events, ITERATIONS * 2);
     }
 
     async fn models() -> Json<Value> {

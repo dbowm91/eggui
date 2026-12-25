@@ -206,6 +206,13 @@
     margin: 0;
   }
 
+  /* Budget token fields stay compact in the settings row instead of
+     stretching into full-width text-like inputs. */
+  .bots-settings :global(.bot-settings-row .bot-budget-form input[type='number']) {
+    width: min(100%, 12rem);
+    justify-self: start;
+  }
+
   .bot-settings-list {
     display: grid;
     gap: 8px;

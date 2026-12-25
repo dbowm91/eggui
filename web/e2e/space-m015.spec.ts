@@ -149,10 +149,21 @@ test('Space M015 keeps the phone chrome short and the page in view', async ({ pa
   const id = await seedPage(request, 'M015 chrome ' + Date.now().toString(36), BODY);
   await openPage(page, id, 390, 844);
 
-  // The head of the editor is one row on a phone.
+  // The M030 phone editor head is two rows: the format bar and its own save
+  // row. It stays short and the save controls sit below the format bar.
   const head = await page.locator('.space-editor-head').boundingBox();
   expect(head, 'the editor head is laid out').not.toBeNull();
-  expect(head!.height, 'the editor head is one row on a phone').toBeLessThanOrEqual(48);
+  expect(head!.height, 'the editor head is two rows on a phone').toBeLessThanOrEqual(96);
+  const formatBar = await page.locator('.page-format-bar').boundingBox();
+  const saveControls = await page.locator('.space-editor-save').boundingBox();
+  expect(formatBar, 'the format bar is laid out').not.toBeNull();
+  expect(saveControls, 'the save controls are laid out').not.toBeNull();
+  expect(saveControls!.y, 'the save controls sit on their own row below the format bar')
+    .toBeGreaterThanOrEqual(formatBar!.y + formatBar!.height - 1);
+  expect(saveControls!.x, 'the save controls stay on the phone').toBeGreaterThanOrEqual(0);
+  expect(saveControls!.x + saveControls!.width, 'the save controls stay on the phone').toBeLessThanOrEqual(390);
+  expect(saveControls!.y + saveControls!.height, 'the save controls stay within the editor head')
+    .toBeLessThanOrEqual(head!.y + head!.height + 1);
 
   // The document starts near the top of the screen instead of under a
   // stack of workspace chrome.

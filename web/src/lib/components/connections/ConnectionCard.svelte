@@ -38,7 +38,7 @@
     </Button>
     <Button variant="ghost" size="sm" onclick={() => app.openConnectionEditor(connection)}>Edit</Button>
     <Button variant="danger" size="sm" onclick={() => void app.removeConnection(connection)}>Remove</Button>
-    <button class="btn btn--ghost btn--sm" type="button" aria-expanded={showModels} onclick={() => (showModels = !showModels)}>
+    <button class="btn btn--secondary btn--sm" type="button" aria-expanded={showModels} onclick={() => (showModels = !showModels)}>
       Models {loaded ? `(${models.length})` : ''}
     </button>
   </div>

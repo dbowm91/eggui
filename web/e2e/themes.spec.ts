@@ -14,11 +14,15 @@ const themes = [
   { id: 'azure', label: 'Azure Ink', color: '#060a12', bg: '#060a12', accent: '#5b8dee' },
   { id: 'scarlet', label: 'Scarlet Ink', color: '#140705', bg: '#140705', accent: '#ee4b2d' },
   { id: 'magenta', label: 'Magenta Ink', color: '#160719', bg: '#160719', accent: '#d95fd0' },
-  { id: 'lime', label: 'Lime Ink', color: '#0b1104', bg: '#0b1104', accent: '#a8e05f' }
+  { id: 'lime', label: 'Lime Ink', color: '#0b1104', bg: '#0b1104', accent: '#a8e05f' },
+  { id: 'paper', label: 'Paper', color: '#f4ecdc', bg: '#f4ecdc', accent: '#7a531f' },
+  { id: 'mint', label: 'Mint', color: '#e9f5ef', bg: '#e9f5ef', accent: '#2f6b53' },
+  { id: 'blush', label: 'Blush', color: '#f9e9ed', bg: '#f9e9ed', accent: '#8b3a55' },
+  { id: 'slate', label: 'Slate', color: '#0d141c', bg: '#0d141c', accent: '#6fa3d2' }
 ] as const;
-// The catalog now spans ten palettes, so new evidence is collected separately;
-// committed screenshots stay untouched. Override with EGGUI_THEME_EVIDENCE_DIR
-// to collect a run elsewhere.
+// The catalog spans all fourteen palettes, so new evidence is collected
+// separately; committed screenshots stay untouched. Override with
+// EGGUI_THEME_EVIDENCE_DIR to collect a run elsewhere.
 const evidence = process.env.EGGUI_THEME_EVIDENCE_DIR
   ?? resolve(process.cwd(), '../plans/closure/chat/020/screenshots');
 
@@ -148,7 +152,7 @@ test('The theme catalog meets contrast, focus and axe gates and retains visual e
     capture();
   });
   await ensurePage(page, 'settings');
-  await expect(page.locator('.theme-option')).toHaveCount(10);
+  await expect(page.locator('.theme-option')).toHaveCount(14);
   expect(await page.locator('.theme-option-copy strong').allTextContents()).toEqual(themes.map(item => item.label));
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   await expect.poll(() => page.evaluate(() => localStorage.getItem('eggui.theme'))).toBe('dark');

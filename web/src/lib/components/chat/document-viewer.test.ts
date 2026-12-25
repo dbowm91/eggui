@@ -60,7 +60,7 @@ describe('DocumentViewer and attachment actions', () => {
     expect(docx.getByRole('link', { name: 'Download report.docx' })).toBeTruthy();
   });
 
-  it('removes the dead Read aloud action but keeps Save as page', () => {
+  it('shows the live Read aloud action on assistant messages and keeps Save as page', () => {
     const assistant = {
       ...message('response.txt', 'text/plain'),
       role: 'assistant',
@@ -68,7 +68,8 @@ describe('DocumentViewer and attachment actions', () => {
     } as Message;
     const view = render(MessageItem, { props: { message: assistant } });
 
-    expect(view.queryByRole('button', { name: /read aloud/i })).toBeNull();
+    expect(view.getByRole('button', { name: 'Read aloud' })).toBeTruthy();
+    expect(view.queryByRole('button', { name: /coming soon/i })).toBeNull();
     expect(view.getByRole('button', { name: 'Save as page' })).toBeTruthy();
   });
 

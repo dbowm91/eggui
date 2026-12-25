@@ -399,7 +399,9 @@ export function widgetMessageText(params: unknown): string {
 
 /** Map the app palette onto the MCP Apps theme vocabulary. */
 export function hostTheme(themeName: string): 'light' | 'dark' {
-  return themeName === 'light' ? 'light' : 'dark';
+  return themeName === 'light' || themeName === 'paper' || themeName === 'mint' || themeName === 'blush'
+    ? 'light'
+    : 'dark';
 }
 
 /**
@@ -418,7 +420,11 @@ const SANDBOX_THEME_COLORS: Record<string, SandboxColors | undefined> = {
   azure: { background: '#060a12', text: '#e8ecf5' },
   scarlet: { background: '#140705', text: '#f2e9e6' },
   magenta: { background: '#160719', text: '#f2e9f2' },
-  lime: { background: '#0b1104', text: '#eef2e4' }
+  lime: { background: '#0b1104', text: '#eef2e4' },
+  paper: { background: '#f4ecdc', text: '#2b2116' },
+  mint: { background: '#e9f5ef', text: '#10261d' },
+  blush: { background: '#f9e9ed', text: '#2e161f' },
+  slate: { background: '#0d141c', text: '#e6eef5' }
 };
 
 const HEX_COLOR = /^#[0-9a-f]{6}$/i;

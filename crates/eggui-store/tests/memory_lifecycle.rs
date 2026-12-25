@@ -58,6 +58,7 @@ fn snapshot(bound: MemoryAwarenessUpperBound) -> MemorySnapshot {
             quarantined_items: 0,
             changes_since_cursor: None,
             stale: false,
+            stale_reason: None,
             upper_bounds: vec![bound],
         }),
         ..Default::default()
@@ -989,4 +990,171 @@ async fn memory_lifecycle_rebuilds_both_indexes_idempotently_and_rolls_back() {
         "v4 rebuild was rolled back to its previous index"
     );
     assert_eq!((v5_count, v5_title.as_str()), (1, "Rollback candidate"));
+}
+
+#[tokio::test]
+async fn memory_lifecycle_awareness_overflow_marks_cap_staleness_and_keeps_counts_and_cursors_exact()
+ {
+    let (_directory, store) = test_store().await;
+    let chat_policy = || MemoryAwarenessPolicy {
+        subject: MemorySubject::Chat,
+        folder_id: None,
+        inherit_global: false,
+        memory_enabled: true,
+        incognito: false,
+        paused: false,
+    };
+    let connection = Connection::open(store.path()).unwrap();
+    // Insert the >10,000-row fixture without per-row trigger cost, then
+    // restore the triggers and populate the derived fact counts they keep.
+    let triggers: Vec<(String, String)> = connection
+        .prepare(
+            "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND sql IS NOT NULL AND (tbl_name='memories' OR name LIKE 'awareness_%')",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    for (name, _) in &triggers {
+        connection
+            .execute_batch(&format!(
+                "DROP TRIGGER IF EXISTS \"{}\"",
+                name.replace('"', "\"\"")
+            ))
+            .unwrap();
+    }
+    connection
+        .execute_batch(
+            "WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<10001)
+             INSERT INTO memories(id,scope,folder_id,kind,title,content,valid_from_ms,created_at_ms,updated_at_ms)
+             SELECT 'bulk-'||printf('%05d',x),'global',NULL,'fact','Bulk fact '||x,'Bulk payload '||x,x,x,x FROM seq;
+             INSERT OR REPLACE INTO memory_awareness_scopes(scope_key,folder_id,artifact,status,item_count,latest_at_ms,updated_at_ms)
+             SELECT 'global',NULL,'fact','active',count(*),max(updated_at_ms),max(updated_at_ms) FROM memories WHERE scope='global' AND status='active';
+             INSERT INTO memory_awareness_state(scope_key,folder_id,facets_dirty,rebuilt_at_ms,updated_at_ms)
+             VALUES('global',NULL,1,NULL,0)
+             ON CONFLICT(scope_key) DO UPDATE SET facets_dirty=1,rebuilt_at_ms=NULL,updated_at_ms=excluded.updated_at_ms;",
+        )
+        .unwrap();
+    for (_, sql) in &triggers {
+        connection.execute_batch(sql).unwrap();
+    }
+    drop(connection);
+
+    let pending = store
+        .memory_awareness_snapshot(chat_policy(), Vec::new(), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pending.stale);
+    assert_eq!(pending.stale_reason.as_deref(), Some("reconcile_pending"));
+    assert_eq!(pending.total_items, 10_001);
+    assert_eq!(
+        pending
+            .totals
+            .iter()
+            .find(|row| row.artifact == "fact" && row.status == "active")
+            .map(|row| row.item_count),
+        Some(10_001)
+    );
+
+    assert!(
+        !store
+            .reconcile_effective_memory_awareness(chat_policy())
+            .await
+            .unwrap(),
+        "the 10,000-row reconciliation cap stays in force"
+    );
+    let overflow = store
+        .memory_awareness_snapshot(chat_policy(), Vec::new(), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(overflow.stale);
+    assert_eq!(
+        overflow.stale_reason.as_deref(),
+        Some("reconcile_cap_exceeded")
+    );
+    assert_eq!(overflow.total_items, 10_001);
+    assert_eq!(overflow.upper_bounds.len(), 1);
+    assert_eq!(overflow.upper_bounds[0].updated_at_ms, 10_001);
+    assert_eq!(overflow.upper_bounds[0].id, "bulk-10001");
+
+    let owner = MemoryAwarenessCursorOwner {
+        owner_kind: "conversation".into(),
+        owner_id: "overflow-owner".into(),
+    };
+    let advanced = store
+        .memory_awareness_snapshot_and_advance(chat_policy(), Vec::new(), owner.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        advanced.stale_reason.as_deref(),
+        Some("reconcile_cap_exceeded")
+    );
+    let cursor_read = store
+        .memory_awareness_snapshot(chat_policy(), Vec::new(), Some(owner))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cursor_read.stale_reason.as_deref(),
+        Some("reconcile_cap_exceeded")
+    );
+    assert_eq!(cursor_read.changes_since_cursor, Some(0));
+
+    // A separate project scope is isolated from the global overflow marker.
+    let folder = store.create_folder("Bounded scope".into()).await.unwrap();
+    let mut project_input = input("Project bounded fact", "fact", false, "normal", Vec::new());
+    project_input.scope = "project".into();
+    project_input.folder_id = Some(folder.id.clone());
+    store.create_memory(project_input).await.unwrap();
+    let project_policy = MemoryAwarenessPolicy {
+        subject: MemorySubject::Chat,
+        folder_id: Some(folder.id.clone()),
+        inherit_global: false,
+        memory_enabled: true,
+        incognito: false,
+        paused: false,
+    };
+    let project_pending = store
+        .memory_awareness_snapshot(project_policy.clone(), Vec::new(), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(project_pending.stale);
+    assert_eq!(
+        project_pending.stale_reason.as_deref(),
+        Some("reconcile_pending")
+    );
+    assert_eq!(project_pending.total_items, 1);
+    assert!(
+        store
+            .reconcile_effective_memory_awareness(project_policy.clone())
+            .await
+            .unwrap()
+    );
+    let project_current = store
+        .memory_awareness_snapshot(project_policy, Vec::new(), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!project_current.stale);
+    assert_eq!(project_current.stale_reason, None);
+    assert_eq!(
+        project_current.scope_keys,
+        vec![format!("project:{}", folder.id)]
+    );
+    assert_eq!(project_current.total_items, 1);
+    let global_still = store
+        .memory_awareness_snapshot(chat_policy(), Vec::new(), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        global_still.stale_reason.as_deref(),
+        Some("reconcile_cap_exceeded")
+    );
+    assert_eq!(global_still.total_items, 10_001);
 }

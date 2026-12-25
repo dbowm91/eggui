@@ -466,6 +466,11 @@ const ROUTE_POLICY_TABLE: &[RouteRule] = &[
         policy: need(Permission::ChatUse),
     },
     RouteRule {
+        method: Some("POST"),
+        prefix: "/api/v1/tts/speech",
+        policy: need(Permission::ChatUse),
+    },
+    RouteRule {
         method: None,
         prefix: "/api/v1/integrations",
         policy: need(Permission::ChatUse),

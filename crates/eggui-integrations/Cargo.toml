@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+base64.workspace = true
 eggfetch-core = { version = "0.3", features = ["json"] }
 eggui-core = { path = "../eggui-core" }
 futures-util = "0.3"

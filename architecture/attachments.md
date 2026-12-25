@@ -67,3 +67,37 @@ The browser fetches the attachment through the existing `GET /api/v1/attachments
 Computed rows are written to the derived `message_widget_snapshots` table after the assistant message is committed. A snapshot is keyed by `(message_id, widget_id)` where `widget_id` is `chart-` plus the first 16 hex characters of `sha256(fence_index + ":" + raw_spec)`, and it is capped at 256 KiB, 2,000 rows, and 64 columns. The server re-derives the id and spec hash from the stored message and re-checks the branch before accepting a write. The renderer prefers a matching snapshot, recomputes from the attachment when it is missing, and shows a data-unavailable note when neither exists. Snapshots are derived data: they are never provider context or search input, and they travel in export format 4.
 
 There is no general code execution. The model cannot run Python or JavaScript, open a shell, join across attachments, query SQL, or fetch remote data. The 768 KiB chart-input cap is the boundary; a larger analysis is out of scope for this path.
+
+## Generated images (Attachments M007)
+
+Phase 1 adds the configured `generate_image` tool in direct owner chats only.
+Settings → General stores `image_generation_enabled`,
+`image_generation_connection_id` and `image_generation_model` in
+`app_settings`; the tool is advertised only when the setting is enabled, both
+values are saved and the connection resolves for the account through the
+existing local/global-provider boundary. No default model is hard-coded, and
+bots, delegated agents, scheduled runs and deep research do not receive the
+tool.
+
+The `eggui-integrations` image adapter posts one request (`model`, `prompt`,
+`n: 1`, optional `size`) to the configured connection's
+`/images/generations` endpoint with the server-resolved secret and the
+connection's timeout/response caps. It accepts only base64
+`data[0].b64_json`, decodes with a 12 MiB cap, sniffs PNG/JPEG/GIF/WebP bytes,
+and never fetches a provider-returned URL. Prompt, bytes, credentials and
+URL-only responses are never logged.
+
+Delivery follows the generated-document pattern: after the provider returns,
+storage quota is reserved for the decoded bytes plus 16 KiB, then the bytes are
+written temp → fsync → rename, the attachment row is registered, a generated
+Library asset is captured, and a pending `attachment` message part is
+recorded. The part extends the existing shape with optional
+`library_asset_id` and `title` fields; `commit_assistant_message` accepts
+`attachment` extra parts and inserts the `message_attachments` row for extra
+parts that carry an `attachment_id`, so `MessageItem` renders the image through
+the existing `GET /api/v1/attachments/{id}` route. There is no new route. A
+failure after persistence rolls back the registered attachment and quota
+reservation; the tool reports success only after bytes, attachment row, Library
+row and part exist, and the result JSON carries ids/metadata only. Phase 2/3 —
+OpenRouter/Gemini dedicated adapters, direct provider-chat image output,
+editing/masks, multiple images and streaming — are deferred to separate plans.

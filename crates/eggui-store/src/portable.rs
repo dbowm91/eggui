@@ -178,6 +178,16 @@ pub struct PortableMemoryEpisode {
     pub ended_at_ms: i64,
     pub through_message_id: Option<String>,
     pub created_at_ms: i64,
+    /// Retrieval eligibility label (`hot`, `warm`, `cold`, `archive`).
+    ///
+    /// A legacy bundle written before this field existed deserializes as
+    /// `None` and imports fail-closed as `archive` (not searchable). Omitting
+    /// the field when it is `None` keeps the legacy bundle's original
+    /// checksum valid; new bundles always carry the label so an older reader
+    /// fails the checksum and refuses them instead of importing an unknown
+    /// class as the searchable default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_class: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -249,8 +259,8 @@ pub(super) fn export_sections(connection: &Connection) -> Result<PortableSection
         .query_map([], |r| Ok(PortableTaskItem { id:r.get(0)?,group_id:r.get(1)?,parent_item_id:r.get(2)?,title:r.get(3)?,goal:r.get(4)?,acceptance:r.get(5)?,state:r.get(6)?,assignee_agent_id:r.get(7)?,budget_tokens:r.get(8)?,spent_tokens:r.get(9)?,deadline_ms:r.get(10)?,result_json:r.get(11)?,verification:r.get(12)?,verified_by_agent_id:r.get(13)?,blocked_reason:r.get(14)?,attempts:r.get(15)?,created_at_ms:r.get(16)?,updated_at_ms:r.get(17)?,verified_at_ms:r.get(18)?,waived_by_owner:r.get::<_,i64>(19)? != 0 }))?.collect::<Result<Vec<_>,_>>()?;
     let task_events = connection.prepare("SELECT id,group_id,item_id,agent_id,kind,body,run_id,created_at_ms FROM task_events ORDER BY created_at_ms,id")?
         .query_map([], |r| Ok(PortableTaskEvent { id:r.get(0)?,group_id:r.get(1)?,item_id:r.get(2)?,agent_id:r.get(3)?,kind:r.get(4)?,body:r.get(5)?,run_id:r.get(6)?,created_at_ms:r.get(7)? }))?.collect::<Result<Vec<_>,_>>()?;
-    let episodes = connection.prepare("SELECT id,agent_id,scope,folder_id,conversation_id,group_id,title,summary,source,started_at_ms,ended_at_ms,through_message_id,created_at_ms FROM memory_episodes ORDER BY created_at_ms,id")?
-        .query_map([], |r| Ok(PortableMemoryEpisode { id:r.get(0)?,agent_id:r.get(1)?,scope:r.get(2)?,folder_id:r.get(3)?,conversation_id:r.get(4)?,group_id:r.get(5)?,title:r.get(6)?,summary:r.get(7)?,source:r.get(8)?,started_at_ms:r.get(9)?,ended_at_ms:r.get(10)?,through_message_id:r.get(11)?,created_at_ms:r.get(12)? }))?.collect::<Result<Vec<_>,_>>()?;
+    let episodes = connection.prepare("SELECT id,agent_id,scope,folder_id,conversation_id,group_id,title,summary,source,started_at_ms,ended_at_ms,through_message_id,created_at_ms,retention_class FROM memory_episodes ORDER BY created_at_ms,id")?
+        .query_map([], |r| Ok(PortableMemoryEpisode { id:r.get(0)?,agent_id:r.get(1)?,scope:r.get(2)?,folder_id:r.get(3)?,conversation_id:r.get(4)?,group_id:r.get(5)?,title:r.get(6)?,summary:r.get(7)?,source:r.get(8)?,started_at_ms:r.get(9)?,ended_at_ms:r.get(10)?,through_message_id:r.get(11)?,created_at_ms:r.get(12)?,retention_class:r.get(13)? }))?.collect::<Result<Vec<_>,_>>()?;
     let summary_nodes = connection.prepare("SELECT id,agent_id,scope,folder_id,parent_id,level,title,summary,through_message_id,version,updated_at_ms FROM memory_summary_nodes ORDER BY level,id")?
         .query_map([], |r| Ok(PortableMemorySummaryNode { id:r.get(0)?,agent_id:r.get(1)?,scope:r.get(2)?,folder_id:r.get(3)?,parent_id:r.get(4)?,level:r.get(5)?,title:r.get(6)?,summary:r.get(7)?,through_message_id:r.get(8)?,version:r.get(9)?,updated_at_ms:r.get(10)? }))?.collect::<Result<Vec<_>,_>>()?;
     let conversation_summaries = connection.prepare("SELECT conversation_id,branch_id,through_message_id,summary,version,updated_at_ms,previous_summary,previous_updated_at_ms,rejected_updates FROM conversation_summaries ORDER BY conversation_id,branch_id")?
@@ -903,6 +913,9 @@ pub(super) fn validate_sections(
             || e.title.len() > 200
             || e.summary.is_empty()
             || e.summary.len() > 4096
+            || e.retention_class
+                .as_deref()
+                .is_some_and(|class| !matches!(class, "hot" | "warm" | "cold" | "archive"))
         {
             return Err(StoreError(
                 "Memory episode has an invalid agent, group, or scope.".into(),
@@ -1439,8 +1452,8 @@ pub(super) fn import_sections(
     if format_version >= 9 {
         let mut episode_ids = table_ids(tx, "memory_episodes")?;
         for e in &data.episodes {
-            tx.execute("INSERT INTO memory_episodes(id,agent_id,scope,folder_id,conversation_id,group_id,title,summary,source,started_at_ms,ended_at_ms,through_message_id,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-                params![allocate_id(&e.id,&mut episode_ids),agent_map[&e.agent_id],e.scope,e.folder_id.as_ref().and_then(|id|folder_map.get(id)).cloned(),e.conversation_id.as_ref().and_then(|id|conversation_map.get(id)).cloned(),e.group_id.as_ref().and_then(|id|group_map.get(id)).cloned(),e.title,e.summary,e.source,e.started_at_ms,e.ended_at_ms,e.through_message_id.as_ref().and_then(|id|message_map.get(id)).cloned(),e.created_at_ms])?;
+            tx.execute("INSERT INTO memory_episodes(id,agent_id,scope,folder_id,conversation_id,group_id,title,summary,source,started_at_ms,ended_at_ms,through_message_id,created_at_ms,retention_class) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                params![allocate_id(&e.id,&mut episode_ids),agent_map[&e.agent_id],e.scope,e.folder_id.as_ref().and_then(|id|folder_map.get(id)).cloned(),e.conversation_id.as_ref().and_then(|id|conversation_map.get(id)).cloned(),e.group_id.as_ref().and_then(|id|group_map.get(id)).cloned(),e.title,e.summary,e.source,e.started_at_ms,e.ended_at_ms,e.through_message_id.as_ref().and_then(|id|message_map.get(id)).cloned(),e.created_at_ms,e.retention_class.as_deref().unwrap_or("archive")])?;
         }
         let mut node_ids = table_ids(tx, "memory_summary_nodes")?;
         let mut node_map = HashMap::new();

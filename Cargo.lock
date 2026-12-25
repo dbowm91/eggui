@@ -801,6 +801,7 @@ name = "eggui-integrations"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "eggfetch-core",
  "eggui-core",
  "futures-util",

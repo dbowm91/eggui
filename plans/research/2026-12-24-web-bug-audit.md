@@ -1,0 +1,28 @@
+# EggUI web client bug audit
+
+**Date:** 2026-12-24  
+**Baseline commit:** `84a4e9961949e8c39dfb34bc8876f4d3abd389ab` (`feat/auto-20261224-ac618ae5`)  
+**Scope:** `web/src/**` — read-only audit; no code changed.
+
+## Findings
+
+| ID | Severity | Title | Location | Evidence | Impact | Suggested fix direction |
+|---|---|---|---|---|---|---|
+| WB-01 | P1 | Concurrent submits can start duplicate runs | `web/src/lib/app-state.svelte.ts:714,843-849,3771-3791,3854-3869` | `isGenerating` only reflects a nonterminal `activeRun`; the submit path has no in-flight latch, and `activeRun` is assigned only after `startRun` and draft cleanup await. `sendText` checks the same `isGenerating` state. | Two quick submits while the POST is pending can send the same draft twice and create duplicate turns/runs. | Set a synchronous submission-in-flight guard before the first await; include it in `canSend` and release it in `finally`. |
+| WB-02 | P1 | Late send completion clears the newly selected chat’s draft | `web/src/lib/app-state.svelte.ts:3777-3779,3854-3884` | The send begins with the current conversation, then after awaited requests reads mutable `selectedConversationId` for storage deletion and `clearDraftApi`; `sendMessage` also clears the then-current global `messageDraft`. Switching from A to B while A’s run request is pending therefore lets A’s completion clear B’s local/server draft and attachments, then assign A’s `activeRun` into shared UI state while B is selected. | Unsent text/files in B can be lost, and B can appear to own A’s run. | Snapshot the conversation/draft/attachment owner at submit; use that ID for cleanup and only mutate visible state when the same owner is still selected. |
+| WB-03 | P1 | Draft-cleanup failure hides an already-created run | `web/src/lib/app-state.svelte.ts:3864-3890`; `web/src/lib/api.ts:336` | `startRun` succeeds before `clearDraftApi` is awaited, but `activeRun` and `monitorRun` are reached only after cleanup. A rejected DELETE falls into the send catch, returns `false`, and leaves the client unaware of the run even though the server accepted it. | The composer reports failure and retains the draft; retrying can send a duplicate while the first run continues unseen. | Record/monitor the returned run immediately; make draft cleanup best-effort or reconcile the run before returning a send failure. |
+| WB-04 | P2 | SSE retry limit is unreachable | `web/src/lib/app-state.svelte.ts:4314-4319,4385-4391` | `attempts` is initialized before the loop but reset to `0` at the start of every iteration; each stream failure increments it only once before the next iteration resets it. Thus `attempts > 8` cannot be reached during repeated failures. | A persistently failing run-events endpoint leaves the active run/spinner retrying indefinitely instead of reaching the intended interrupted/error state. | Preserve the consecutive-failure count across iterations and reset only after a successful stream/reconciliation. |
+| WB-05 | P2 | Late web-search results cross conversation boundaries | `web/src/lib/app-state.svelte.ts:3892-3903`; `web/src/lib/components/chat/ContextPanel.svelte:158-184`; `web/src/lib/components/chat/MessageSources.svelte:6` | Search is requested for the selected conversation, but the response unconditionally replaces global `webEvidence` and opens Sources. Conversation switching clears this state while loading; a late response from A can repopulate it while B is selected. Both the Sources panel and message citation resolver read the shared array. | B can display A’s sources/citations and let the owner select irrelevant evidence for B’s next response. | Keep a conversation ID/token with each request and discard stale results, or store evidence by conversation. |
+| WB-06 | P2 | Overlapping history searches can show results for the wrong query | `web/src/lib/app-state.svelte.ts:3481-3503`; `web/src/lib/components/layout/SearchDialog.svelte:49` | `searchHistory` assigns each response directly to shared `searchResults` without checking the query/request generation. The Find button is disabled only for an empty query, so a second query can be submitted before the first resolves; whichever response arrives last wins. | The dialog can show older-query results beneath the newer query, misleading the owner and sending them to the wrong message. | Capture query/archive scope and apply results only for the latest request; disable Find while a request is active or use a request token. |
+
+## Checked and found clean
+
+- The existing first-message route binding from Chat M021 is present; that previously recorded defect is not reported again.
+- Markdown disables raw HTML, renders KaTeX with `trust: false`, and sanitizes rendered HTML through DOMPurify (`web/src/lib/markdown.ts:23-24,48,141-144`).
+- The theme type/list and theme-color map contain the same ten themes; the theme control iterates the shared list, and matching CSS declarations/swatches were found in `web/src/app.css`.
+- Inspected periodic timers in `WorkPanel.svelte`, `PetSprite.svelte`, and `SpacePage.svelte` have cleanup or overlap/visibility guards. The `SpacePage` poll’s network read is caught inside `spaceState.pollHead()`.
+- The mobile/layout items recorded in the 2026-12-01 web-chrome note and Chat M030 were excluded as known/fixed.
+
+## Assumptions and validation limits
+
+Navigation and repeated submit/search actions can occur while a local HTTP request is pending; the current UI does not lock those interactions in the inspected paths. Findings are source-verified, not reproduced in a browser. No tests were run, per instruction. No product source was changed; this worker wrote only this research note.

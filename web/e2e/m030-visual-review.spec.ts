@@ -418,30 +418,30 @@ test('coding limits align, capabilities filter beyond six rows, and Search shows
   await page.goto('/#/connections');
   await waitForApp(page);
   await expect(page.getByRole('heading', { name: 'Connections', exact: true })).toBeVisible();
-  await discoverModels(page, connection.name, 70);
+  await discoverModels(page, connection.name, 72);
 
   await navigate(page, '/settings/data');
   await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible();
-  await expect(page.locator('#capability-filter-count')).toHaveText('Showing 6 of 70 matching capabilities (70 total).');
+  await expect(page.locator('#capability-filter-count')).toHaveText('Showing 6 of 72 matching capabilities (72 total).');
   const capabilityRows = page.locator('.settings-row[id^="settings-row-attachment-capability-"]');
   await expect(capabilityRows).toHaveCount(6);
   await expect(page.locator('.settings-index')).toBeVisible();
 
-  await page.getByRole('button', { name: 'Show all 70', exact: true }).click();
-  await expect(capabilityRows).toHaveCount(70);
+  await page.getByRole('button', { name: 'Show all 72', exact: true }).click();
+  await expect(capabilityRows).toHaveCount(72);
   await page.getByRole('button', { name: 'Show fewer', exact: true }).click();
   await expect(capabilityRows).toHaveCount(6);
 
   const filter = page.getByLabel('Filter capabilities');
   await filter.fill('page-refresh-model');
-  await expect(page.locator('#capability-filter-count')).toHaveText('Showing 1 of 1 matching capabilities (70 total).');
+  await expect(page.locator('#capability-filter-count')).toHaveText('Showing 1 of 1 matching capabilities (72 total).');
   const matchingRow = page.locator('[id="settings-row-attachment-capability-' + connection.id + ':page-refresh-model"]');
   await expect(matchingRow).toBeVisible();
-  await expect(page.locator('#capability-filter-count')).toContainText('70 total');
+  await expect(page.locator('#capability-filter-count')).toContainText('72 total');
   const matchedCapabilityId = await matchingRow.getAttribute('id');
   await filter.fill('');
-  await expect(page.locator('#capability-filter-count')).toHaveText('Showing 6 of 70 matching capabilities (70 total).');
-  measurements.capabilities = { collapsedRows: 6, expandedRows: 70, matchedRow: matchedCapabilityId };
+  await expect(page.locator('#capability-filter-count')).toHaveText('Showing 6 of 72 matching capabilities (72 total).');
+  measurements.capabilities = { collapsedRows: 6, expandedRows: 72, matchedRow: matchedCapabilityId };
   await page.locator('.page-scroll').evaluate((element) => { element.scrollTop = 0; });
   await page.screenshot({ path: resolve(screenshots, '06-capabilities-desktop.png'), animations: 'disabled' });
 
@@ -486,7 +486,7 @@ test('coding limits align, capabilities filter beyond six rows, and Search shows
   await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible();
   const webSearchRow = page.locator('#settings-row-search-web-enabled');
   await expect(webSearchRow).toBeVisible();
-  await expect(webSearchRow).toContainText('On · service unavailable');
+  await expect(webSearchRow.locator('.check-row span')).toHaveText('On');
   await expect(webSearchRow).not.toContainText('Web search is disabled.');
   await page.screenshot({ path: resolve(screenshots, '09-search-status-390.png'), animations: 'disabled' });
 });
@@ -758,7 +758,7 @@ test('a default model reaches the open chat, survives reload, and the context pa
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto('/#/connections');
   await waitForApp(page);
-  const card = await discoverModels(page, connection.name, 70);
+  const card = await discoverModels(page, connection.name, 72);
   await expect(card.locator('.connection-badges .badge')).toContainText('Keyless');
   await expect(card.locator('.connection-badges .badge--danger')).toHaveCount(0);
   await expect(card).not.toContainText('No key');
@@ -772,7 +772,7 @@ test('a default model reaches the open chat, survives reload, and the context pa
   await navigate(page, '/connections');
   await expect(page.getByRole('heading', { name: 'Connections', exact: true })).toBeVisible();
   const cardAgain = page.locator('.connection-card', { hasText: connection.name });
-  await cardAgain.getByRole('button', { name: 'Models (70)', exact: true }).click();
+  await cardAgain.getByRole('button', { name: 'Models (72)', exact: true }).click();
   const browser = cardAgain.locator('.model-browser');
   await expect(browser).toBeVisible();
   const row = browser.locator('.model-row', { hasText: 'text-meta-model' }).first();
@@ -798,8 +798,8 @@ test('a default model reaches the open chat, survives reload, and the context pa
   await expect(actions.getByRole('button', { name: 'Copy response', exact: true })).toBeVisible();
   await expect(actions.getByRole('button', { name: 'Save as page', exact: true })).toBeVisible();
   await expect(actions.getByRole('button', { name: 'Response actions', exact: true })).toBeVisible();
-  await expect(actions.getByRole('button', { name: 'Read aloud', exact: true })).toHaveCount(0);
-  await expect(assistant).not.toContainText('Read aloud');
+  await expect(actions.getByRole('button', { name: 'Read aloud', exact: true })).toBeVisible();
+  await expect(assistant).toContainText('Read aloud');
 
   await page.getByRole('button', { name: 'Details', exact: true }).click();
   const panel = page.locator('.context-panel');
@@ -860,7 +860,7 @@ test('Library direct uploads say Not from a chat while a generated asset with a 
   await page.goto('/#/connections');
   await page.reload();
   await waitForApp(page);
-  await discoverModels(page, connection.name, 70);
+  await discoverModels(page, connection.name, 72);
   const conversation = await createConversation(request);
   await page.goto('/#/chat/' + encodeURIComponent(conversation.id));
   await expect(page.locator('.chat-header')).toBeVisible({ timeout: 30_000 });

@@ -56,6 +56,30 @@ Open **Connections** in EggUI and add an OpenAI-compatible endpoint. Choose a mo
 
 A connection can use a local endpoint or a remote HTTPS endpoint. Requests to a remote provider may include your prompts, selected attachments, and tool results. Use a provider you trust. Enter keys only on localhost or an HTTPS page.
 
+## Image generation and read-aloud
+
+Open **Settings > General** to configure both optional media features. Neither
+has a built-in model: choose an existing provider connection and enter the model
+ID the provider publishes.
+
+- **Image generation:** turn on image generation, choose the connection and
+  model, and save. A direct owner chat can then call the `generate_image` tool
+  when you ask for an image. The provider must accept
+  `POST {base_url}/images/generations` and return base64 image data; the image is
+  stored as an attachment, captured to the Library, and attached to the reply.
+  Bots, delegated agents, scheduled runs and deep research cannot use it.
+- **Read-aloud:** choose the TTS connection, model and voice and save. A manual
+  **Read aloud** action then appears on completed assistant messages and Space
+  pages; it calls `POST /api/v1/tts/speech` on your configured provider. Text
+  over 4,096 characters is refused rather than truncated. Audio is returned
+  transiently and is not saved; bot runs never auto-speak. Provider model IDs and
+  voice names change over time, so check the provider's current catalog if a
+  configured model or voice is refused.
+
+Both features send the configured prompt/text and the provider credential only
+to the connection you chose. Generated images count against storage limits, and
+all media traffic uses the same provider secret and local-network rules as chat.
+
 ## Optional web search
 
 EggUI can use Eggsearch 0.4.4 or 0.4.5 when it is running locally. EggUI does not install, bundle, or start Eggsearch.

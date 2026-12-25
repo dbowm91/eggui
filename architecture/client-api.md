@@ -41,6 +41,8 @@ GET /api/v1/notifications/events is a separate invalidation-only SSE stream. A c
 
 The route table marks byte responses explicitly. GET /api/v1/attachments/{id} returns attachment bytes; attachment metadata is GET /api/v1/attachments/{id}/meta. Library asset routes return metadata JSON; the saved file bytes are read through the attachment route. Host-rendering byte capabilities include favicon/image proxies, plugin UI resources, and pet sprite sheets. GET /api/v1/export remains a JSON portable bundle, not a byte stream.
 
+POST /api/v1/tts/speech is also a byte response: the session-gated (chat.use) request body is `{text}` with at most 4,096 characters, and the response is transient audio bytes with a sniffed audio Content-Type, `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. Errors use the versioned JSON envelope (`tts_text_empty`, `tts_text_too_long`, `tts_not_configured`, `tts_voice_required`, `tts_connection_not_found`, `tts_provider_error`, `tts_timeout`, `tts_invalid_audio`, `tts_response_too_large`). Nothing is persisted. Generated images reuse the attachment download route and add no HTTP route; their assistant-message part is the existing `attachment` type with optional `library_asset_id` and `title` fields.
+
 ## Domain operations and host capabilities
 
 A domain operation reads or changes product state and belongs in a full local client. A host capability exists for rendering, infrastructure, or a browser sandbox and may be ignored by another host. The route table classifies each production method/path; /__test/* fixture routes and the SPA fallback are not part of it.

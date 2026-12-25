@@ -43,6 +43,7 @@ the prefix that dynamically discovered tools share.
 | `list_attachments` | Attachments | Read | chat | on | listable attachment | `attachment_tools_enabled` |
 | `search_attachments` | Attachments | Read | chat | on | ready extraction | `attachment_tools_enabled` |
 | `read_attachment` | Attachments | Read | chat | on | ready extraction | `attachment_tools_enabled` |
+| `generate_image` | Attachments | Egress | chat | on | direct owner chat, image generation ready | — |
 | `write_document` | Documents | Write | chat, scheduled, bot | on | `documents` feature | — |
 | `edit_document` | Documents | Write | chat, scheduled, bot | on | `documents` feature | — |
 | `page_search` | Documents | Read | chat | on | — | — |
@@ -81,6 +82,23 @@ A family entry covers dynamically discovered tools by name prefix
 (`plugin__<plugin>__<tool>`, `mcp__<server>__<tool>`, `browser__<action>`). One
 family toggle governs every tool in the family. A family entry never has a static
 definition, so the completeness test skips it but still asserts its prefix.
+
+## Image generation (Attachments M007)
+
+`generate_image` is a Phase 1 direct-owner-chat tool in the Attachments category
+with the Egress capability, the `CHAT` surface, default on, exclusive execution,
+a calls budget and the discoverable tier. It requires both the direct-owner-chat
+condition and `ImageGenerationReady`: the `image_generation_enabled` setting is
+on, a connection id and model are saved, and the connection resolves for the
+account. Bots, delegated agents, scheduled runs and deep research never see it.
+The input schema accepts `{prompt: string 1..2000, size?: "1024x1024" |
+"1536x1024" | "1024x1536"}` and rejects other keys. On success the tool returns
+bounded JSON with the attachment and Library ids plus MIME, byte size and
+name/title — never base64 or a provider URL. The provider call and durable
+delivery are described in [attachments](attachments.md) and
+[providers-and-events](providers-and-events.md); direct model image output,
+additional provider adapters, editing, multiple images and streaming remain
+deferred to later plans.
 
 ## Wire tools
 

@@ -4236,6 +4236,74 @@ impl Store {
             .await
     }
 
+    // Image generation settings. Disabled by default; the connection id and
+    // model are absent until the owner explicitly configures them.
+    pub async fn image_generation_enabled(&self) -> Result<bool, StoreError> {
+        self.setting_flag("image_generation_enabled", false).await
+    }
+
+    pub async fn set_image_generation_enabled(&self, enabled: bool) -> Result<(), StoreError> {
+        self.set_setting_flag("image_generation_enabled", enabled)
+            .await
+    }
+
+    pub async fn image_generation_connection_id(&self) -> Result<Option<String>, StoreError> {
+        self.setting_optional_string("image_generation_connection_id")
+            .await
+    }
+
+    pub async fn set_image_generation_connection_id(&self, value: &str) -> Result<(), StoreError> {
+        self.set_setting_string("image_generation_connection_id", value.trim().to_owned())
+            .await
+    }
+
+    pub async fn image_generation_model(&self) -> Result<Option<String>, StoreError> {
+        self.setting_optional_string("image_generation_model").await
+    }
+
+    pub async fn set_image_generation_model(&self, value: &str) -> Result<(), StoreError> {
+        self.set_setting_string("image_generation_model", value.trim().to_owned())
+            .await
+    }
+
+    // Read-aloud (TTS) settings. Absent values mean unconfigured; no default
+    // model or voice is inferred anywhere.
+    pub async fn tts_connection_id(&self) -> Result<Option<String>, StoreError> {
+        self.setting_optional_string("tts_connection_id").await
+    }
+
+    pub async fn set_tts_connection_id(&self, value: &str) -> Result<(), StoreError> {
+        self.set_setting_string("tts_connection_id", value.trim().to_owned())
+            .await
+    }
+
+    pub async fn tts_model(&self) -> Result<Option<String>, StoreError> {
+        self.setting_optional_string("tts_model").await
+    }
+
+    pub async fn set_tts_model(&self, value: &str) -> Result<(), StoreError> {
+        self.set_setting_string("tts_model", value.trim().to_owned())
+            .await
+    }
+
+    pub async fn tts_voice(&self) -> Result<Option<String>, StoreError> {
+        self.setting_optional_string("tts_voice").await
+    }
+
+    pub async fn set_tts_voice(&self, value: &str) -> Result<(), StoreError> {
+        self.set_setting_string("tts_voice", value.trim().to_owned())
+            .await
+    }
+
+    async fn setting_optional_string(
+        &self,
+        key: &'static str,
+    ) -> Result<Option<String>, StoreError> {
+        let value = self.setting_string(key, "").await?;
+        let value = value.trim();
+        Ok((!value.is_empty()).then(|| value.to_owned()))
+    }
+
     pub async fn notifications_for_run(
         &self,
         run_id: String,
@@ -19961,7 +20029,7 @@ fn push_unique_part(parts: &mut Vec<serde_json::Value>, part: serde_json::Value)
             return false;
         }
         match part_type {
-            "document" => {
+            "document" | "attachment" => {
                 existing.get("attachment_id").cloned() == part.get("attachment_id").cloned()
             }
             "coding_artifact" => {
@@ -20134,11 +20202,15 @@ fn commit_assistant_message(
     // The run's pending cards belong to this message. They are committed with
     // it, so a reader that fetches the transcript the moment the run ends sees
     // the cards instead of a message that is still being written.
+    let mut extra_attachment_ids: Vec<String> = Vec::new();
     for part in extra_parts {
         let Some(part_type) = part.get("type").and_then(serde_json::Value::as_str) else {
             continue;
         };
-        if !matches!(part_type, "document" | "coding_result" | "coding_artifact") {
+        if !matches!(
+            part_type,
+            "document" | "coding_result" | "coding_artifact" | "attachment"
+        ) {
             continue;
         }
         let encoded = serde_json::to_string(part)
@@ -20146,23 +20218,40 @@ fn commit_assistant_message(
         if encoded.len() > MAX_CODING_RESULT_PART_BYTES {
             continue;
         }
+        if part_type == "attachment"
+            && let Some(attachment_id) = part
+                .get("attachment_id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty())
+            && !extra_attachment_ids
+                .iter()
+                .any(|existing| existing == attachment_id)
+        {
+            extra_attachment_ids.push(attachment_id.to_owned());
+        }
         push_unique_part(&mut parts, part.clone());
     }
     let content_json = serde_json::Value::Array(parts).to_string();
     transaction.execute("INSERT INTO messages(id,conversation_id,branch_id,parent_id,role,content_json,created_at_ms) VALUES(?1,?2,?3,?4,'assistant',?5,?6)", params![message_id, conversation_id, branch_id, parent_id, content_json, now])?;
+    let mut attachment_ids = Vec::new();
     if let Some(paper) = research_paper {
-        let mut attachment_ids = vec![paper.attachment_id.clone()];
+        attachment_ids.push(paper.attachment_id.clone());
         for export in &paper.exports {
             if !export.attachment_id.is_empty() && !attachment_ids.contains(&export.attachment_id) {
                 attachment_ids.push(export.attachment_id.clone());
             }
         }
-        for attachment_id in attachment_ids {
-            transaction.execute(
-                "INSERT INTO message_attachments(message_id,attachment_id) VALUES(?1,?2)",
-                params![message_id, attachment_id],
-            )?;
+    }
+    for attachment_id in extra_attachment_ids {
+        if !attachment_ids.contains(&attachment_id) {
+            attachment_ids.push(attachment_id);
         }
+    }
+    for attachment_id in attachment_ids {
+        transaction.execute(
+            "INSERT INTO message_attachments(message_id,attachment_id) VALUES(?1,?2)",
+            params![message_id, attachment_id],
+        )?;
     }
     transaction.execute(
         "UPDATE branches SET tip_message_id=?2 WHERE id=?1",
