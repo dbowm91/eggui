@@ -1,6 +1,6 @@
 # Bots M032 — Autonomous memory correctness: folder fallback, portable retention, episode provenance, and dream outcomes
 
-Status: **closed** (2026-12-24; [closure record](../../closure/bots/032-status.md)). No schema migration or portable format-version bump; changes committed in this branch delivery.
+Status: **closed** (2026-12-24; [closure record](../../closure/bots/032-status.md)). No schema migration or portable format-version bump; committed at `c0b1fe2`.
 Repository baseline: `84a4e9961949e8c39dfb34bc8876f4d3abd389ab`.
 Source research: [Memory improvement review](../../research/2026-12-24-memory-improvement-review.md); referenced plans/records: [Memory M029](../memory/029-episode-retention-scope-and-retrieval-count.md), [Bots M030](../bots/030-demonstration-capture.md), [Bots M030 closure](../../closure/bots/030-status.md), [memory roadmap](../../subsystems/memory-roadmap.md), [bot memory roadmap](../../subsystems/bot-memory-roadmap.md).
 Process: [planning process](../../003-planning-process.md). No new ADR, no schema migration.

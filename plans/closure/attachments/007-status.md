@@ -1,6 +1,6 @@
 # Attachments M007 — Multimodal output and seamless image generation (Phase 1 `generate_image` tool): closure record
 
-Status: **closed** (Phase 1 scope), 2026-12-24. No schema migration, no new route and no new ADR. Implementation commits: the branch delivery on `feat/auto-20261224-ac618ae5` at baseline `84a4e9961949e8c39dfb34bc8876f4d3abd389ab`; see the registry for the commit hash. Phase 2/3 work is explicitly deferred and is **not** claimed complete.
+Status: **closed** (Phase 1 scope), 2026-12-24. No schema migration, no new route and no new ADR. Implementation commit: `c0b1fe27c944c92ae17bb12491d9b19e6f1619bc` on `feat/auto-20261224-ac618ae5` (baseline `84a4e9961949e8c39dfb34bc8876f4d3abd389ab`). Phase 2/3 work is explicitly deferred and is **not** claimed complete.
 
 Plan: [007-multimodal-and-image-generation](../../implementation/attachments/007-multimodal-and-image-generation.md). Roadmap: [attachments roadmap](../../subsystems/attachments-roadmap.md). Research: [2026-12-24 multimodal and image generation](../../research/2026-12-24-multimodal-and-image-generation.md).
 
@@ -59,7 +59,7 @@ No database migration or new route: settings live in existing `app_settings`; at
 - **Quota/cancel behavior:** storage quota refusal happens after the provider call (the final byte size is known only then); the refusal returns `quota_exceeded`, releases the reservation and leaves no attachment, Library row or pending part, as covered by the dedicated quota test. Cancellation is checked before the provider call and before storage; a mid-provider cancellation waits for the bounded provider response and then leaves no attachment, Library row or pending part. No provider-side cancellation of an in-flight image request is claimed.
 - No paid provider image call was made; adapter/server verification uses local fixtures and the mock provider.
 - Browser coverage: the M007 browser spec passed on Chromium, Firefox and WebKit. Closure screenshots remain Chromium evidence (non-Chromium runs write evidence only when an override directory is supplied).
-- No commits were made before this delivery; the work is committed with this closure record.
+- The work is committed at `c0b1fe2` on `feat/auto-20261224-ac618ae5`.
 
 ## Recommendation
 

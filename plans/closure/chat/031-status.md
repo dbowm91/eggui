@@ -1,6 +1,6 @@
 # Chat M031 — Visual review remediation and four additional themes: closure record
 
-Status: **closed**, 2026-12-24. No schema, API or export change. Implementation commits: the branch delivery on `feat/auto-20261224-ac618ae5` at baseline `84a4e9961949e8c39dfb34bc8876f4d3abd389ab`; see the registry for the commit hash.
+Status: **closed**, 2026-12-24. No schema, API or export change. Implementation commit: `c0b1fe27c944c92ae17bb12491d9b19e6f1619bc` on `feat/auto-20261224-ac618ae5` (baseline `84a4e9961949e8c39dfb34bc8876f4d3abd389ab`).
 
 Plan: [031-visual-review-and-themes](../../implementation/chat/031-visual-review-and-themes.md). Roadmap: [chat roadmap](../../subsystems/chat-roadmap.md). Research: [2026-12-24 visual review](../../research/2026-12-24-visual-review.md). Bug register: [bugs.md](../../../bugs.md) (UI-01–UI-05).
 
@@ -58,7 +58,7 @@ No data migration. Existing stored theme names remain valid; the four names are 
 - Closure screenshots and recorded measurements are Chromium evidence. The cross-browser smoke (responsive-a11y, lazy-chat, TTS, image generation) passed on Chromium, Firefox and WebKit. An ad-hoc Firefox run of `themes.spec.ts` and `m031-visual-review.ts` also passed; WebKit runs of those two specs hit macOS headless Tab-to-button focus behavior and Playwright's screenshotter CSP message (test-harness limitations, not product defects), so WebKit theme/visual coverage is not claimed.
 - `auditAxe` finishes finite animations before scanning. This is a test-timing correction for the transition blend, not a product palette change; the recorded contrast ratios are settled values.
 - Pre-existing modified screenshots elsewhere under `plans/closure/**` were not modified or claimed by M031.
-- No commits were made before this delivery; the work is committed with this closure record.
+- The work is committed at `c0b1fe2` on `feat/auto-20261224-ac618ae5`.
 
 ## Recommendation
 

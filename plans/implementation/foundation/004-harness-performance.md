@@ -1,6 +1,6 @@
 # Foundation M004 — Harness hot-path performance: single context serialization, typed SSE frames, and lazy chat chunk
 
-Status: **closed** (2026-12-24; [closure record](../../closure/foundation/004-status.md)). No schema, API or dependency change; changes committed in this branch delivery.
+Status: **closed** (2026-12-24; [closure record](../../closure/foundation/004-status.md)). No schema, API or dependency change; committed at `c0b1fe2`.
 Repository baseline: `84a4e9961949e8c39dfb34bc8876f4d3abd389ab`.
 Source research: [Harness performance](../../research/2026-12-24-harness-performance.md).
 Process: [planning process](../../003-planning-process.md). No new ADR.

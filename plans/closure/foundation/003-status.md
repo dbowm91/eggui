@@ -1,6 +1,6 @@
 # Foundation M003 — Bug-hunt corrective: closure record
 
-Status: **closed**, 2026-12-24. No schema, migration, API or export change. Implementation commits: the branch delivery on `feat/auto-20261224-ac618ae5` at baseline `84a4e9961949e8c39dfb34bc8876f4d3abd389ab`; see the registry for the commit hash. Pre-existing modified screenshots under `plans/closure/**` were neither changed nor claimed by this work.
+Status: **closed**, 2026-12-24. No schema, migration, API or export change. Implementation commit: `c0b1fe27c944c92ae17bb12491d9b19e6f1619bc` on `feat/auto-20261224-ac618ae5` (baseline `84a4e9961949e8c39dfb34bc8876f4d3abd389ab`). Pre-existing modified screenshots under `plans/closure/**` were neither changed nor claimed by this work.
 
 Plan: [003-bug-hunt-corrective](../../implementation/foundation/003-bug-hunt-corrective.md). Roadmap: [foundation roadmap](../../subsystems/foundation-roadmap.md). Bug register: [bugs.md](../../../bugs.md).
 
@@ -25,7 +25,7 @@ Plan: [003-bug-hunt-corrective](../../implementation/foundation/003-bug-hunt-cor
 | 5 | Repeated SSE failures reach the retry limit and terminal UI; a successful stream resets the counter | **Met.** WB-04 tests at `:272` and `:289`. |
 | 6 | Late web-search evidence and `fetchWebSource` responses cannot cross conversation boundaries | **Met.** WB-05 tests at `:318` and `:339`. |
 | 7 | Overlapping history searches/paging show only the latest query's results | **Met.** WB-06 tests at `:359`, `:380` and `:407`. |
-| 8 | The five deterministic E2E contracts pass with strict assertions; README build steps work from a clean checkout | **Met with caveat.** All five specs plus the corrected export-format assertion pass in the focused Chromium run (62 passed). README now puts `web/dist` before Rust compile/run; the build-first sequence was exercised in this tree, but a separate fresh-clone clean-room run was not performed. |
+| 8 | The five deterministic E2E contracts pass with strict assertions; README build steps work from a clean checkout | **Met.** All five specs plus the corrected export-format assertion pass in the focused Chromium run (62 passed). README puts `web/dist` before Rust compile/run, and a fresh clone of commit `c0b1fe2` with no `web/dist`, `web/node_modules` or `target` passed `npm ci --prefix web`, `npm --prefix web run build` and `cargo build --locked --release -p eggui-server` (log `/tmp/eggui-fresh-clone.log`). |
 | 9 | Full Rust and web gates plus focused Chromium specs pass; closure record is written | **Met.** Results below; this record is the closure. |
 
 ## Verification gates
@@ -45,6 +45,7 @@ Plan: [003-bug-hunt-corrective](../../implementation/foundation/003-bug-hunt-cor
 | Follow-up web gates (`npm run check`, `npm run test`, `npm run build`, `npm run asset-budget`, `npm run check:client-api-types`) | pass — 0/0 check; 153 files / 1,447 tests; build 6.02 s; budget PASS 19,081,077 bytes / 2,588,786 JS; types exit 0 (`/tmp/eggui-followup-web.log`) |
 | Follow-up Rust gates (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --all-targets --locked -- --test-threads=1`) | pass — **2,312 passed, 0 failed, 13 ignored** in 10 binaries (`/tmp/eggui-followup-rust-final.log`) |
 | Follow-up E2E (`chromium`, `firefox`, `webkit`; responsive-a11y, m004-lazy-chat, m005-tts, m007-image-generation; Chromium also themes and m031-visual-review) | **34 passed, 2 skipped (1.7m), exit 0** (`/tmp/eggui-followup-e2e.log`) |
+| Fresh-clone README build (`git clone` of `c0b1fe2` with no `web/dist`, `web/node_modules` or `target`; `npm ci --prefix web`, `npm --prefix web run build`, `cargo build --locked --release -p eggui-server`) | **pass** — npm ci 181 packages (2s), Vite built 5.84s, release build 6m44s, exit 0 (`/tmp/eggui-fresh-clone.log`) |
 
 ## Migration and compatibility
 
@@ -54,9 +55,9 @@ No database migration, export change, route change or public API change. `README
 
 - The E2E data directory can retain a stale SQLite WAL after an abrupt Playwright server stop, causing preflight to report `Conversation database is corrupt.`; the harness workaround is `PRAGMA wal_checkpoint(TRUNCATE)` on `target/e2e-data/accounts/.../eggui.sqlite3`. This is a test-harness caveat, not a product change.
 - Full-suite, theme/visual and evidence-screenshot coverage remains Chromium; the follow-up cross-browser smoke (responsive-a11y, m004-lazy-chat, m005-tts, m007-image-generation) passed on Firefox and WebKit.
-- A clean-room fresh-clone README check was not run separately before this follow-up; the documented build order matches the commands used for the final gates (a post-commit clean-clone verification is recorded in the registry/closure notes).
-- No commits were made before this delivery; the code, docs, tests and closure material are committed with this closure record.
+- Fresh-clone README verification used a local clone of commit `c0b1fe2` on macOS arm64 (not a network clone from GitHub); Windows remains unsupported and unclaimed.
+- The delivery is committed at `c0b1fe2` on `feat/auto-20261224-ac618ae5`; pre-existing modified/untracked screenshots elsewhere remain untouched and uncommitted.
 
 ## Recommendation
 
-**closed.** All nine acceptance items are met; the only caveat is the unrun fresh-clone documentation check and the recorded harness/browser limits.
+**closed.** All nine acceptance items are met, including the fresh-clone README build check; the recorded harness/browser limits remain.

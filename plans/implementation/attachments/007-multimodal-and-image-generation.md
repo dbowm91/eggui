@@ -1,6 +1,6 @@
 # Attachments M007 — Multimodal output and seamless image generation (Phase 1 `generate_image` tool)
 
-Status: **closed for Phase 1 scope** (2026-12-24; [closure record](../../closure/attachments/007-status.md)). Phase 2/3 work is explicitly deferred and not claimed; no schema migration or new ADR; changes committed in this branch delivery. Follow-up added dedicated image quota-refusal and cancellation tests and cross-browser browser coverage.
+Status: **closed for Phase 1 scope** (2026-12-24; [closure record](../../closure/attachments/007-status.md)). Phase 2/3 work is explicitly deferred and not claimed; no schema migration or new ADR; committed at `c0b1fe2`. Follow-up added dedicated image quota-refusal and cancellation tests and cross-browser browser coverage.
 Repository baseline: `84a4e9961949e8c39dfb34bc8876f4d3abd389ab`.
 Source research: [Multimodal and image generation](../../research/2026-12-24-multimodal-and-image-generation.md).
 Process: [planning process](../../003-planning-process.md). No new ADR; no schema migration.

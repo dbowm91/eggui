@@ -1,6 +1,6 @@
 # Foundation M003 — Bug-hunt corrective: client races, Eggsearch response cap, and stale browser gates
 
-Status: **closed** (2026-12-24; [closure record](../../closure/foundation/003-status.md)). No schema, API or export change; changes committed in this branch delivery.
+Status: **closed** (2026-12-24; [closure record](../../closure/foundation/003-status.md)). No schema, API or export change; committed at `c0b1fe2`.
 Repository baseline: `84a4e9961949e8c39dfb34bc8876f4d3abd389ab` (working tree carries unrelated pre-existing screenshot changes; preserve them).
 Source research: [Rust bug audit](../../research/2026-12-24-rust-bug-audit.md), [web bug audit](../../research/2026-12-24-web-bug-audit.md), [bugs.md](../../../bugs.md).
 Process: [planning process](../../003-planning-process.md). No new ADR.

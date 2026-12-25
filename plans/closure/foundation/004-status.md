@@ -1,6 +1,6 @@
 # Foundation M004 — Harness hot-path performance: closure record
 
-Status: **closed**, 2026-12-24. No schema, migration, API, export or new dependency change. Implementation commits: the branch delivery on `feat/auto-20261224-ac618ae5` at baseline `84a4e9961949e8c39dfb34bc8876f4d3abd389ab`; see the registry for the commit hash.
+Status: **closed**, 2026-12-24. No schema, migration, API, export or new dependency change. Implementation commit: `c0b1fe27c944c92ae17bb12491d9b19e6f1619bc` on `feat/auto-20261224-ac618ae5` (baseline `84a4e9961949e8c39dfb34bc8876f4d3abd389ab`).
 
 Plan: [004-harness-performance](../../implementation/foundation/004-harness-performance.md). Roadmap: [foundation roadmap](../../subsystems/foundation-roadmap.md). Research: [2026-12-24 harness performance](../../research/2026-12-24-harness-performance.md).
 
@@ -55,7 +55,7 @@ No database migration, export change, protocol change or new route. Bundle layou
 - WebKit's failed-module cache behavior is handled by refreshing failed same-origin asset URLs before reload; this is deliberately scoped to route chunk scripts under `/assets/`. Other failed static assets (CSS/font/images) are not tracked by this retry path.
 - No serialization instrumentation counter was added; the single call site and exact-wire-bytes test prove the per-round count.
 - Browser coverage: the lazy-chat fault-injection test and responsive/axe smoke passed on Chromium, Firefox and WebKit; media/theme/visual evidence screenshots remain Chromium captures.
-- No commits were made before this delivery; the work is committed with this closure record.
+- The work is committed at `c0b1fe2` on `feat/auto-20261224-ac618ae5`.
 
 ## Recommendation
 

@@ -1,6 +1,6 @@
 # Chat M031 — Visual review remediation and four additional theme palettes
 
-Status: **closed** (2026-12-24; [closure record](../../closure/chat/031-status.md)). No schema, API or export change; changes committed in this branch delivery.
+Status: **closed** (2026-12-24; [closure record](../../closure/chat/031-status.md)). No schema, API or export change; committed at `c0b1fe2`.
 Repository baseline: `84a4e9961949e8c39dfb34bc8876f4d3abd389ab`.
 Source research: [Visual review](../../research/2026-12-24-visual-review.md), [bugs.md](../../../bugs.md).
 Process: [planning process](../../003-planning-process.md). No new ADR; no schema/API change.

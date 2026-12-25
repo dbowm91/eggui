@@ -1,6 +1,6 @@
 # Memory M030 — Chat memory hardening: unified lexical search, bounded awareness freshness, and safe failure classes
 
-Status: **closed** (2026-12-24; [closure record](../../closure/memory/030-status.md)). Functional work and full Rust gates pass; the follow-up repaired the opt-in latency fixture seed timestamp and recorded deterministic before/after p95 (unified search 50k 284.066 → 186.232 ms, 100k 573.207 → 381.578 ms; the 50k 100 ms target remains missed and is recorded honestly). No schema migration; changes committed in this branch delivery.
+Status: **closed** (2026-12-24; [closure record](../../closure/memory/030-status.md)). Functional work and full Rust gates pass; the follow-up repaired the opt-in latency fixture seed timestamp and recorded deterministic before/after p95 (unified search 50k 284.066 → 186.232 ms, 100k 573.207 → 381.578 ms; the 50k 100 ms target remains missed and is recorded honestly). No schema migration; committed at `c0b1fe2`.
 Repository baseline: `84a4e9961949e8c39dfb34bc8876f4d3abd389ab`.
 Source research: [Memory improvement review](../../research/2026-12-24-memory-improvement-review.md); source closures [Memory M015](../../closure/memory/015-status.md) and [Memory M017](../../closure/memory/017-status.md); roadmap [memory roadmap](../../subsystems/memory-roadmap.md).
 Process: [planning process](../../003-planning-process.md). No new ADR, no schema migration; retention v4 stays default and v5 off.

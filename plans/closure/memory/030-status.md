@@ -1,6 +1,6 @@
 # Memory M030 — Chat memory hardening: closure record
 
-Status: **closed**, 2026-12-24 (follow-up verification completed). No schema migration, export change, route change or new ADR. Implementation commits: the branch delivery on `feat/auto-20261224-ac618ae5` at baseline `84a4e9961949e8c39dfb34bc8876f4d3abd389ab`; see the registry for the commit hash.
+Status: **closed**, 2026-12-24 (follow-up verification completed). No schema migration, export change, route change or new ADR. Implementation commit: `c0b1fe27c944c92ae17bb12491d9b19e6f1619bc` on `feat/auto-20261224-ac618ae5` (baseline `84a4e9961949e8c39dfb34bc8876f4d3abd389ab`).
 
 Plan: [030-chat-memory-hardening](../../implementation/memory/030-chat-memory-hardening.md). Roadmap: [memory roadmap](../../subsystems/memory-roadmap.md). Research: [2026-12-24 memory improvement review](../../research/2026-12-24-memory-improvement-review.md).
 

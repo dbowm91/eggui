@@ -1,6 +1,6 @@
 # Bots M032 — Autonomous memory correctness: closure record
 
-Status: **closed**, 2026-12-24. No schema migration or portable format-version bump. Implementation commits: the branch delivery on `feat/auto-20261224-ac618ae5` at baseline `84a4e9961949e8c39dfb34bc8876f4d3abd389ab`; see the registry for the commit hash.
+Status: **closed**, 2026-12-24. No schema migration or portable format-version bump. Implementation commit: `c0b1fe27c944c92ae17bb12491d9b19e6f1619bc` on `feat/auto-20261224-ac618ae5` (baseline `84a4e9961949e8c39dfb34bc8876f4d3abd389ab`).
 
 Plan: [032-autonomous-memory-correctness](../../implementation/bots/032-autonomous-memory-correctness.md). Roadmaps: [bots roadmap](../../subsystems/bots-roadmap.md), [bot-memory roadmap](../../subsystems/bot-memory-roadmap.md), [memory roadmap](../../subsystems/memory-roadmap.md). Research: [2026-12-24 memory improvement review](../../research/2026-12-24-memory-improvement-review.md).
 
@@ -46,7 +46,7 @@ No schema migration. The portable bundle shape gains one optional episode field 
 - Legacy bundles missing `retention_class` import all episodes as `archive`, so those episodes are not model-searchable until an owner/export updates them; this is the fail-closed contract.
 - M030 fallback tool-call captures still produce no per-step evidence and are refused as `steps_unmapped`; any future fallback evidence capture needs a separate plan. This is intended behavior, not an unmet M030 criterion after B3.
 - The memory runtime correctness checks are deterministic Rust tests; no live provider or browser path is needed for B1/B2/B4/B5. Full Rust gates passed; Chromium gates ran as the shared final suite.
-- No commits were made before this delivery; the work is committed with this closure record.
+- The work is committed at `c0b1fe2` on `feat/auto-20261224-ac618ae5`.
 
 ## Recommendation
 

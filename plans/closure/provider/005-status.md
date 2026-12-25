@@ -1,6 +1,6 @@
 # Provider M005 — Configured server TTS and manual read-aloud for chats, bots and Space pages: closure record
 
-Status: **closed**, 2026-12-24. No schema migration, no durable audio and no new ADR. One authenticated route was added. Implementation commits: the branch delivery on `feat/auto-20261224-ac618ae5` at baseline `84a4e9961949e8c39dfb34bc8876f4d3abd389ab`; see the registry for the commit hash.
+Status: **closed**, 2026-12-24. No schema migration, no durable audio and no new ADR. One authenticated route was added. Implementation commit: `c0b1fe27c944c92ae17bb12491d9b19e6f1619bc` on `feat/auto-20261224-ac618ae5` (baseline `84a4e9961949e8c39dfb34bc8876f4d3abd389ab`).
 
 Plan: [005-tts-read-aloud](../../implementation/provider/005-tts-read-aloud.md). Roadmap: [provider roadmap](../../subsystems/provider-roadmap.md). Research: [2026-12-24 TTS output](../../research/2026-12-24-tts-output.md).
 
@@ -62,7 +62,7 @@ No schema migration: TTS settings use existing `app_settings` via DTO/patch/stor
 - Upstream request cancellation on client disconnect drops the in-flight Axum handler/reqwest future; `tts_client_disconnect_cancels_the_inflight_provider_request` covers the provider-request drop through the real server. Behavior after the provider has already returned its body is not separately tested.
 - Verification uses the local mock/fixture provider, not a paid live TTS provider. Browser coverage: the M005 chat, bot and Space read-aloud tests passed on Chromium, Firefox and WebKit; closure screenshots remain Chromium evidence (non-Chromium runs write evidence only when an override directory is supplied).
 - M030 phone layout gates pass; the Space read-aloud control was checked in the browser screenshots and the Space specs (including Firefox/WebKit for the M005 spec).
-- No commits were made before this delivery; the work is committed with this closure record.
+- The work is committed at `c0b1fe2` on `feat/auto-20261224-ac618ae5`.
 
 ## Recommendation
 

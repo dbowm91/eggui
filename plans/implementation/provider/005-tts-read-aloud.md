@@ -1,6 +1,6 @@
 # Provider M005 — Configured server TTS and manual read-aloud for chats, bots, and Space pages
 
-Status: **closed** (2026-12-24; [closure record](../../closure/provider/005-status.md)). No schema migration, no durable audio and no new ADR; changes committed in this branch delivery. Follow-up added the real-server client-disconnect cancellation test and cross-browser browser coverage.
+Status: **closed** (2026-12-24; [closure record](../../closure/provider/005-status.md)). No schema migration, no durable audio and no new ADR; committed at `c0b1fe2`. Follow-up added the real-server client-disconnect cancellation test and cross-browser browser coverage.
 Repository baseline: `84a4e9961949e8c39dfb34bc8876f4d3abd389ab`.
 Source research: [TTS output](../../research/2026-12-24-tts-output.md), [bugs.md](../../../bugs.md).
 Process: [planning process](../../003-planning-process.md). No new ADR; no schema migration.
