@@ -897,7 +897,10 @@ drawn rather than redrawn.
   data directory. The owner adds one from the same list: the sheet is read by
   the browser and sent to the server, which checks it is a PNG of the right
   size before it keeps it. A sheet of the wrong size is refused, because it
-  would be drawn from the wrong cells.
+  would be drawn from the wrong cells. The sheet and its manifest count against
+  the account's storage quota: an upload that would exceed it is refused before
+  any file is written, and replacing the same pet name counts only the
+  difference.
 - A pet that the owner brought is served to every browser on the machine, so
   the pet is the same pet in every tab rather than a picture in one of them.
 - The two kinds of pet live apart: a pet the owner brought has an id that
