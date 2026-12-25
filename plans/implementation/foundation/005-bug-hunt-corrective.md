@@ -1,6 +1,6 @@
 # Foundation M005 — Bug-hunt corrective: integration bounds, storage/control safety, memory fidelity, coding isolation and web races
 
-Status: **active** (implementation and verification pending). No planned schema or API break; portable export gains optional fields. Repository baseline: `f451c2f` on `feat/auto-20261224-ac618ae5`; the unrelated prior tabs/agents UI work is committed separately as `8224980`. The 2026-12-24 cycle-2 `bugs.md` report was the source for this plan and is removed after plan creation.
+Status: **closed**, 2026-12-25. Implementation commit: `499782e3511804125663e0fac16434699d7381ef`; closure: [005-status](../../closure/foundation/005-status.md). No planned schema or API break; portable export gains optional fields. Repository baseline: `f451c2f` on `feat/auto-20261224-ac618ae5`; the unrelated prior tabs/agents UI work is committed separately as `8224980`. The 2026-12-24 cycle-2 `bugs.md` report was the source for this plan and is removed after plan creation.
 Process: [planning process](../../003-planning-process.md). No new ADR.
 
 ## 1. Objective
