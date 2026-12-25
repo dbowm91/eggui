@@ -70,6 +70,7 @@ beforeEach(() => {
   libraryState.error = '';
   libraryState.hasMore = false;
   libraryState.selectedId = null;
+  libraryState.selectedAsset = null;
   libraryState.busyId = '';
   libraryState.uploads = [];
   vi.mocked(api.libraryAssets).mockReset().mockResolvedValue([]);
@@ -203,5 +204,80 @@ describe('library uploads', () => {
     const empty = new File([], 'empty.txt', { type: 'text/plain' });
     await libraryState.uploadFiles([empty]);
     expect(api.uploadAttachment).not.toHaveBeenCalled();
+  });
+});
+
+describe('library state reset', () => {
+  it('clears account state and ignores a load that resolves after reset', async () => {
+    let resolveAssets: (value: LibraryAsset[]) => void = () => {};
+    vi.mocked(api.libraryAssets).mockReturnValueOnce(
+      new Promise<LibraryAsset[]>(resolve => { resolveAssets = resolve; })
+    );
+    const loading = libraryState.load();
+    expect(libraryState.loading).toBe(true);
+
+    libraryState.assets = [asset()];
+    libraryState.storage = storage;
+    libraryState.view = { ...emptyLibraryView(), favorite: true, query: 'stale' };
+    libraryState.selectedId = 'lib_1';
+    libraryState.selectedAsset = asset();
+    libraryState.busyId = 'lib_1';
+    libraryState.uploads = [{ id: 'u1', name: 'a.txt', percent: 50, status: 'uploading' }];
+    libraryState.focusId = 'lib_1';
+    libraryState.focusMissing = true;
+    libraryState.focusBusy = true;
+    libraryState.hasMore = true;
+    libraryState.error = 'stale';
+
+    libraryState.reset();
+
+    expect(libraryState.assets).toEqual([]);
+    expect(libraryState.storage).toBeNull();
+    expect(libraryState.view).toEqual(emptyLibraryView());
+    expect(libraryState.loading).toBe(false);
+    expect(libraryState.loadingMore).toBe(false);
+    expect(libraryState.error).toBe('');
+    expect(libraryState.hasMore).toBe(false);
+    expect(libraryState.selectedId).toBeNull();
+    expect(libraryState.selectedAsset).toBeNull();
+    expect(libraryState.busyId).toBe('');
+    expect(libraryState.uploads).toEqual([]);
+    expect(libraryState.focusId).toBeNull();
+    expect(libraryState.focusMissing).toBe(false);
+    expect(libraryState.focusBusy).toBe(false);
+
+    resolveAssets([asset({ id: 'lib_stale' })]);
+    await loading;
+    expect(libraryState.assets).toEqual([]);
+    expect(libraryState.loading).toBe(false);
+  });
+
+  it('keeps a signed-out upload from landing in the next account', async () => {
+    vi.mocked(api.saveLibraryAsset).mockClear();
+    vi.mocked(api.libraryAssets).mockClear();
+    let resolveUpload: (value: {
+      id: string;
+      name: string;
+      media_type: string;
+      bytes: number;
+      sha256: string;
+    }) => void = () => {};
+    vi.mocked(api.uploadAttachment).mockReturnValueOnce(
+      new Promise(resolve => { resolveUpload = resolve; })
+    );
+    const file = new File(['ok'], 'good.csv', { type: 'text/csv' });
+
+    const uploading = libraryState.uploadFiles([file]);
+    expect(libraryState.uploads).toHaveLength(1);
+
+    libraryState.reset();
+    expect(libraryState.uploads).toEqual([]);
+
+    resolveUpload({ id: 'a_good', name: 'good.csv', media_type: 'text/csv', bytes: 2, sha256: 'a'.repeat(64) });
+    await uploading;
+
+    expect(libraryState.uploads).toEqual([]);
+    expect(api.saveLibraryAsset).not.toHaveBeenCalled();
+    expect(api.libraryAssets).not.toHaveBeenCalled();
   });
 });

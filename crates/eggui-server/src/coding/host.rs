@@ -105,6 +105,16 @@ fn closed_event() -> Value {
     json!({ "__host_closed": true })
 }
 
+/// True for the notifications that end a turn. While the `turn/submit`
+/// acknowledgement is pending, the first terminal event is kept in its own
+/// slot so queue overflow can never drop it.
+fn is_terminal_event(event: &Value) -> bool {
+    matches!(
+        event.get("method").and_then(Value::as_str),
+        Some("turn/done" | "turn/error")
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
@@ -1585,11 +1595,12 @@ where
         }
         let turn_id = uuid::Uuid::new_v4().to_string();
         // A late notification from a previous turn must not be attributed here.
-        {
-            let mut events = self.receiver.lock().await;
-            while events.try_recv().is_ok() {}
-        }
-        let (id, reply) = self.register()?;
+        // Hold the receiver for the whole turn: while the `turn/submit`
+        // acknowledgement is pending, the sole stdout reader can only be
+        // unblocked by draining this queue.
+        let mut events = self.receiver.lock().await;
+        while events.try_recv().is_ok() {}
+        let (id, mut reply) = self.register()?;
         let payload = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -1604,16 +1615,54 @@ where
             self.forget(id);
             return Err(error);
         }
-        let active_turn_id = match tokio::time::timeout(TURN_SUBMIT_TIMEOUT, reply).await {
-            Err(_) => {
+        // Drain the bounded queue while the acknowledgement is in flight. The
+        // reader awaits `send` when the queue is full, so waiting on the reply
+        // alone would deadlock once more than EVENT_CHANNEL_CAPACITY
+        // notifications arrive first. The pre-ACK buffer is bounded at the same
+        // capacity: on overflow the oldest non-terminal notification is
+        // dropped, which preserves the arrival order of everything retained.
+        // The first terminal (`turn/done` or `turn/error`) has its own slot
+        // and is never dropped by overflow.
+        let submit_deadline = tokio::time::Instant::now() + TURN_SUBMIT_TIMEOUT;
+        let mut buffered = VecDeque::new();
+        let mut terminal_event = None;
+        let acknowledged = loop {
+            tokio::select! {
+                biased;
+                result = &mut reply => break Some(result),
+                event = events.recv() => {
+                    let Some(event) = event else {
+                        self.forget(id);
+                        return Err(self.closed_error());
+                    };
+                    if event.get("__host_closed").is_some() {
+                        self.forget(id);
+                        return Err(self.closed_error());
+                    }
+                    if is_terminal_event(&event) {
+                        if terminal_event.is_none() {
+                            terminal_event = Some(event);
+                        }
+                    } else {
+                        if buffered.len() >= EVENT_CHANNEL_CAPACITY {
+                            let _ = buffered.pop_front();
+                        }
+                        buffered.push_back(event);
+                    }
+                }
+                _ = tokio::time::sleep_until(submit_deadline) => break None,
+            }
+        };
+        let active_turn_id = match acknowledged {
+            None => {
                 self.forget(id);
                 return Err(CodingError::Timeout);
             }
-            Ok(Err(_)) | Ok(Ok(Err(_))) => return Err(self.closed_error()),
-            Ok(Ok(Ok(HostReply::Rpc(error)))) => return Err(coding_error_from_rpc(&error)),
+            Some(Err(_)) | Some(Ok(Err(_))) => return Err(self.closed_error()),
+            Some(Ok(Ok(HostReply::Rpc(error)))) => return Err(coding_error_from_rpc(&error)),
             // The acknowledgement echoes the turn id. Adopting it means a host
             // that generated its own id still correlates its notifications.
-            Ok(Ok(Ok(HostReply::Result(value)))) => value
+            Some(Ok(Ok(HostReply::Result(value)))) => value
                 .get("turnId")
                 .and_then(Value::as_str)
                 .filter(|id| !id.trim().is_empty())
@@ -1622,35 +1671,54 @@ where
         };
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(budget_seconds.max(60));
-        let mut events = self.receiver.lock().await;
         let mut usage = None;
         let mut cancelled = false;
-        let terminal = loop {
-            tokio::select! {
-                biased;
-                changed = wait_for_cancel(cancel) => {
-                    if changed {
-                        cancelled = true;
+        // Replay pre-ACK notifications in arrival order before the normal pump.
+        // They go through the same `apply_event` path, so text, usage, progress
+        // and terminal handling behave exactly as if they arrived after the ACK.
+        let mut early_terminal = None;
+        for event in buffered.into_iter().chain(terminal_event.into_iter()) {
+            match self.apply_event(&event, session_id, &active_turn_id, progress, &mut usage) {
+                Some(PumpEnd::Done { stop_reason }) => {
+                    early_terminal = Some(Ok(stop_reason));
+                    break;
+                }
+                Some(PumpEnd::Failed(error)) => {
+                    early_terminal = Some(Err(error));
+                    break;
+                }
+                None => {}
+            }
+        }
+        let terminal = match early_terminal {
+            Some(terminal) => Some(terminal),
+            None => loop {
+                tokio::select! {
+                    biased;
+                    changed = wait_for_cancel(cancel) => {
+                        if changed {
+                            cancelled = true;
+                            break None;
+                        }
+                    }
+                    event = events.recv() => {
+                        let Some(event) = event else {
+                            return Err(self.closed_error());
+                        };
+                        if event.get("__host_closed").is_some() {
+                            return Err(self.closed_error());
+                        }
+                        match self.apply_event(&event, session_id, &active_turn_id, progress, &mut usage) {
+                            Some(PumpEnd::Done { stop_reason }) => break Some(Ok(stop_reason)),
+                            Some(PumpEnd::Failed(error)) => break Some(Err(error)),
+                            None => {}
+                        }
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
                         break None;
                     }
                 }
-                event = events.recv() => {
-                    let Some(event) = event else {
-                        return Err(self.closed_error());
-                    };
-                    if event.get("__host_closed").is_some() {
-                        return Err(self.closed_error());
-                    }
-                    match self.apply_event(&event, session_id, &active_turn_id, progress, &mut usage) {
-                        Some(PumpEnd::Done { stop_reason }) => break Some(Ok(stop_reason)),
-                        Some(PumpEnd::Failed(error)) => break Some(Err(error)),
-                        None => {}
-                    }
-                }
-                _ = tokio::time::sleep_until(deadline) => {
-                    break None;
-                }
-            }
+            },
         };
 
         if let Some(terminal) = terminal {

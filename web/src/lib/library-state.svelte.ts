@@ -56,6 +56,8 @@ class LibraryState {
   error = $state('');
   hasMore = $state(false);
   selectedId = $state<string | null>(null);
+  /** A deep-link target fetched outside the loaded pages; keeps detail visible. */
+  selectedAsset = $state<LibraryAsset | null>(null);
   busyId = $state('');
   uploads = $state<LibraryUpload[]>([]);
   /** The `?asset=` deep-link focus; the matched row is highlighted. */
@@ -65,9 +67,39 @@ class LibraryState {
   focusBusy = $state(false);
   private focusToken = 0;
   private requestToken = 0;
+  /** Invalidates in-flight uploads when the workspace is torn down. */
+  private uploadGeneration = 0;
 
   get selected(): LibraryAsset | null {
-    return this.assets.find(asset => asset.id === this.selectedId) ?? null;
+    return (
+      this.assets.find(asset => asset.id === this.selectedId) ??
+      (this.selectedAsset && this.selectedAsset.id === this.selectedId ? this.selectedAsset : null)
+    );
+  }
+
+  /**
+   * Drop workspace-owned state on sign-out. Bumping the request and focus
+   * tokens invalidates in-flight loads and focus walks, and the upload
+   * generation keeps an older account's upload from landing in the next one.
+   */
+  reset(): void {
+    this.requestToken += 1;
+    this.focusToken += 1;
+    this.uploadGeneration += 1;
+    this.assets = [];
+    this.storage = null;
+    this.view = emptyLibraryView();
+    this.loading = false;
+    this.loadingMore = false;
+    this.error = '';
+    this.hasMore = false;
+    this.selectedId = null;
+    this.selectedAsset = null;
+    this.busyId = '';
+    this.uploads = [];
+    this.focusId = null;
+    this.focusMissing = false;
+    this.focusBusy = false;
   }
 
   get filtered(): boolean {
@@ -91,8 +123,12 @@ class LibraryState {
       this.assets = assets;
       this.hasMore = assets.length >= LIBRARY_PAGE_SIZE;
       if (storage) this.storage = storage;
+      // Once the loaded pages carry the pinned row, the list is the source of truth.
+      if (this.selectedAsset && assets.some(asset => asset.id === this.selectedAsset?.id)) {
+        this.selectedAsset = null;
+      }
       if (this.selectedId && !assets.some(asset => asset.id === this.selectedId)) {
-        this.selectedId = null;
+        if (!this.selectedAsset || this.selectedAsset.id !== this.selectedId) this.selectedId = null;
       }
     } catch (cause) {
       if (token !== this.requestToken) return;
@@ -116,19 +152,25 @@ class LibraryState {
         toasts.error(messageOf(cause, 'More Library files could not be loaded.'));
       }
     } finally {
-      this.loadingMore = false;
+      if (token === this.requestToken) this.loadingMore = false;
     }
   }
 
   async setView(patch: Partial<LibraryView>): Promise<void> {
     this.view = { ...this.view, ...patch };
     this.selectedId = null;
+    this.selectedAsset = null;
     this.clearFocus();
     await this.load();
   }
 
   select(id: string | null): void {
     this.selectedId = id;
+    // A pinned target survives only while it stays the selection and is still
+    // outside the loaded rows; selecting any other file drops it.
+    if (!id || this.selectedAsset?.id !== id || this.assets.some(asset => asset.id === id)) {
+      this.selectedAsset = null;
+    }
     if (id !== this.focusId) this.clearFocus();
   }
 
@@ -153,6 +195,7 @@ class LibraryState {
       // A trashed asset is only visible in the trash view.
       this.view = { ...emptyLibraryView(), trashed: Boolean(asset.deleted_at_ms) };
       this.selectedId = null;
+      this.selectedAsset = null;
       await this.load();
       if (token !== this.focusToken) return;
       // Walk pages only as far as needed; the first page covers the common case.
@@ -162,12 +205,16 @@ class LibraryState {
         await this.loadMore();
         if (token !== this.focusToken) return;
       }
+      // The server already resolved this row. When the walk stops short of it,
+      // pin the fetched asset so the detail panel still opens instead of nothing.
+      this.selectedAsset = this.assets.some(item => item.id === asset.id) ? null : asset;
       this.selectedId = asset.id;
       this.focusMissing = false;
     } catch (cause) {
       if (token !== this.focusToken) return;
       if (cause instanceof ApiRequestError && cause.status === 404) {
         this.selectedId = null;
+        this.selectedAsset = null;
         this.focusMissing = true;
       } else {
         this.error = messageOf(cause, 'The requested Library file could not be opened.');
@@ -194,6 +241,7 @@ class LibraryState {
       } else {
         this.assets = this.assets.map(item => item.id === updated.id ? updated : item);
       }
+      if (this.selectedAsset?.id === updated.id) this.selectedAsset = updated;
     } catch (cause) {
       toasts.error(messageOf(cause, 'The favorite could not be changed.'));
     } finally {
@@ -206,6 +254,7 @@ class LibraryState {
     try {
       await trashLibraryAsset(id);
       this.selectedId = null;
+      this.selectedAsset = null;
       await this.load();
       toasts.success('Moved to trash. Files stay until you delete them forever or after 30 days.');
     } catch (cause) {
@@ -220,6 +269,7 @@ class LibraryState {
     try {
       await restoreLibraryAsset(id);
       this.selectedId = null;
+      this.selectedAsset = null;
       await this.load();
       toasts.success('Restored to Library.');
     } catch (cause) {
@@ -234,6 +284,7 @@ class LibraryState {
     try {
       await purgeLibraryAsset(id);
       this.selectedId = null;
+      this.selectedAsset = null;
       await this.load();
       toasts.success('Deleted forever.');
     } catch (cause) {
@@ -279,22 +330,31 @@ class LibraryState {
    * the error visible and relies on the attachment GC for the orphaned upload.
    */
   private async uploadOne(file: File): Promise<void> {
+    const generation = this.uploadGeneration;
     const id = uploadId();
     this.uploads = [...this.uploads, { id, name: file.name, percent: 0, status: 'uploading' }];
     try {
       const attachment = await uploadAttachment(file, {
-        onProgress: percent => this.updateUpload(id, { percent: Math.min(percent, 95) })
+        onProgress: percent => {
+          if (generation === this.uploadGeneration) {
+            this.updateUpload(id, { percent: Math.min(percent, 95) });
+          }
+        }
       });
+      if (generation !== this.uploadGeneration) return;
       this.updateUpload(id, { percent: 97 });
       await saveLibraryAsset(attachment.id);
+      if (generation !== this.uploadGeneration) return;
       this.uploads = this.uploads.filter(upload => upload.id !== id);
       await this.load();
     } catch (cause) {
+      if (generation !== this.uploadGeneration) return;
       this.updateUpload(id, { status: 'failed', error: messageOf(cause, 'The file could not be saved.') });
     }
   }
 
   async uploadFiles(files: FileList | File[]): Promise<void> {
+    const generation = this.uploadGeneration;
     const accepted: File[] = [];
     for (const file of Array.from(files)) {
       if (file.size === 0) {
@@ -319,7 +379,7 @@ class LibraryState {
       }
     );
     await Promise.all(workers);
-    await this.refreshStorage();
+    if (generation === this.uploadGeneration) await this.refreshStorage();
   }
 
   /** Remaining composer slots for the "Use in chat" action. */

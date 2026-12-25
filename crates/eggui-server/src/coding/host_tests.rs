@@ -25,6 +25,10 @@ use crate::coding::{
 };
 
 const SECRET: &str = "sk-test-secret-value-1234567890";
+/// More pre-ACK notifications than the bounded queue can hold, so the stdout
+/// reader would block on `send` unless the turn pump drains the queue while
+/// waiting for the `turn/submit` acknowledgement.
+const PRE_ACK_FLOOD_EVENTS: usize = EVENT_CHANNEL_CAPACITY + 36;
 
 // ---------------------------------------------------------------------------
 // A scripted host over an in-memory duplex
@@ -146,6 +150,28 @@ async fn respond(scenario: &str, request: &Value, out: &mut WriteHalf<DuplexStre
             }
             if scenario == "silent" {
                 return true;
+            }
+            if scenario == "pre-ack-flood" {
+                for index in 0..PRE_ACK_FLOOD_EVENTS {
+                    let sent = write_frame(
+                        out,
+                        notification(
+                            "turn/text",
+                            json!({
+                                "sessionId": "sess-1",
+                                "turnId": turn_id,
+                                "delta": format!("event-{index:03}|"),
+                            }),
+                        ),
+                    )
+                    .await;
+                    if !sent {
+                        return false;
+                    }
+                }
+                // Let the host drain the bounded queue into its pre-ACK buffer
+                // before the acknowledgement reaches the pipe.
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
             let acknowledged = write_frame(
                 out,
@@ -292,6 +318,25 @@ async fn respond(scenario: &str, request: &Value, out: &mut WriteHalf<DuplexStre
                                 "turnId": turn_id,
                                 "stopReason": "end_turn",
                                 "usage": { "reported": false },
+                            }),
+                        ),
+                    )
+                    .await
+                }
+                "pre-ack-flood" => {
+                    write_frame(
+                        out,
+                        notification(
+                            "turn/done",
+                            json!({
+                                "sessionId": "sess-1",
+                                "turnId": turn_id,
+                                "stopReason": "end_turn",
+                                "usage": {
+                                    "reported": true,
+                                    "inputTokens": 812,
+                                    "outputTokens": 96,
+                                },
                             }),
                         ),
                     )
@@ -1458,6 +1503,74 @@ async fn shutdown_releases_queued_notifications() {
         deltas.is_empty(),
         "a closed session releases queued notifications: {deltas:?}"
     );
+}
+
+#[tokio::test]
+async fn a_pre_ack_notification_flood_is_drained_during_the_submit_ack_wait() {
+    let host = fake_host("pre-ack-flood");
+    let opened = opened(&host).await;
+    let (sender, mut receiver) = mpsc::channel(MAX_ACTIVITY_ROWS as usize + 8);
+    let (_cancel_sender, cancel) = cancel_channel();
+    let started = tokio::time::Instant::now();
+    let report = tokio::time::timeout(
+        Duration::from_secs(5),
+        host.session.turn(
+            &opened.session_id,
+            "build a page",
+            60,
+            &cancel,
+            &ProgressSink::unthrottled(sender),
+        ),
+    )
+    .await
+    .expect("pre-ACK notifications are drained while waiting for the acknowledgement")
+    .unwrap();
+    assert!(
+        started.elapsed() < TURN_SUBMIT_TIMEOUT,
+        "the flood completes without waiting for the submit timeout"
+    );
+    assert_eq!(report.stop_reason, "end_turn");
+    assert!(!report.truncated);
+    assert_eq!(
+        report.usage,
+        Some(TurnUsage {
+            input_tokens: Some(812),
+            output_tokens: Some(96),
+            cached_tokens: None,
+        })
+    );
+
+    let full: String = (0..PRE_ACK_FLOOD_EVENTS)
+        .map(|index| format!("event-{index:03}|"))
+        .collect();
+    assert!(
+        !report.summary.is_empty() && full.ends_with(&report.summary),
+        "buffered pre-ACK notifications replay in arrival order: {:?}",
+        report.summary
+    );
+    assert!(
+        report
+            .summary
+            .ends_with(&format!("event-{:03}|", PRE_ACK_FLOOD_EVENTS - 1)),
+        "the last pre-ACK event is preserved"
+    );
+
+    let mut labels = Vec::new();
+    while let Ok(progress) = receiver.try_recv() {
+        labels.push(progress.label);
+    }
+    assert_eq!(
+        labels.last().map(String::as_str),
+        Some("CodeGG · finished"),
+        "the turn finishes in order: {labels:?}"
+    );
+    assert!(
+        labels
+            .iter()
+            .any(|label| label.ends_with(&format!("event-{:03}|", PRE_ACK_FLOOD_EVENTS - 1))),
+        "progress reflects the final pre-ACK text event: {labels:?}"
+    );
+    assert!(host.session.is_live());
 }
 
 // ---------------------------------------------------------------------------

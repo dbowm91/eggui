@@ -1,4 +1,4 @@
-use eggui_store::{ATTACHMENT_MAX_OBJECTS, SCHEMA_VERSION};
+use eggui_store::SCHEMA_VERSION;
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use fs2::FileExt;
 use rusqlite::{Connection, OptionalExtension, backup::Backup};
@@ -17,9 +17,14 @@ use uuid::Uuid;
 
 const FORMAT_VERSION: u32 = 1;
 const MAX_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-/// 512 attachment objects contribute two files each, plus the database, manifest,
-/// and 30 entries of forward-compatible headroom.
-const MAX_RESTORE_ENTRIES: usize = ATTACHMENT_MAX_OBJECTS as usize * 2 + 2 + 30;
+/// Hard ceiling on archive entries before a manifest has been read.
+///
+/// A format-v1 backup writes `manifest.json` first and caps it at 4 MiB. Every
+/// manifest file entry needs at least an `accounts/<id>/<path>` key plus JSON
+/// size and sha256 fields, so a valid manifest declares well under 64k files.
+/// Once the manifest is read, the effective bound is the manifest itself plus
+/// one entry per declared file.
+const MAX_RESTORE_ENTRIES: usize = 64 * 1024;
 const RESTORE_JOURNAL_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -2283,6 +2288,8 @@ fn extract_archive(archive_path: &Path, stage: &Path) -> Result<(), String> {
         .map_err(|_| "Backup archive is malformed.")?;
     let mut total = 0_u64;
     let mut count = 0_usize;
+    let mut limit = MAX_RESTORE_ENTRIES;
+    let mut declared: Option<BTreeSet<String>> = None;
     let mut seen = BTreeSet::new();
     for entry in entries {
         let mut entry = entry.map_err(|_| "Backup archive entry could not be read.")?;
@@ -2309,8 +2316,16 @@ fn extract_archive(archive_path: &Path, stage: &Path) -> Result<(), String> {
         total = total.saturating_add(entry.size());
         count += 1;
         if total > MAX_ARCHIVE_BYTES
-            || count > MAX_RESTORE_ENTRIES
+            || count > limit
             || (name == "manifest.json" && entry.size() > 4 * 1024 * 1024)
+        {
+            return Err("Backup archive exceeds the restore limits.".into());
+        }
+        // Once the manifest is known, an undeclared extra entry is refused
+        // before it is unpacked rather than left to the staged-tree check.
+        if name != "manifest.json"
+            && let Some(declared) = &declared
+            && !declared.contains(&name)
         {
             return Err("Backup archive exceeds the restore limits.".into());
         }
@@ -2321,6 +2336,21 @@ fn extract_archive(archive_path: &Path, stage: &Path) -> Result<(), String> {
             return Err("Backup archive path escaped its staging directory.".into());
         }
         sync_extracted_file(&stage.join(&name))?;
+        if name == "manifest.json" {
+            // Format-v1 writers put the manifest first, so the archive may hold
+            // only its manifest plus the declared files. A malformed manifest
+            // keeps the hard ceiling here and fails in validate_staged with the
+            // existing manifest error.
+            if let Ok(bytes) = fs::read(stage.join("manifest.json"))
+                && let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes)
+            {
+                limit = MAX_RESTORE_ENTRIES.min(manifest.files.len().saturating_add(1));
+                if count > limit {
+                    return Err("Backup archive exceeds the restore limits.".into());
+                }
+                declared = Some(manifest.files.into_keys().collect());
+            }
+        }
     }
     Ok(())
 }
@@ -2933,7 +2963,7 @@ fn now_ms() -> i64 {
 mod tests {
     use super::*;
     use eggui_control::{Account, ControlStore};
-    use eggui_store::{BeginRun, Store};
+    use eggui_store::{ATTACHMENT_MAX_OBJECTS, BeginRun, Store};
 
     fn tamper_database_payload(source: &Path, output: &Path) {
         let mut input = tar::Archive::new(GzDecoder::new(File::open(source).unwrap()));
@@ -2989,8 +3019,12 @@ mod tests {
         );
     }
 
-    fn write_test_archive(archive_path: &Path, payloads: &BTreeMap<String, Vec<u8>>) {
-        let files = payloads
+    fn write_test_archive(
+        archive_path: &Path,
+        declared: &BTreeMap<String, Vec<u8>>,
+        payloads: &BTreeMap<String, Vec<u8>>,
+    ) {
+        let files = declared
             .iter()
             .map(|(name, bytes)| {
                 (
@@ -3246,10 +3280,6 @@ mod tests {
         let mut tar = tar::Archive::new(GzDecoder::new(File::open(&archive).unwrap()));
         let entries = tar.entries().unwrap().count();
         assert_eq!(entries, ATTACHMENT_MAX_OBJECTS as usize * 2 + 2);
-        assert_eq!(
-            MAX_RESTORE_ENTRIES,
-            ATTACHMENT_MAX_OBJECTS as usize * 2 + 32
-        );
 
         let restored = root.path().join("restored");
         restore(&archive, &restored).unwrap();
@@ -3277,14 +3307,17 @@ mod tests {
     }
 
     #[test]
-    fn archive_above_derived_restore_entry_limit_is_refused() {
+    fn archive_with_undeclared_extra_entry_is_refused_over_the_manifest_bound() {
         let root = tempfile::tempdir().unwrap();
-        let archive = root.path().join("too-many.tar.gz");
-        let mut payloads = BTreeMap::from([("eggui.sqlite3".into(), b"not a database".to_vec())]);
-        for index in 0..MAX_RESTORE_ENTRIES {
-            payloads.insert(format!("attachments/{index}.blob"), vec![0]);
-        }
-        write_test_archive(&archive, &payloads);
+        let declared = BTreeMap::from([
+            ("eggui.sqlite3".into(), b"not a database".to_vec()),
+            ("attachments/0.blob".into(), vec![0]),
+            ("attachments/1.blob".into(), vec![1]),
+        ]);
+        let mut payloads = declared.clone();
+        payloads.insert("attachments/2.blob".into(), vec![2]);
+        let archive = root.path().join("undeclared-extra.tar.gz");
+        write_test_archive(&archive, &declared, &payloads);
         let target = root.path().join("target");
         fs::create_dir(&target).unwrap();
         fs::write(target.join("sentinel"), b"preserve").unwrap();
@@ -3294,6 +3327,101 @@ mod tests {
         assert_eq!(fs::read(target.join("sentinel")).unwrap(), b"preserve");
         assert_no_restore_staging(&target);
         assert!(!restore_journal_path(&target).exists());
+
+        // Even when the entry count matches the manifest, an undeclared entry
+        // is refused before it is unpacked.
+        let swapped = BTreeMap::from([
+            ("eggui.sqlite3".into(), b"not a database".to_vec()),
+            ("attachments/0.blob".into(), vec![0]),
+            ("attachments/3.blob".into(), vec![3]),
+        ]);
+        let archive = root.path().join("undeclared-swapped.tar.gz");
+        write_test_archive(&archive, &declared, &swapped);
+        let target = root.path().join("swapped-target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("sentinel"), b"preserve").unwrap();
+
+        let error = restore(&archive, &target).unwrap_err();
+        assert!(error.contains("restore limits"), "{error}");
+        assert_eq!(fs::read(target.join("sentinel")).unwrap(), b"preserve");
+        assert_no_restore_staging(&target);
+        assert!(!restore_journal_path(&target).exists());
+    }
+
+    /// Every declared file under a manifest-complete archive is bounded by the
+    /// manifest, not by the old single-account 1,056 entry cap.
+    #[tokio::test]
+    async fn backup_restores_multi_account_roots_above_the_old_entry_cap() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let control = ControlStore::open(data.join("control.sqlite3"))
+            .await
+            .unwrap();
+        let accounts = ["multi-one", "multi-two"];
+        for id in accounts {
+            create_test_account(&control, &data, id).await;
+        }
+        drop(control);
+
+        let per_account = 540;
+        let mut expected = Vec::new();
+        for id in accounts {
+            let exports = data.join("accounts").join(id).join("exports");
+            fs::create_dir_all(&exports).unwrap();
+            for index in 0..per_account {
+                let name = format!("export-{index:03}.txt");
+                let bytes = format!("{id}-{index}").into_bytes();
+                fs::write(exports.join(&name), &bytes).unwrap();
+                expected.push((id, name, bytes));
+            }
+        }
+        // Control database, two account databases and the manifest.
+        let total_entries = accounts.len() * per_account + 4;
+        assert!(
+            total_entries > 1_056,
+            "the archive must exceed the old single-account restore cap: {total_entries}"
+        );
+
+        let archive = root.path().join("multi-account.tar.gz");
+        backup(&data, &archive).unwrap();
+        let mut tar = tar::Archive::new(GzDecoder::new(File::open(&archive).unwrap()));
+        let entries = tar.entries().unwrap().count();
+        assert_eq!(entries, total_entries);
+        let unpacked = unpack_archive(&archive);
+        let manifest: Manifest = serde_json::from_slice(&unpacked["manifest.json"]).unwrap();
+        assert_eq!(manifest.files.len(), total_entries - 1);
+
+        let restored = root.path().join("restored");
+        restore(&archive, &restored).unwrap();
+        let restored_control = ControlStore::open(restored.join("control.sqlite3"))
+            .await
+            .unwrap();
+        let restored_accounts = restored_control.list_accounts().await.unwrap();
+        assert_eq!(
+            restored_accounts
+                .iter()
+                .map(|account| account.id.as_str())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(accounts)
+        );
+        drop(restored_control);
+        for id in accounts {
+            assert!(
+                restored
+                    .join("accounts")
+                    .join(id)
+                    .join("eggui.sqlite3")
+                    .is_file()
+            );
+        }
+        for (id, name, bytes) in expected {
+            let path = restored
+                .join("accounts")
+                .join(id)
+                .join("exports")
+                .join(&name);
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{}", path.display());
+        }
     }
 
     /// Backup closure: a standalone generated Library asset and a

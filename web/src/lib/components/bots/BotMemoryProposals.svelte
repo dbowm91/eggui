@@ -14,7 +14,7 @@
   const status = $derived(app.memoryProposalStatus(bot.id));
   const loading = $derived(app.memoryProposalsLoading(bot.id));
   const error = $derived(app.memoryProposalsError(bot.id));
-  const busy = $derived(app.botActionBusy === bot.id);
+  const busy = $derived(app.botActionBusy !== '');
   const pendingCount = $derived(list?.pending ?? 0);
   const proposals = $derived(list?.proposals ?? []);
   const itemErrors = $derived(app.memoryProposalItemErrors(bot.id));

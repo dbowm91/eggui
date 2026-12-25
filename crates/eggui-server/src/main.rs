@@ -4400,10 +4400,26 @@ impl AttachmentStore {
     }
 
     /// Delete one attachment from content-row metadata.
+    ///
+    /// A bucket-backed account skips the delete while another publication of
+    /// the same SHA is in flight. The check and the delete run under the
+    /// pending registry's exclusive gate, so a new mark cannot slip between
+    /// them; the publication owns the object until its row is published or
+    /// its cleanup finishes.
     async fn delete_meta(
         &self,
         meta: &eggui_store::AttachmentMeta,
     ) -> Result<bool, AttachmentDeleteError> {
+        let Some(backend) = &self.backend else {
+            return self.delete_known(&meta.id, &meta.sha256).await;
+        };
+        let _gate = backend.pending.exclusive().await;
+        if backend
+            .pending
+            .is_pending(&backend.account_id, &meta.sha256)
+        {
+            return Ok(false);
+        }
         self.delete_known(&meta.id, &meta.sha256).await
     }
 
@@ -32121,6 +32137,147 @@ mod tests {
         assert!(store.get(&record.id).await.is_err());
     }
 
+    /// A state whose attachment store writes to a local object store, using the
+    /// same pending registry semantics as a hosted bucket account.
+    async fn bucket_test_state() -> (tempfile::TempDir, AppState) {
+        let (directory, mut state) = test_state().await;
+        let bucket_directory = directory.path().join("bucket");
+        std::fs::create_dir_all(&bucket_directory).unwrap();
+        let bucket = Arc::new(crate::blob::local::LocalBlobStore::new(bucket_directory));
+        let attachments_directory = directory.path().join("attachments");
+        std::fs::create_dir_all(&attachments_directory).unwrap();
+        state.attachments = AttachmentStore::with_backend(
+            attachments_directory,
+            AttachmentBackend {
+                name: "s3".to_owned(),
+                store: Some(bucket),
+                account_id: state.account_id.clone(),
+                content: state.store.clone(),
+                control: state.auth.control.clone(),
+                cache: Arc::new(crate::blob_ops::cache::BlobReadCache::default()),
+                pending: Arc::new(crate::blob_ops::pending::PendingPublications::new()),
+            },
+        );
+        (directory, state)
+    }
+
+    #[tokio::test]
+    async fn pending_publication_protects_a_shared_sha_object_from_prune_and_delete_meta() {
+        let (_directory, state) = bucket_test_state().await;
+        let bytes: &[u8] = b"pending publication bytes";
+        let sha256 = crate::blob::sha256_hex(bytes);
+        let backend = state.attachments.blob_backend().cloned().unwrap();
+        let store = backend.store.clone().unwrap();
+        let key = crate::blob::object_key(&backend.account_id, &sha256);
+
+        // An old, unreferenced content row and its bucket object/control row.
+        let old = put_test_attachment(&state, "old.txt", bytes).await;
+        assert_eq!(old.sha256, sha256);
+        let connection = rusqlite::Connection::open(state.store.path()).unwrap();
+        connection
+            .execute(
+                "UPDATE attachments SET created_at_ms = 0 WHERE id = ?1",
+                [&old.id],
+            )
+            .unwrap();
+        drop(connection);
+
+        // A same-SHA publication is in flight: marked pending with fresh bytes.
+        let pending = backend.pending.mark(&backend.account_id, &sha256).await;
+        let fresh = state
+            .attachments
+            .put("fresh.txt".into(), "text/plain".into(), bytes)
+            .await
+            .unwrap();
+        assert_eq!(fresh.sha256, sha256);
+        assert!(backend.pending.is_pending(&backend.account_id, &sha256));
+
+        // GC prune removes the old content row and hands its metadata to
+        // delete_meta, which must not delete the object while pending.
+        let response = attachment_gc(state.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            state
+                .store
+                .attachment_meta(old.id.clone())
+                .await
+                .unwrap()
+                .is_none(),
+            "the aged unreferenced content row is pruned"
+        );
+        assert_eq!(store.get_verified(&key).await.unwrap().as_slice(), bytes);
+        assert!(
+            backend
+                .control
+                .attachment_object(&backend.account_id, &sha256)
+                .await
+                .unwrap()
+                .is_some(),
+            "the control row survives while the publication is pending"
+        );
+
+        // Publishing the new row makes reads succeed, before and after the
+        // pending mark drops.
+        state
+            .store
+            .register_attachment(
+                fresh.id.clone(),
+                fresh.name.clone(),
+                fresh.media_type.clone(),
+                fresh.bytes,
+                fresh.sha256.clone(),
+                fresh.kind().as_str().into(),
+            )
+            .await
+            .unwrap();
+        let (loaded, read) = state.attachments.get(&fresh.id).await.unwrap();
+        assert_eq!(loaded.sha256, sha256);
+        assert_eq!(read.as_slice(), bytes);
+        drop(pending);
+        assert!(!backend.pending.is_pending(&backend.account_id, &sha256));
+        assert_eq!(
+            state.attachments.get(&fresh.id).await.unwrap().1.as_slice(),
+            bytes
+        );
+
+        // A direct delete_meta while another same-SHA mark is live skips the
+        // delete and keeps both the object and its control row.
+        let meta = state
+            .store
+            .unregister_attachment_returning_meta(fresh.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let pending = backend.pending.mark(&backend.account_id, &sha256).await;
+        assert!(!state.attachments.delete_meta(&meta).await.unwrap());
+        assert_eq!(store.get_verified(&key).await.unwrap().as_slice(), bytes);
+        assert!(
+            backend
+                .control
+                .attachment_object(&backend.account_id, &sha256)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        drop(pending);
+
+        // Once no publication is pending, an unreferenced delete removes the
+        // object and its control row.
+        assert!(state.attachments.delete_meta(&meta).await.unwrap());
+        assert!(matches!(
+            store.get_verified(&key).await,
+            Err(BlobError::NotFound(_))
+        ));
+        assert!(
+            backend
+                .control
+                .attachment_object(&backend.account_id, &sha256)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
     fn sample_png() -> Vec<u8> {
         let mut png = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(2, 2)
@@ -58381,6 +58538,143 @@ most discoverable on one surface {largest_gap}",
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let refused = response_json(response).await;
         assert_eq!(refused["code"], "pet_not_a_png");
+    }
+
+    fn directory_bytes(path: &std::path::Path) -> u64 {
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            return 0;
+        };
+        if metadata.is_dir() {
+            let mut total = 0_u64;
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    total = total.saturating_add(directory_bytes(&entry.path()));
+                }
+            }
+            total
+        } else {
+            metadata.len()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_pet_route_refuses_an_upload_over_the_storage_quota() {
+        let (_directory, state) = test_state().await;
+        set_test_storage_quota(&state, 0).await;
+        let router = app(state.clone());
+        let sheet = pet_sheet(pets::WIDTH, pets::HEIGHT);
+
+        let response = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/pets?name=Pigeon")
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .header(header::CONTENT_TYPE, "image/png")
+                    .body(Body::from(sheet))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let refused = response_json(response).await;
+        assert_eq!(refused["code"], "quota_exceeded");
+        let pets_root = state.store.path().parent().unwrap().join("pets");
+        assert!(
+            !pets_root.exists(),
+            "a refused pet upload must not create the pets folder"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_pet_route_accepts_an_in_quota_upload_and_replaces_without_double_counting() {
+        let (_directory, state) = test_state().await;
+        set_test_storage_quota(&state, 64 * 1024 * 1024).await;
+        let router = app(state.clone());
+        // Padding keeps one copy large enough that a quota of one copy plus
+        // half of another admits a replacing write but not a doubling one.
+        let mut sheet = pet_sheet(pets::WIDTH, pets::HEIGHT);
+        sheet.resize(sheet.len() + 256 * 1024, 0);
+        let record = pets::PetRecord {
+            id: "uploaded-pigeon".into(),
+            name: "Pigeon".into(),
+            description: String::new(),
+            sprite_version_number: pets::SPRITE_VERSION,
+            atlas: pets::Atlas {
+                columns: pets::COLUMNS,
+                rows: pets::ROWS,
+                cell_width: pets::CELL_WIDTH,
+                cell_height: pets::CELL_HEIGHT,
+                width: pets::WIDTH,
+                height: pets::HEIGHT,
+            },
+            sha256: crate::blob::sha256_hex(&sheet),
+        };
+        let manifest_len = serde_json::to_string_pretty(&record).unwrap().len() as u64;
+        let copy_bytes = sheet.len() as u64 + manifest_len;
+        let root = state.store.path().parent().unwrap().to_path_buf();
+        let before = directory_bytes(&root);
+        let quota = before + copy_bytes + copy_bytes / 2;
+        state
+            .auth
+            .control
+            .set_account_quota(
+                "local",
+                eggui_control::provider_access::AccountQuota {
+                    storage_bytes: Some(quota as i64),
+                    ..Default::default()
+                },
+                None,
+                None,
+                now_ms(),
+            )
+            .await
+            .unwrap();
+
+        let upload = || {
+            router.clone().oneshot(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/pets?name=Pigeon")
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .header(header::CONTENT_TYPE, "image/png")
+                    .body(Body::from(sheet.clone()))
+                    .unwrap(),
+            )
+        };
+        let response = upload().await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let created = response_json(response).await;
+        assert_eq!(created["id"], "uploaded-pigeon");
+
+        let response = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/v1/pets/uploaded-pigeon/spritesheet")
+                    .header(header::HOST, "127.0.0.1:1")
+                    .header(header::ORIGIN, "http://127.0.0.1:1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let served = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(served.as_ref(), sheet.as_slice());
+
+        // Replacing the same pet name frees the old two files, so the same
+        // quota still admits it; counting existing bytes as new would refuse.
+        let response = upload().await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let folder = root.join("pets").join("uploaded-pigeon");
+        assert!(folder.join("spritesheet.png").is_file());
+        assert!(folder.join("pet.json").is_file());
+        assert_eq!(directory_bytes(&folder), copy_bytes);
     }
 
     #[tokio::test]

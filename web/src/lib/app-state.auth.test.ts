@@ -34,6 +34,8 @@ import { botsState } from './bots-state.svelte';
 import { ownerQueueState } from './owner-queue-state.svelte';
 import { agentsState } from './agents-state.svelte';
 import { spaceState } from './space-state.svelte';
+import { libraryState } from './library-state.svelte';
+import { emptyLibraryView } from './library';
 import type { AuthSession } from './client-api.generated';
 
 function session(mustChangePassword = false): AuthSession {
@@ -80,6 +82,7 @@ beforeEach(() => {
   ownerQueueState.reset();
   agentsState.reset();
   spaceState.reset();
+  libraryState.reset();
 });
 
 afterEach(async () => {
@@ -158,6 +161,20 @@ describe('sign-out teardown', () => {
     spaceState.error = 'stale';
     spaceState.showArchived = true;
     spaceState.expandedPageIds = ['p1'];
+    libraryState.assets = [{ id: 'lib_1' } as never];
+    libraryState.storage = { library_bytes: 5 } as never;
+    libraryState.view = { ...emptyLibraryView(), favorite: true, query: 'stale' };
+    libraryState.loading = true;
+    libraryState.loadingMore = true;
+    libraryState.error = 'stale';
+    libraryState.hasMore = true;
+    libraryState.selectedId = 'lib_1';
+    libraryState.selectedAsset = { id: 'lib_1' } as never;
+    libraryState.busyId = 'lib_1';
+    libraryState.uploads = [{ id: 'u1', name: 'a.txt', percent: 10, status: 'uploading' }];
+    libraryState.focusId = 'lib_1';
+    libraryState.focusMissing = true;
+    libraryState.focusBusy = true;
     await app.signOut();
 
     expect(app.session).toBeNull();
@@ -192,6 +209,20 @@ describe('sign-out teardown', () => {
     expect(spaceState.error).toBe('');
     expect(spaceState.showArchived).toBe(false);
     expect(spaceState.expandedPageIds).toEqual([]);
+    expect(libraryState.assets).toEqual([]);
+    expect(libraryState.storage).toBeNull();
+    expect(libraryState.view).toEqual(emptyLibraryView());
+    expect(libraryState.loading).toBe(false);
+    expect(libraryState.loadingMore).toBe(false);
+    expect(libraryState.error).toBe('');
+    expect(libraryState.hasMore).toBe(false);
+    expect(libraryState.selectedId).toBeNull();
+    expect(libraryState.selectedAsset).toBeNull();
+    expect(libraryState.busyId).toBe('');
+    expect(libraryState.uploads).toEqual([]);
+    expect(libraryState.focusId).toBeNull();
+    expect(libraryState.focusMissing).toBe(false);
+    expect(libraryState.focusBusy).toBe(false);
 
     const afterSignOut = vi.mocked(api.conversations).mock.calls.length;
     await vi.advanceTimersByTimeAsync(6_100);

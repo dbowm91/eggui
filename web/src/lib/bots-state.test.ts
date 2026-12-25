@@ -319,6 +319,32 @@ describe('bot lifecycle actions', () => {
     expect(api.bots).not.toHaveBeenCalled();
     expect(botsState.actionBusy).toBe('');
   });
+
+  it('serializes actions so a second bot cannot start while one is busy', async () => {
+    vi.mocked(api.pauseBot).mockClear();
+    vi.mocked(api.createBot).mockClear();
+    let finishPause: (value: BotRecord) => void = () => {};
+    vi.mocked(api.pauseBot).mockReturnValueOnce(
+      new Promise<BotRecord>(resolve => { finishPause = resolve; })
+    );
+    const row = bot();
+    botsState.bots = [row, bot({ id: 'b2', name: 'Bea' })];
+    vi.mocked(api.bots).mockResolvedValue([bot({ state: 'paused' }), bot({ id: 'b2', name: 'Bea' })]);
+
+    const first = botsState.pause('b1');
+    expect(botsState.actionBusy).toBe('b1');
+
+    await expect(botsState.pause('b2')).resolves.toBe(false);
+    await expect(botsState.create('Other')).resolves.toBeNull();
+    expect(api.pauseBot).toHaveBeenCalledTimes(1);
+    expect(api.pauseBot).toHaveBeenCalledWith('b1');
+    expect(api.createBot).not.toHaveBeenCalled();
+    expect(botsState.actionBusy).toBe('b1');
+
+    finishPause(row);
+    await expect(first).resolves.toBe(true);
+    expect(botsState.actionBusy).toBe('');
+  });
 });
 
 describe('bot token budget', () => {

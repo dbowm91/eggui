@@ -166,6 +166,19 @@ fn is_pet_id(id: &str) -> bool {
  */
 const UPLOADED_PREFIX: &str = "uploaded-";
 
+/// The bytes a same-id pet already holds, which a replacement frees.
+async fn existing_pet_bytes(folder: &Path) -> u64 {
+    let mut total = 0_u64;
+    for name in ["spritesheet.png", "pet.json"] {
+        if let Ok(metadata) = tokio::fs::metadata(folder.join(name)).await
+            && metadata.is_file()
+        {
+            total = total.saturating_add(metadata.len());
+        }
+    }
+    total
+}
+
 fn storage_error() -> Response {
     api_error(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -290,6 +303,20 @@ pub(crate) async fn upload_pet(
     };
 
     let folder = pets_dir(&state).join(&id);
+    let manifest = serde_json::to_string_pretty(&record).unwrap_or_default();
+    // The reservation is held across folder creation and both writes, so
+    // concurrent account writes serialize on the storage quota lock.
+    let existing_bytes = existing_pet_bytes(&folder).await;
+    let _storage_guard = match crate::quotas::reserve_storage_replacing(
+        &state,
+        body.len() as u64 + manifest.len() as u64,
+        existing_bytes,
+    )
+    .await
+    {
+        Ok(guard) => guard,
+        Err(refusal) => return refusal.response(),
+    };
     if tokio::fs::create_dir_all(&folder).await.is_err() {
         return storage_error();
     }
@@ -299,7 +326,6 @@ pub(crate) async fn upload_pet(
     {
         return storage_error();
     }
-    let manifest = serde_json::to_string_pretty(&record).unwrap_or_default();
     if tokio::fs::write(folder.join("pet.json"), manifest)
         .await
         .is_err()

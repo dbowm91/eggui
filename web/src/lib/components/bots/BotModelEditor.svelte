@@ -10,7 +10,7 @@
   let { bot }: { bot: BotRecord } = $props();
 
   const binding = $derived(botModelBinding(bot));
-  const busy = $derived(app.botActionBusy === bot.id);
+  const busy = $derived(app.botActionBusy !== '');
   const saveError = $derived(app.botModelError(bot.id));
   const boundConnection = $derived(
     binding ? botConnectionLabel(binding.connectionId, app.connections) : ''

@@ -55,7 +55,7 @@
   const ownerContextDescriptionId = $derived(`bot-memory-owner-context-help-${bot.id}`);
   const noteHeadingId = $derived(`bot-memory-note-title-${bot.id}`);
   const blockedExplanation = $derived(dreamBlockedExplanation(bot));
-  const busy = $derived(app.botActionBusy === bot.id);
+  const busy = $derived(app.botActionBusy !== '');
   const continuity = $derived(app.botContinuity(bot.id));
   const loading = $derived(app.botContinuityLoading(bot.id));
   const loadError = $derived(app.botContinuityError(bot.id));

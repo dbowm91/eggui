@@ -37,6 +37,9 @@
     coding_workspaces: null
   });
   let quotaLoaded = $state(false);
+  /** The account whose quota is loaded; saves always target this snapshot. */
+  let quotaTargetId = $state('');
+  const quotaMatchesInput = $derived(quotaLoaded && quotaAccountId.trim() === quotaTargetId);
 
   onMount(() => {
     if (canRead) void loadProviders();
@@ -176,6 +179,9 @@
     busy = true;
     actionError = '';
     notice = '';
+    // A load never keeps the previous account's form or target visible.
+    quotaLoaded = false;
+    quotaTargetId = '';
     try {
       const quota = await getAdminAccountQuota(accountId);
       quotaDraft = {
@@ -183,6 +189,7 @@
         storage_bytes: quota.storage_bytes,
         coding_workspaces: quota.coding_workspaces
       };
+      quotaTargetId = accountId;
       quotaLoaded = true;
     } catch (cause) {
       actionError = adminErrorText(cause, 'The account quota could not be loaded.');
@@ -193,15 +200,16 @@
 
   async function saveQuota(event: SubmitEvent): Promise<void> {
     event.preventDefault();
-    const accountId = quotaAccountId.trim();
-    if (busy || !canWrite || !accountId) return;
+    // Save to the account that was loaded, never to whatever the input says now.
+    const accountId = quotaTargetId;
+    if (busy || !canWrite || !accountId || !quotaLoaded) return;
+    if (quotaAccountId.trim() !== accountId) return;
     busy = true;
     actionError = '';
     notice = '';
     try {
       await setAdminAccountQuota(accountId, quotaDraft);
       notice = 'Account quotas updated.';
-      quotaLoaded = true;
     } catch (cause) {
       actionError = adminErrorText(cause, 'The account quota could not be saved.');
     } finally {
@@ -285,7 +293,15 @@
       <label>Account ID <input required bind:value={quotaAccountId} disabled={busy} /></label>
       <button type="submit" disabled={busy}>Load quota</button>
     </form>
-    {#if quotaLoaded && canWrite}
+    {#if quotaLoaded}
+      <p class="hint" data-quota-target={quotaTargetId}>
+        Loaded quota for account <code>{quotaTargetId}</code>.
+        {#if !quotaMatchesInput}
+          The Account ID changed — load quota again before saving.
+        {/if}
+      </p>
+    {/if}
+    {#if quotaMatchesInput && canWrite}
       <form onsubmit={saveQuota}>
         <label>Global daily token budget <input type="number" min="0" bind:value={quotaDraft.global_daily_token_budget} disabled={busy} /></label>
         <label>Storage bytes <input type="number" min="0" bind:value={quotaDraft.storage_bytes} disabled={busy} /></label>

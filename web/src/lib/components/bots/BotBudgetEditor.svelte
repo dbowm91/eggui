@@ -28,7 +28,7 @@
 
   const showBudget = $derived(section !== 'temp');
   const showTemp = $derived(section !== 'budget');
-  const busy = $derived(app.botActionBusy === bot.id);
+  const busy = $derived(app.botActionBusy !== '');
   const blocked = $derived(outOfBudget(bot));
   const usedToday = $derived(bot.usage_today ?? 0);
   const dailyBudget = $derived(bot.daily_token_budget ?? botDailyBudgetDefault);

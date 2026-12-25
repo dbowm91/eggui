@@ -186,6 +186,7 @@ import { petState } from './pets/pet-state.svelte';
 import { ownerQueueState } from './owner-queue-state.svelte';
 import { agentsState } from './agents-state.svelte';
 import { spaceState } from './space-state.svelte';
+import { libraryState } from './library-state.svelte';
 import { confirmDialog } from './confirm.svelte';
 import { codingWorkspaceErrorMessage } from './coding-workspaces';
 import { codingResultFromContent } from './coding-delegation';
@@ -2740,6 +2741,7 @@ class AppState {
     ownerQueueState.reset();
     agentsState.reset();
     spaceState.reset();
+    libraryState.reset();
     this.draftFolderId = null;
     this.projectHomeId = '';
     this.projectHomeChats = [];

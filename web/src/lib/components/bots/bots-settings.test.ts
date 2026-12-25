@@ -155,6 +155,18 @@ describe('Settings Bots subsection', () => {
     expect(screen.getByText(/Three bots already exist/)).toBeTruthy();
   });
 
+  it('disables every bot action while one bot action is in flight', () => {
+    botsState.bots = [bot({ id: 'a', name: 'Ada' }), bot({ id: 'b', name: 'Bea' })];
+    botsState.actionBusy = 'a';
+    render(SettingsPage);
+
+    expect((screen.getByRole('button', { name: 'New bot' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Pause Bea' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Retire Bea' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Wake now for Bea' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Pause Ada' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
   it('keeps New bot enabled below the cap and delegates creation', async () => {
     const create = vi.spyOn(app, 'createBot').mockResolvedValue(bot());
     botsState.bots = [bot({ id: 'a', name: 'Ada' })];

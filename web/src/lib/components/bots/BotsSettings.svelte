@@ -55,7 +55,7 @@
     <div class="import-controls">
       <Button
         variant="primary"
-        disabled={!app.canCreateBot || app.botActionBusy === 'create'}
+        disabled={!app.canCreateBot || app.botActionBusy !== ''}
         onclick={() => void app.createBot()}
       >
         {app.botActionBusy === 'create' ? 'Creating…' : 'New bot'}
@@ -104,7 +104,7 @@
                   size="sm"
                   label="Resume {bot.name}"
                   title={blocked ? BOT_OUT_OF_BUDGET_EXPLANATION : undefined}
-                  disabled={app.botActionBusy === bot.id || !canStartBot(bot)}
+                  disabled={app.botActionBusy !== '' || !canStartBot(bot)}
                   onclick={() => void app.resumeBot(bot.id)}
                 >
                   Resume
@@ -115,7 +115,7 @@
                   size="sm"
                   label="Pause {bot.name}"
                   title={blocked ? BOT_OUT_OF_BUDGET_EXPLANATION : undefined}
-                  disabled={app.botActionBusy === bot.id || blocked}
+                  disabled={app.botActionBusy !== '' || blocked}
                   onclick={() => void app.pauseBot(bot.id)}
                 >
                   Pause
@@ -125,7 +125,7 @@
                 variant="ghost"
                 size="sm"
                 label="Retire {bot.name}"
-                disabled={app.botActionBusy === bot.id}
+                disabled={app.botActionBusy !== ''}
                 onclick={() => void retire(bot)}
               >
                 Retire
@@ -165,7 +165,7 @@
                   variant="secondary"
                   size="sm"
                   label="Re-enlist {bot.name}"
-                  disabled={app.botActionBusy === bot.id}
+                  disabled={app.botActionBusy !== ''}
                   onclick={() => void app.reenlistBot(bot.id)}
                 >
                   Re-enlist
@@ -174,7 +174,7 @@
                   variant="danger"
                   size="sm"
                   label="Delete {bot.name} permanently"
-                  disabled={app.botActionBusy === bot.id}
+                  disabled={app.botActionBusy !== ''}
                   onclick={() => void deletePermanently(bot)}
                 >
                   Delete permanently

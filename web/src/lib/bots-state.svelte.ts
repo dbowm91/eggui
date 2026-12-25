@@ -523,6 +523,7 @@ class BotsState {
     proposalId: string,
     confirmProtected = false
   ): Promise<boolean> {
+    if (this.actionBusy) return false;
     this.actionBusy = botId;
     try {
       await applyMemoryProposalApi(botId, proposalId, confirmProtected);
@@ -540,6 +541,7 @@ class BotsState {
 
   /** Reject one proposal. No memory is touched. */
   async rejectMemoryProposal(botId: string, proposalId: string): Promise<boolean> {
+    if (this.actionBusy) return false;
     this.actionBusy = botId;
     try {
       await rejectMemoryProposalApi(botId, proposalId);
@@ -561,7 +563,7 @@ class BotsState {
     confirmProtected = false
   ): Promise<boolean> {
     const ids = Array.from(new Set(proposalIds.filter(Boolean))).slice(0, 100);
-    if (!ids.length || this.actionBusy === botId) return false;
+    if (!ids.length || this.actionBusy) return false;
     const queueStatus = this.memoryProposalStatus(botId);
     const existingErrors = { ...this.proposalItemErrors[botId] };
     ids.forEach(id => delete existingErrors[id]);
@@ -588,7 +590,7 @@ class BotsState {
   /** Reject one all-or-nothing selection of pending proposals (1–100 unique ids). */
   async bulkRejectMemoryProposals(botId: string, proposalIds: string[]): Promise<boolean> {
     const ids = Array.from(new Set(proposalIds.filter(Boolean))).slice(0, 100);
-    if (!ids.length || this.actionBusy === botId) return false;
+    if (!ids.length || this.actionBusy) return false;
     const queueStatus = this.memoryProposalStatus(botId);
     const existingErrors = { ...this.proposalItemErrors[botId] };
     ids.forEach(id => delete existingErrors[id]);
@@ -776,6 +778,7 @@ class BotsState {
   }
 
   async create(name?: string): Promise<BotRecord | null> {
+    if (this.actionBusy) return null;
     this.actionBusy = 'create';
     try {
       const created = await createBotApi(name);
@@ -793,6 +796,7 @@ class BotsState {
   }
 
   async rename(id: string, name: string): Promise<boolean> {
+    if (this.actionBusy) return false;
     const clean = name.trim();
     if (!clean) {
       toasts.error('A bot name cannot be empty.');
@@ -851,6 +855,7 @@ class BotsState {
    * place and the panel restores its field from it.
    */
   async setWakeCap(id: string, cap: number): Promise<boolean> {
+    if (this.actionBusy) return false;
     this.wakeCapError = { ...this.wakeCapError, [id]: '' };
     if (!Number.isInteger(cap) || cap < botWakeCapMin || cap > botWakeCapMax) {
       this.wakeCapError = { ...this.wakeCapError, [id]: BOT_WAKE_CAP_INVALID_MESSAGE };
@@ -893,6 +898,7 @@ class BotsState {
    * cap) is a plain sentence from the server and leaves the list untouched.
    */
   async wakeBot(id: string, reason?: string): Promise<boolean> {
+    if (this.actionBusy) return false;
     this.actionBusy = id;
     try {
       await wakeBotApi(id, reason);
@@ -985,6 +991,7 @@ class BotsState {
    * truth. A refusal (paused, retired, out of budget) is the server's sentence.
    */
   async dreamBot(id: string): Promise<boolean> {
+    if (this.actionBusy) return false;
     this.actionBusy = id;
     try {
       await dreamBotApi(id);
@@ -1005,6 +1012,7 @@ class BotsState {
    * its `invalid_dream_hour` sentence is shown and the previous value stays.
    */
   async setDreamHour(id: string, hour: number): Promise<boolean> {
+    if (this.actionBusy) return false;
     this.actionBusy = id;
     this.dreamHourError = { ...this.dreamHourError, [id]: '' };
     try {
@@ -1025,6 +1033,7 @@ class BotsState {
 
   /** Update the read-only owner context channel without changing memory rows. */
   async setOwnerContextEnabled(id: string, enabled: boolean): Promise<boolean> {
+    if (this.actionBusy) return false;
     this.actionBusy = id;
     try {
       await patchBot(id, { owner_context_enabled: enabled ? 1 : 0 });
@@ -1046,6 +1055,7 @@ class BotsState {
    * the previous binding in place.
    */
   async setModel(id: string, connectionId: string, modelId: string): Promise<boolean> {
+    if (this.actionBusy) return false;
     const connection = connectionId.trim();
     const model = modelId.trim();
     this.modelError = { ...this.modelError, [id]: '' };
@@ -1100,6 +1110,9 @@ class BotsState {
     done: string,
     failed: string
   ): Promise<boolean> {
+    // One lifecycle request at a time: a second action must not clobber the
+    // busy marker or re-enable the first action's controls.
+    if (this.actionBusy) return false;
     this.actionBusy = id;
     try {
       await action();

@@ -20,7 +20,7 @@
   let { bot }: { bot: BotRecord } = $props();
 
   const blockedExplanation = $derived(wakeBlockedExplanation(bot));
-  const busy = $derived(app.botActionBusy === bot.id);
+  const busy = $derived(app.botActionBusy !== '');
   const rows = $derived(app.botWakes(bot.id));
   const loading = $derived(app.botWakesLoading(bot.id));
   const historyError = $derived(app.botWakesError(bot.id));

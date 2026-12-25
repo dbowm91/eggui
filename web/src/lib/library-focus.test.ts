@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, waitFor } from '@testing-library/svelte';
+import { render, screen, waitFor } from '@testing-library/svelte';
 import LibraryPage from './components/library/LibraryPage.svelte';
 
 vi.mock('./api', async importOriginal => {
@@ -62,6 +62,7 @@ beforeEach(() => {
   libraryState.error = '';
   libraryState.hasMore = false;
   libraryState.selectedId = null;
+  libraryState.selectedAsset = null;
   libraryState.busyId = '';
   libraryState.uploads = [];
   libraryState.focusId = null;
@@ -174,5 +175,36 @@ describe('Library asset focus', () => {
     expect(libraryState.focusId).toBeNull();
     expect(libraryState.focusMissing).toBe(false);
     expect(libraryState.selectedId).toBe('lib_1');
+  });
+
+  it('keeps the fetched asset selected when it lies beyond the page walk', async () => {
+    const target = asset({ id: 'lib_beyond', title: 'Deep Link Target' });
+    vi.mocked(api.libraryAsset).mockResolvedValue(target);
+    vi.mocked(api.libraryAssets).mockImplementation(async query => {
+      const offset = query.offset ?? 0;
+      const prefix = offset === 0 ? 'lib' : 'lib_far';
+      return pageOf(
+        Array.from({ length: LIBRARY_PAGE_SIZE }, (_, index) => `${prefix}_${offset + index}`),
+        offset
+      );
+    });
+
+    await libraryState.focusAsset('lib_beyond');
+
+    expect(api.libraryAssets).toHaveBeenCalledTimes(9);
+    expect(libraryState.assets.some(item => item.id === 'lib_beyond')).toBe(false);
+    expect(libraryState.selectedId).toBe('lib_beyond');
+    expect(libraryState.selected?.id).toBe('lib_beyond');
+    expect(libraryState.focusMissing).toBe(false);
+    expect(libraryState.focusId).toBe('lib_beyond');
+
+    // A refresh keeps the pinned row; selecting another file drops it.
+    await libraryState.load();
+    expect(libraryState.selected?.id).toBe('lib_beyond');
+    libraryState.select('lib_beyond');
+    expect(libraryState.selected?.id).toBe('lib_beyond');
+    libraryState.select('lib_0');
+    expect(libraryState.selectedAsset).toBeNull();
+    expect(libraryState.selected?.id).toBe('lib_0');
   });
 });
