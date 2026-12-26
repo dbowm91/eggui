@@ -715,9 +715,12 @@ failure, so a broken script does not storm the owner. The wake coalesces, counts
 against the daily ceiling and obeys the idle backoff like any other wake.
 
 **Lifecycle.** A paused or retired bot's checks do not run; an explicit owner
-"Run now" still does. Deleting the bot deletes its checks, runs, mapping and
-check workspace. The check still spends no tokens; the one wake from a matched
-check is charged normally.
+"Run now" still does. Deleting one check removes its row and its script file
+from the check workspace. Daily maintenance keeps the newest 200 finished check
+runs per check; in-flight runs stay, and program calls cascade with a pruned
+run. Deleting the bot deletes its checks, runs, mapping and check workspace.
+The check still spends no tokens; the one wake from a matched check is charged
+normally.
 
 ## Programs
 

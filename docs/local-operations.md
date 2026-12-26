@@ -132,7 +132,7 @@ EGGUI_EGGSEARCH_URL=http://127.0.0.1:11320/mcp EGGUI_LIVE_GATE_EXPECT=nocutoff n
 
 Scheduled tasks, bots, and their notifications are local to the EggUI server. They run only while the server is running. There is no email or mobile push delivery. Browser notifications are optional and appear only while the EggUI page is open.
 
-Bots have a daily token budget. A fresh installation starts with an unconfigured Eggbot. Bot checks run in an offline workspace and do not make model calls; a matching check can queue a bot wake.
+Bots have a daily token budget. A fresh installation starts with an unconfigured Eggbot. Bot checks run in an offline workspace and do not make model calls; a matching check can queue a bot wake. Daily maintenance keeps the newest 200 finished check runs per check (in-flight runs and other checks' history are preserved), and deleting a check removes its script from the bot's check workspace.
 
 ## Back up and restore
 
