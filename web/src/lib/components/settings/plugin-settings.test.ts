@@ -33,6 +33,8 @@ beforeEach(() => {
   app.plugins = [plugin];
   app.pluginsLoaded = true;
   app.pluginsError = '';
+  app.pluginBusyId = '';
+  app.pluginAddBusy = false;
   vi.spyOn(app, 'pluginTools').mockResolvedValue({ plugin, tools: [tool] });
 });
 
@@ -40,6 +42,9 @@ afterEach(() => {
   cleanup();
   confirmDialog.cancel();
   app.plugins = [];
+  app.pluginBusyId = '';
+  app.pluginAddBusy = false;
+  app.online = false;
   vi.restoreAllMocks();
 });
 
@@ -123,5 +128,35 @@ describe('PluginSettings', () => {
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('loopback'));
     expect(addPlugin).not.toHaveBeenCalled();
     expect(ask).not.toHaveBeenCalled();
+  });
+
+  it('disables every plugin action while one action is busy', async () => {
+    app.plugins = [plugin, { ...plugin, id: 'other', name: 'Other plugin' }];
+    app.pluginsLoaded = true;
+    app.online = true;
+    app.pluginBusyId = 'fixture';
+    const { container } = render(PluginSettings);
+    await waitFor(() => expect(container.textContent).toContain('Other plugin'));
+    expect((screen.getByRole('button', { name: /Testing…/ }) as HTMLButtonElement).disabled).toBe(true);
+    for (const button of screen.getAllByRole('button', { name: /Test|Testing/ })) {
+      expect((button as HTMLButtonElement).disabled).toBe(true);
+    }
+    for (const button of screen.getAllByRole('button', { name: /Remove/ })) {
+      expect((button as HTMLButtonElement).disabled).toBe(true);
+    }
+    for (const checkbox of screen.getAllByRole('checkbox')) {
+      expect((checkbox as HTMLInputElement).disabled).toBe(true);
+    }
+    const add = screen.getByRole('button', { name: 'Add plugin' }) as HTMLButtonElement;
+    expect(add.disabled).toBe(true);
+
+    app.pluginBusyId = '';
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Add plugin' }) as HTMLButtonElement).disabled).toBe(false));
+    for (const button of screen.getAllByRole('button', { name: /Test/ })) {
+      expect((button as HTMLButtonElement).disabled).toBe(false);
+    }
+    for (const checkbox of screen.getAllByRole('checkbox')) {
+      expect((checkbox as HTMLInputElement).disabled).toBe(false);
+    }
   });
 });

@@ -487,6 +487,11 @@ class AppState {
   editingTitle = $state(false);
   titleDraft = $state('');
   editingMessageId = $state('');
+  /**
+   * The pre-edit composer draft, held aside while editing a past prompt so
+   * cancelling, switching chats, or submitting the edit can put it back.
+   */
+  private editDraftBackup: { content: string; ownerId: string } | null = null;
 
   documentViewer = $state<{ attachmentId: string; name: string; page: number | null } | null>(null);
   pendingAttachments = $state<Attachment[]>([]);
@@ -679,6 +684,8 @@ class AppState {
   importFile = $state<File | null>(null);
   importBundleDraft = $state<PortableBundle | null>(null);
   importMode = $state<'merge' | 'replace'>('merge');
+  /** The mode the validated draft/preview was checked under; null before validation. */
+  importPreviewMode = $state<'merge' | 'replace' | null>(null);
   importPreview = $state('');
   importing = $state(false);
 
@@ -711,6 +718,8 @@ class AppState {
   private sendOwnerId = '';
   private webEvidenceToken = 0;
   private searchRequestToken = 0;
+  private pluginActionToken = 0;
+  private pluginsLoadToken = 0;
   private searchScope: { query: string; includeArchived: boolean } | null = null;
   private bootLoaded = false;
   private retryPromise: Promise<void> | null = null;
@@ -2751,8 +2760,18 @@ class AppState {
     this.modelsByConnection = {};
     this.conversations = [];
     this.folders = [];
+    // In-flight plugin actions and loads must not repaint or clear state
+    // after sign-out; bump both tokens so their settlements are stale.
+    this.pluginActionToken += 1;
+    this.pluginsLoadToken += 1;
     this.plugins = [];
     this.pluginsLoaded = false;
+    this.pluginAddBusy = false;
+    this.pluginBusyId = '';
+    this.pluginsLoading = false;
+    this.pluginsError = '';
+    this.editDraftBackup = null;
+    this.importPreviewMode = null;
     this.codingWorkspaces = [];
     this.codingWorkspacesLoaded = false;
     this.codingWorkspaceStorage = null;
@@ -2909,7 +2928,17 @@ class AppState {
     this.contextPanel = null;
     this.editingTitle = false;
     this.titleDraft = '';
+    // Leaving a chat mid-edit abandons the edit: its pre-edit draft returns
+    // to storage under its own conversation before this chat loads.
+    const abandonedEdit = this.takeEditDraftBackup();
+    if (abandonedEdit) {
+      this.persistDraftUnderOwner(abandonedEdit.ownerId, abandonedEdit.content);
+    }
     this.editingMessageId = '';
+    if (abandonedEdit && abandonedEdit.ownerId === id) {
+      this.messageDraft = abandonedEdit.content;
+      this.draftOwnerId = abandonedEdit.ownerId;
+    }
     // A conversation can finish loading after the owner has started typing, so
     // the composer text is theirs and a load must never replace it. Text that
     // belongs to another conversation was already stored under that one.
@@ -3007,7 +3036,13 @@ class AppState {
    */
   async leaseConversation(id: string): Promise<void> {
     if (!id) return;
-    const held = { content: this.messageDraft, ownerId: this.draftOwnerId };
+    // While an edit is active the composer shows the edit text, but the
+    // chat's own draft is the pre-edit backup; hold that so returning to the
+    // chat restores the owner's draft after the edit is abandoned.
+    const backup = this.editDraftBackup;
+    const held = backup
+      ? { content: backup.content, ownerId: backup.ownerId }
+      : { content: this.messageDraft, ownerId: this.draftOwnerId };
     this.leasedDraft = held;
     this.conversationLease = id;
     this.messageDraft = '';
@@ -3085,6 +3120,7 @@ class AppState {
     this.editingTitle = false;
     this.titleDraft = '';
     this.editingMessageId = '';
+    this.editDraftBackup = null;
     document.title = 'EggUI';
   }
 
@@ -3767,79 +3803,101 @@ class AppState {
   }
 
   async loadPlugins(): Promise<void> {
+    const token = ++this.pluginsLoadToken;
     this.pluginsLoading = true;
     this.pluginsError = '';
     try {
-      this.plugins = await fetchPlugins();
+      const plugins = await fetchPlugins();
+      // Only the last-started load paints the list; an older answer (or its
+      // failure) must never overwrite a newer one.
+      if (this.pluginsLoadToken !== token) return;
+      this.plugins = plugins;
       this.pluginsLoaded = true;
     } catch (cause) {
+      if (this.pluginsLoadToken !== token) return;
       this.pluginsError = this.message(cause);
     } finally {
-      this.pluginsLoading = false;
+      if (this.pluginsLoadToken === token) this.pluginsLoading = false;
     }
   }
 
   async addPlugin(input: PluginAddInput): Promise<PluginSummary | undefined> {
+    if (this.pluginAddBusy || this.pluginBusyId) return undefined;
+    const token = ++this.pluginActionToken;
     this.pluginAddBusy = true;
     this.pluginsError = '';
     try {
       const created = await addPluginApi(input);
+      if (this.pluginActionToken !== token) return created;
       await this.loadPlugins();
       return created;
     } catch (cause) {
+      if (this.pluginActionToken !== token) return undefined;
       this.pluginsError = this.message(cause);
       toasts.error(this.pluginsError);
       return undefined;
     } finally {
-      this.pluginAddBusy = false;
+      if (this.pluginActionToken === token) this.pluginAddBusy = false;
     }
   }
 
   async updatePlugin(id: string, input: PluginPatchInput): Promise<PluginSummary | undefined> {
+    if (this.pluginBusyId || this.pluginAddBusy) return undefined;
+    const token = ++this.pluginActionToken;
     this.pluginBusyId = id;
     this.pluginsError = '';
     try {
       const updated = await patchPluginApi(id, input);
+      if (this.pluginActionToken !== token) return updated;
       await this.loadPlugins();
       return updated;
     } catch (cause) {
+      if (this.pluginActionToken !== token) return undefined;
       this.pluginsError = this.message(cause);
       toasts.error(this.pluginsError);
       return undefined;
     } finally {
-      this.pluginBusyId = '';
+      if (this.pluginActionToken === token) this.pluginBusyId = '';
     }
   }
 
   async removePlugin(id: string): Promise<boolean> {
+    if (this.pluginBusyId || this.pluginAddBusy) return false;
+    const token = ++this.pluginActionToken;
     this.pluginBusyId = id;
     this.pluginsError = '';
     try {
       await deletePluginApi(id);
+      if (this.pluginActionToken !== token) return true;
       await this.loadPlugins();
       return true;
     } catch (cause) {
+      if (this.pluginActionToken !== token) return false;
       this.pluginsError = this.message(cause);
       toasts.error(this.pluginsError);
       return false;
     } finally {
-      this.pluginBusyId = '';
+      if (this.pluginActionToken === token) this.pluginBusyId = '';
     }
   }
 
   async testPlugin(id: string): Promise<PluginSummary | undefined> {
+    if (this.pluginBusyId || this.pluginAddBusy) return undefined;
+    const token = ++this.pluginActionToken;
     this.pluginBusyId = id;
     this.pluginsError = '';
     try {
       const summary = await testPluginApi(id);
+      if (this.pluginActionToken !== token) return summary;
       await this.loadPlugins();
       return summary;
     } catch (cause) {
+      if (this.pluginActionToken !== token) return undefined;
       this.pluginsError = this.message(cause);
       toasts.error(this.pluginsError);
       return undefined;
     } finally {
-      this.pluginBusyId = '';
+      if (this.pluginActionToken === token) this.pluginBusyId = '';
     }
   }
 
@@ -3902,9 +3960,14 @@ class AppState {
 
   async loadModels(connectionId = this.selectedConnectionId, selectDefault = true) {
     if (!connectionId) return;
+    // A discovery that outlives its connection must not resurrect its cache,
+    // storage entry, default selection or error toast after removal.
+    const known = this.connections.some(item => item.id === connectionId);
+    const removed = () => known && !this.connections.some(item => item.id === connectionId);
     this.checkingId = connectionId;
     try {
       const result = await fetchModels(connectionId);
+      if (removed()) return;
       this.modelsByConnection[connectionId] = result;
       this.store(`eggui.models.${connectionId}`, JSON.stringify(result));
       if (selectDefault && connectionId === this.selectedConnectionId && !this.selectedModelId && result.length) {
@@ -3913,6 +3976,7 @@ class AppState {
       }
       return result;
     } catch (cause) {
+      if (removed()) return;
       this.fail(cause);
     } finally {
       if (this.checkingId === connectionId) this.checkingId = '';
@@ -3925,12 +3989,15 @@ class AppState {
     // The chat composer owns the draft, so it clears it after the send. A
     // surface that keeps its own text calls `sendText` and the
     // chat draft stays where it is.
+    const editing = Boolean(this.editingMessageId);
     const draft = this.messageDraft;
     const sent = await this.sendText(draft);
     if (!sent) return false;
     // The owner may have moved to another chat while the request was in
     // flight; only clear the draft that belonged to the submitted send.
-    if (this.selectedConversationId === this.sendOwnerId && this.messageDraft === draft) {
+    // An edit submission restores the pre-edit draft in `sendText`, so it
+    // must survive even when the restored text equals the submitted edit.
+    if (!editing && this.selectedConversationId === this.sendOwnerId && this.messageDraft === draft) {
       this.messageDraft = '';
       this.draftOwnerId = '';
     }
@@ -3961,6 +4028,7 @@ class AppState {
     // latch is synchronous, so a second submit cannot start a second run.
     this.submissionInFlight = true;
     this.sendOwnerId = '';
+    const submittedEditId = this.editingMessageId;
     const submittedConversationId = this.selectedConversationId;
     const initialPending = [...this.pendingAttachments];
     const evidenceIds = [...this.selectedEvidenceIds];
@@ -4024,8 +4092,8 @@ class AppState {
         }
       }
       let run: Run;
-      if (this.editingMessageId) {
-        const editingId = this.editingMessageId;
+      if (submittedEditId) {
+        const editingId = submittedEditId;
         const branch = await createEditMessage(ownerId, editingId, directive.content, directive.tool);
         if (this.selectedConversationId === ownerId) await this.refreshCurrentConversation();
         run = await generateFromMessage(branch.tip_message_id!, connectionId, modelId, thinkingLevel || null);
@@ -4065,14 +4133,36 @@ class AppState {
       // Draft cleanup is best effort and strictly for the submitted
       // conversation; a rejected DELETE must not fail the send.
       try {
-        this.removeStorage(`eggui.draft.${ownerId}`);
+        if (submittedEditId) {
+          // Editing a past prompt must not lose the unsent draft that was in
+          // the composer before the edit began: put it back under its owner
+          // instead of deleting it. The edit text itself was never a draft.
+          const backup = this.takeEditDraftBackup();
+          if (backup) {
+            this.persistDraftUnderOwner(backup.ownerId, backup.content);
+            if (this.selectedConversationId === backup.ownerId) {
+              this.messageDraft = backup.content;
+              this.draftOwnerId = backup.ownerId;
+            }
+          } else {
+            this.removeStorage(`eggui.draft.${ownerId}`);
+            if (this.selectedConversationId === ownerId && this.draftSaveTimer) {
+              clearTimeout(this.draftSaveTimer);
+              this.draftSaveTimer = undefined;
+            }
+            await clearDraftApi(ownerId);
+          }
+        } else {
+          this.editDraftBackup = null;
+          this.removeStorage(`eggui.draft.${ownerId}`);
+          if (this.selectedConversationId === ownerId && this.draftSaveTimer) {
+            clearTimeout(this.draftSaveTimer);
+            this.draftSaveTimer = undefined;
+          }
+          await clearDraftApi(ownerId);
+        }
         this.removeStorage(`eggui.attachments.${ownerId}`);
         this.removeStorage('eggui.attachments.draft');
-        if (this.selectedConversationId === ownerId && this.draftSaveTimer) {
-          clearTimeout(this.draftSaveTimer);
-          this.draftSaveTimer = undefined;
-        }
-        await clearDraftApi(ownerId);
       } catch {
         // The run is already tracked; cleanup stays non-fatal.
       }
@@ -4423,6 +4513,14 @@ class AppState {
   }
 
   async editPrompt(id: string, content: string) {
+    // Keep the first pre-edit draft even if the owner picks another prompt
+    // to edit before cancelling or submitting.
+    if (!this.editDraftBackup) {
+      this.editDraftBackup = {
+        content: this.messageDraft,
+        ownerId: this.selectedConversationId || this.draftOwnerId
+      };
+    }
     this.editingMessageId = id;
     this.messageDraft = content;
     this.draftOwnerId = this.selectedConversationId;
@@ -4431,9 +4529,37 @@ class AppState {
   }
 
   cancelEdit() {
+    const backup = this.takeEditDraftBackup();
     this.editingMessageId = '';
-    this.messageDraft = '';
-    this.draftOwnerId = '';
+    if (!backup) {
+      this.messageDraft = '';
+      this.draftOwnerId = '';
+      return;
+    }
+    if (this.selectedConversationId === backup.ownerId) {
+      this.messageDraft = backup.content;
+      this.draftOwnerId = backup.ownerId;
+    }
+    this.persistDraftUnderOwner(backup.ownerId, backup.content);
+  }
+
+  private takeEditDraftBackup(): { content: string; ownerId: string } | null {
+    const backup = this.editDraftBackup;
+    this.editDraftBackup = null;
+    return backup;
+  }
+
+  /** Persist a draft under its own conversation, never the currently selected one. */
+  private persistDraftUnderOwner(ownerId: string, content: string): void {
+    if (this.draftSaveTimer) {
+      clearTimeout(this.draftSaveTimer);
+      this.draftSaveTimer = undefined;
+    }
+    if (!ownerId) return;
+    this.store(`eggui.draft.${ownerId}`, content);
+    this.draftSaveTimer = setTimeout(() => {
+      void saveDraftApi(ownerId, content).catch(() => {});
+    }, 300);
   }
 
   async regenerate(id: string) {
@@ -4998,6 +5124,7 @@ class AppState {
   async continueEditingCodingArtifact(artifact: CodingArtifactPart): Promise<void> {
     const prompt = codingArtifactContinuePrompt(artifact.title);
     this.editingMessageId = '';
+    this.editDraftBackup = null;
     this.messageDraft = prompt;
     this.draftOwnerId = this.selectedConversationId;
     await tick();
@@ -5295,7 +5422,17 @@ class AppState {
   selectImportFile(event: Event) {
     this.importPreview = '';
     this.importBundleDraft = null;
+    this.importPreviewMode = null;
     this.importFile = (event.currentTarget as HTMLInputElement).files?.[0] ?? null;
+  }
+
+  /** Change the import mode, invalidating any validation done under the old one. */
+  setImportMode(mode: 'merge' | 'replace') {
+    if (this.importing || mode === this.importMode) return;
+    this.importMode = mode;
+    this.importBundleDraft = null;
+    this.importPreview = '';
+    this.importPreviewMode = null;
   }
 
   async preflightImport(event: SubmitEvent) {
@@ -5305,10 +5442,20 @@ class AppState {
       toasts.error('Import files are limited to 32 MiB.');
       return;
     }
+    const mode = this.importMode;
     try {
       const bundle = JSON.parse(await this.importFile.text()) as PortableBundle;
-      const result = await importBundle(bundle, this.importMode, true);
+      const result = await importBundle(bundle, mode, true);
+      if (this.importMode !== mode) {
+        // The owner picked another mode while validation was in flight; the
+        // preview belongs to the old mode and must be validated again.
+        this.importBundleDraft = null;
+        this.importPreview = '';
+        this.importPreviewMode = null;
+        return;
+      }
       this.importBundleDraft = bundle;
+      this.importPreviewMode = mode;
       const p = result.preview;
       this.importPreview = `${p.conversations} conversations, ${p.branches} branches, ${p.messages} messages, ${p.runs} runs; ${p.existing_id_conflicts ?? 0} conversation ID conflicts will be remapped.${describeAgentImport(p)}`;
     } catch (cause) {
@@ -5317,22 +5464,28 @@ class AppState {
   }
 
   async applyImport() {
-    if (!this.importBundleDraft) return;
-    if (this.importMode === 'replace') {
+    if (!this.importBundleDraft || this.importing) return;
+    if (this.importPreviewMode !== this.importMode) return;
+    // One captured mode drives the confirmation, the request and the
+    // post-import clearing even if the mode state changes while in flight.
+    const mode = this.importMode;
+    const bundle = this.importBundleDraft;
+    if (mode === 'replace') {
       const yes = await confirmDialog.ask({
         title: 'Replace local conversations?',
         message: 'This import removes the existing conversations in this local data directory before applying the archive. Export a backup first if you need the current history.',
         confirmLabel: 'Replace conversations',
         danger: true
       });
-      if (!yes) return;
+      if (!yes || !this.importBundleDraft) return;
     }
     this.importing = true;
     try {
-      await importBundle(this.importBundleDraft, this.importMode, false);
+      await importBundle(bundle, mode, false);
       this.importBundleDraft = null;
+      this.importPreviewMode = null;
       this.importPreview = 'Import complete. Existing records were preserved according to the selected mode.';
-      if (this.importMode === 'replace') {
+      if (mode === 'replace') {
         this.clearConversation();
         document.title = 'Settings · EggUI';
       }
@@ -5473,13 +5626,21 @@ class AppState {
   }
 
   async testConnection(connection: Connection) {
+    // A check or model list that resolves after the connection was removed
+    // must not recreate its cache/storage entry or toast a stale result.
+    const known = this.connections.some(item => item.id === connection.id);
+    const removed = () => known && !this.connections.some(item => item.id === connection.id);
     this.checkingId = connection.id;
     try {
       const result = await checkConnection(connection.id);
-      this.modelsByConnection[connection.id] = await fetchModels(connection.id);
-      this.store(`eggui.models.${connection.id}`, JSON.stringify(this.modelsByConnection[connection.id]));
+      if (removed()) return;
+      const models = await fetchModels(connection.id);
+      if (removed()) return;
+      this.modelsByConnection[connection.id] = models;
+      this.store(`eggui.models.${connection.id}`, JSON.stringify(models));
       toasts.success(`Connected. ${result.model_count} model${result.model_count === 1 ? '' : 's'} found.`);
     } catch (cause) {
+      if (removed()) return;
       this.fail(cause);
     } finally {
       if (this.checkingId === connection.id) this.checkingId = '';

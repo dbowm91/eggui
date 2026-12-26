@@ -65,7 +65,15 @@ export class McpServersState {
     try {
       const result = await setMcpKillSwitch(enabled);
       this.enabled = result.enabled;
-      await this.load();
+      // `load()` refuses to run while a write owns `busy`, so the
+      // authoritative post-toggle list is applied directly. A list failure
+      // must not undo the successful toggle; it is reported in the panel.
+      try {
+        this.apply(await mcpList());
+        this.loaded = true;
+      } catch (cause) {
+        this.error = messageOf(cause, 'The MCP server list could not be loaded.');
+      }
       toasts.success(enabled ? 'MCP tools are on.' : 'Every MCP tool is off and every server process was stopped.');
     } catch (cause) {
       this.error = messageOf(cause, 'The MCP kill switch could not be changed.');

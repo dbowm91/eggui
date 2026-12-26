@@ -162,4 +162,27 @@ describe('McpServersSection', () => {
     await fireEvent.click(kill as HTMLInputElement);
     await waitFor(() => expect(setMcpKillSwitch).toHaveBeenCalledWith(false));
   });
+
+  it('applies the authoritative list after a successful kill-switch toggle', async () => {
+    const { getByLabelText, getByText } = await mount(payload([server()]));
+    expect(mcpList).toHaveBeenCalledTimes(1);
+    setMcpKillSwitch.mockResolvedValue({ enabled: false });
+    mcpList.mockResolvedValue(payload([server({ enabled: false, tool_count: 4, approved_count: 2 })], false));
+    await fireEvent.click(getByLabelText('MCP tools are on'));
+    await waitFor(() => expect(setMcpKillSwitch).toHaveBeenCalledWith(false));
+    await waitFor(() => expect(getByLabelText('MCP tools are off')).toBeTruthy());
+    expect(getByText('Local notes')).toBeTruthy();
+    expect(getByText(/of 4 observed tools approved/)).toBeTruthy();
+    expect(mcpList).toHaveBeenCalledTimes(2);
+  });
+
+  it('reports a list refresh error after a successful kill-switch toggle without undoing it', async () => {
+    const { store } = await mount(payload([server()]));
+    setMcpKillSwitch.mockResolvedValue({ enabled: false });
+    mcpList.mockRejectedValueOnce(new Error('The MCP list is unavailable.'));
+    await store.setKillSwitch(false);
+    expect(store.enabled).toBe(false);
+    expect(store.error).toBe('The MCP list is unavailable.');
+    expect(store.busy).toBe('');
+  });
 });

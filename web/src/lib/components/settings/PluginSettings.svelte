@@ -20,6 +20,9 @@
   let detailsLoaded = $state<string[]>([]);
 
   const plugins = $derived(app.plugins);
+  // One plugin action at a time: every row control and the add form lock
+  // while any action is in flight, not only the row that started it.
+  const busy = $derived(app.pluginBusyId !== '' || app.pluginAddBusy);
 
   function updateIdFromName(value: string) {
     name = value;
@@ -220,7 +223,7 @@
             <Button
               variant="ghost"
               size="sm"
-              disabled={!plugin.enabled || app.pluginBusyId === plugin.id}
+              disabled={!plugin.enabled || busy}
               onclick={() => void testPlugin(plugin)}
             >
               <RefreshCw class="icon-sm" aria-hidden="true" />
@@ -231,7 +234,7 @@
                 type="checkbox"
                 aria-label="Enable {plugin.name}"
                 checked={plugin.enabled}
-                disabled={app.pluginBusyId === plugin.id}
+                disabled={busy}
                 onchange={(event) => void toggleEnabled(plugin, (event.currentTarget as HTMLInputElement).checked)}
               />
               <span>Enabled</span>
@@ -239,7 +242,7 @@
             <Button
               variant="ghost"
               size="sm"
-              disabled={app.pluginBusyId === plugin.id}
+              disabled={busy}
               onclick={() => void removePlugin(plugin)}
             >
               <Trash2 class="icon-sm" aria-hidden="true" /> Remove
@@ -295,7 +298,7 @@
     </p>
     {#if formError}<p class="alert alert--error" role="alert">{formError}</p>{/if}
     <div class="inline-actions">
-      <Button variant="primary" type="submit" disabled={app.pluginAddBusy || !app.online}>
+      <Button variant="primary" type="submit" disabled={busy || !app.online}>
         {app.pluginAddBusy ? 'Adding…' : 'Add plugin'}
       </Button>
       <span class="hint">Up to 8 plugins.</span>

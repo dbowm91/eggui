@@ -870,7 +870,12 @@
           <div class="import-controls">
             <label class="field">
               <span>Import mode</span>
-              <select class="select" bind:value={app.importMode}>
+              <select
+                class="select"
+                value={app.importMode}
+                disabled={app.importing}
+                onchange={(event) => app.setImportMode((event.currentTarget as HTMLSelectElement).value as 'merge' | 'replace')}
+              >
                 <option value="merge">Merge, keep existing</option>
                 <option value="replace">Replace local conversations</option>
               </select>

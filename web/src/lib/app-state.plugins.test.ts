@@ -87,6 +87,9 @@ beforeEach(() => {
   app.plugins = [];
   app.pluginsLoaded = false;
   app.pluginsError = '';
+  app.pluginsLoading = false;
+  app.pluginBusyId = '';
+  app.pluginAddBusy = false;
   app.liveWidgets = [];
   app.liveText = '';
   app.selectedConversationId = 'c1';
@@ -255,5 +258,102 @@ describe('live widgets', () => {
     expect(app.liveText).toContain('Done.');
     expect(app.liveText).not.toContain('get_weather');
     expect(app.activeRun?.status).toBe('completed');
+  });
+});
+
+describe('plugin action and load races (C5-W1)', () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  }
+
+  it('serializes plugin actions so a second action cannot overlap or clear the owner busy flag', async () => {
+    const testPending = deferred<PluginSummary>();
+    vi.mocked(api.testPlugin).mockReturnValue(testPending.promise);
+    vi.mocked(api.plugins).mockResolvedValue([summary()]);
+    vi.mocked(api.patchPlugin).mockResolvedValue(summary({ enabled: false }));
+
+    const testing = app.testPlugin('fixture');
+    expect(app.pluginBusyId).toBe('fixture');
+    await expect(app.updatePlugin('second', { enabled: false })).resolves.toBeUndefined();
+    expect(vi.mocked(api.patchPlugin)).not.toHaveBeenCalled();
+    expect(app.pluginBusyId).toBe('fixture');
+
+    testPending.resolve(summary({ tool_count: 2 }));
+    await expect(testing).resolves.toEqual(summary({ tool_count: 2 }));
+    expect(app.pluginBusyId).toBe('');
+
+    await expect(app.updatePlugin('second', { enabled: false })).resolves.toEqual(summary({ enabled: false }));
+    expect(vi.mocked(api.patchPlugin)).toHaveBeenCalledWith('second', { enabled: false });
+  });
+
+  it('applies only the last-started plugin list load and ignores a stale failure', async () => {
+    const first = deferred<PluginSummary[]>();
+    const second = deferred<PluginSummary[]>();
+    vi.mocked(api.plugins).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+
+    const firstLoad = app.loadPlugins();
+    const secondLoad = app.loadPlugins();
+    second.resolve([summary({ id: 'newer', name: 'Newer' })]);
+    await secondLoad;
+    expect(app.plugins.map(plugin => plugin.id)).toEqual(['newer']);
+    expect(app.pluginsLoaded).toBe(true);
+    expect(app.pluginsLoading).toBe(false);
+
+    first.resolve([summary({ id: 'stale', name: 'Stale' })]);
+    await firstLoad;
+    expect(app.plugins.map(plugin => plugin.id)).toEqual(['newer']);
+    expect(app.pluginsLoading).toBe(false);
+
+    const third = deferred<PluginSummary[]>();
+    const fourth = deferred<PluginSummary[]>();
+    vi.mocked(api.plugins).mockReturnValueOnce(third.promise).mockReturnValueOnce(fourth.promise);
+    const thirdLoad = app.loadPlugins();
+    const fourthLoad = app.loadPlugins();
+    fourth.resolve([summary({ id: 'fresh', name: 'Fresh' })]);
+    await fourthLoad;
+    third.reject(new Error('stale load failed'));
+    await thirdLoad;
+    expect(app.plugins.map(plugin => plugin.id)).toEqual(['fresh']);
+    expect(app.pluginsError).toBe('');
+    expect(app.pluginsLoading).toBe(false);
+  });
+
+  it('teardown bumps action and load tokens so stale settlements cannot clear newer busy state', async () => {
+    vi.mocked(api.plugins).mockResolvedValue([]);
+    const staleAction = deferred<PluginSummary>();
+    vi.mocked(api.testPlugin).mockReturnValue(staleAction.promise);
+    const testing = app.testPlugin('fixture');
+    expect(app.pluginBusyId).toBe('fixture');
+
+    const staleList = deferred<PluginSummary[]>();
+    vi.mocked(api.plugins).mockReturnValueOnce(staleList.promise);
+    const loading = app.loadPlugins();
+    expect(app.pluginsLoading).toBe(true);
+
+    (app as unknown as { teardownWorkspace(): void }).teardownWorkspace();
+    expect(app.pluginBusyId).toBe('');
+    expect(app.pluginAddBusy).toBe(false);
+    expect(app.pluginsLoading).toBe(false);
+    expect(app.pluginsError).toBe('');
+    expect(app.plugins).toEqual([]);
+
+    const freshAction = deferred<PluginSummary>();
+    vi.mocked(api.patchPlugin).mockReturnValue(freshAction.promise);
+    const updating = app.updatePlugin('fixture', { enabled: false });
+    expect(app.pluginBusyId).toBe('fixture');
+
+    staleAction.resolve(summary());
+    await testing;
+    staleList.resolve([summary({ id: 'stale' })]);
+    await loading;
+    expect(app.pluginBusyId).toBe('fixture');
+    expect(app.plugins).toEqual([]);
+
+    freshAction.resolve(summary({ id: 'fixture', enabled: false }));
+    await updating;
+    expect(app.pluginBusyId).toBe('');
   });
 });

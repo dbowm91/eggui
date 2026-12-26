@@ -48572,6 +48572,132 @@ Body text.
     }
 
     #[tokio::test]
+    async fn scheduled_task_patch_validates_a_full_model_binding() {
+        let (_directory, state, connection_id) = scheduled_test_state().await;
+        let now = now_ms();
+        let (task_id, _conversation_id) =
+            scheduled_task_fixture(&state, &connection_id, now + 3_600_000).await;
+        let stored = state
+            .store
+            .get_scheduled_task(task_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.title, "Codex reset watch");
+        assert_eq!(stored.model_connection_id, connection_id);
+        assert_eq!(stored.model_id, "fixture-model");
+
+        let unknown = crate::scheduled_tasks::patch_task(
+            state.clone(),
+            AxumPath(task_id.clone()),
+            Json(crate::scheduled_tasks::PatchTaskInput {
+                title: Some("Should not apply".into()),
+                model_connection_id: Some("missing-connection".into()),
+                model_id: Some("other-model".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+        let body = response_json(unknown).await;
+        assert_eq!(body["code"], "connection_not_found");
+        let stored = state
+            .store
+            .get_scheduled_task(task_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.title, "Codex reset watch");
+        assert_eq!(stored.model_connection_id, connection_id);
+        assert_eq!(stored.model_id, "fixture-model");
+
+        let only_model = crate::scheduled_tasks::patch_task(
+            state.clone(),
+            AxumPath(task_id.clone()),
+            Json(crate::scheduled_tasks::PatchTaskInput {
+                model_id: Some("only-model".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(only_model.status(), StatusCode::BAD_REQUEST);
+        let body = response_json(only_model).await;
+        assert_eq!(body["code"], "invalid_task");
+
+        let only_connection = crate::scheduled_tasks::patch_task(
+            state.clone(),
+            AxumPath(task_id.clone()),
+            Json(crate::scheduled_tasks::PatchTaskInput {
+                model_connection_id: Some(connection_id.clone()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(only_connection.status(), StatusCode::BAD_REQUEST);
+        let body = response_json(only_connection).await;
+        assert_eq!(body["code"], "invalid_task");
+
+        let empty_model = crate::scheduled_tasks::patch_task(
+            state.clone(),
+            AxumPath(task_id.clone()),
+            Json(crate::scheduled_tasks::PatchTaskInput {
+                model_connection_id: Some(connection_id.clone()),
+                model_id: Some("   ".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(empty_model.status(), StatusCode::BAD_REQUEST);
+        let body = response_json(empty_model).await;
+        assert_eq!(body["code"], "invalid_task");
+        let stored = state
+            .store
+            .get_scheduled_task(task_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.model_connection_id, connection_id);
+        assert_eq!(stored.model_id, "fixture-model");
+
+        let second = state
+            .providers
+            .create(eggui_integrations::catalog::ConnectionInput {
+                name: "second".into(),
+                base_url: "http://127.0.0.1:9/v1".into(),
+                models_url: None,
+                api_key_env: None,
+                api_key: None,
+                clear_credentials: false,
+                clear_models_url: false,
+                send_opencode_session: None,
+            })
+            .await
+            .unwrap();
+        let updated = crate::scheduled_tasks::patch_task(
+            state.clone(),
+            AxumPath(task_id.clone()),
+            Json(crate::scheduled_tasks::PatchTaskInput {
+                model_connection_id: Some(format!(" {} ", second.id)),
+                model_id: Some("  second-model  ".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(updated.status(), StatusCode::OK);
+        let body = response_json(updated).await;
+        assert_eq!(body["model_connection_id"], second.id.as_str());
+        assert_eq!(body["model_id"], "second-model");
+        let stored = state
+            .store
+            .get_scheduled_task(task_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.model_connection_id, second.id);
+        assert_eq!(stored.model_id, "second-model");
+    }
+
+    #[tokio::test]
     async fn scheduled_task_patch_reschedules_a_once_task_and_rejects_a_past_time() {
         let (_directory, state, connection_id) = scheduled_test_state().await;
         let now = now_ms();

@@ -1484,11 +1484,51 @@ pub(crate) async fn patch_task(
             "That scheduled task was not found.",
         );
     };
+    // A model binding moves as one pair: either neither field is sent
+    // (leave the binding untouched), or both are sent non-empty and name an
+    // existing connection. The model id is not discovery-validated so an
+    // offline owner can still pin a known id, matching bot patching and
+    // create. Refuse before any mutation or reschedule notification.
+    let model_binding = match (&input.model_connection_id, &input.model_id) {
+        (None, None) => None,
+        (Some(connection_id), Some(model_id)) => {
+            let connection_id = connection_id.trim().to_owned();
+            let model_id = model_id.trim().to_owned();
+            if connection_id.is_empty()
+                || connection_id.len() > 128
+                || model_id.is_empty()
+                || model_id.len() > 512
+            {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_task",
+                    "Model connection and model id must both be non-empty.",
+                );
+            }
+            if state.providers.connection(&connection_id).await.is_none() {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "connection_not_found",
+                    "That provider connection was not found.",
+                );
+            }
+            Some((connection_id, model_id))
+        }
+        _ => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_task",
+                "A model binding needs both a connection and a model.",
+            );
+        }
+    };
     let mut patch = empty_patch();
     patch.title = input.title.clone();
     patch.instructions = input.instructions.clone();
-    patch.model_connection_id = input.model_connection_id.clone();
-    patch.model_id = input.model_id.clone();
+    patch.model_connection_id = model_binding
+        .as_ref()
+        .map(|(connection, _)| connection.clone());
+    patch.model_id = model_binding.map(|(_, model)| model);
     patch.web_search = input.web_search;
     if let Some(mode) = input.notification_mode.clone() {
         if mode != "model_decides" && mode != "always" {

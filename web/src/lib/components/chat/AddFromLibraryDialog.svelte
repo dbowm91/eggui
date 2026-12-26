@@ -26,36 +26,63 @@
   let loading = $state(false);
   let error = $state('');
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let loadToken = 0;
   const titleId = 'add-from-library-title';
 
   const remaining = $derived(libraryRemainingSlots(pendingCount));
   const overflow = $derived(librarySelectionOverflows(pendingCount, selected.length));
 
   async function load() {
+    const token = ++loadToken;
     loading = true;
     error = '';
     try {
-      assets = await libraryAssets({ query: query.trim() || undefined, limit: 30 });
+      const result = await libraryAssets({ query: query.trim() || undefined, limit: 30 });
+      if (loadToken !== token) return;
+      assets = result;
     } catch (cause) {
+      if (loadToken !== token) return;
       error = cause instanceof Error ? cause.message : 'Library could not be loaded.';
     } finally {
-      loading = false;
+      if (loadToken === token) loading = false;
+    }
+  }
+
+  function clearPendingSearch() {
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
     }
   }
 
   $effect(() => {
-    if (!open) return;
+    if (!open) {
+      // Closed: invalidate any in-flight load and drop a pending debounce.
+      loadToken += 1;
+      clearPendingSearch();
+      return;
+    }
     untrack(() => {
       selected = [];
       query = '';
+      clearPendingSearch();
       void load();
     });
+    return () => {
+      // Unmounting or closing must not let a late answer repaint the picker
+      // or let a pending debounce fire after the dialog went away.
+      loadToken += 1;
+      clearPendingSearch();
+    };
   });
 
   function onSearch(event: Event) {
     query = (event.currentTarget as HTMLInputElement).value;
-    if (timer) clearTimeout(timer);
-    timer = setTimeout(() => void load(), 200);
+    clearPendingSearch();
+    timer = setTimeout(() => {
+      timer = undefined;
+      void load();
+    }, 200);
   }
 
   function toggle(id: string) {
