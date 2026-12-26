@@ -183,6 +183,7 @@ import { toasts } from './toasts.svelte';
 import { scheduledState } from './scheduled-state.svelte';
 import { botsState } from './bots-state.svelte';
 import { petState } from './pets/pet-state.svelte';
+import { petLibrary } from './pets/pet-library.svelte';
 import { ownerQueueState } from './owner-queue-state.svelte';
 import { agentsState } from './agents-state.svelte';
 import { spaceState } from './space-state.svelte';
@@ -2738,6 +2739,7 @@ class AppState {
     scheduledState.reset();
     botsState.reset();
     petState.reset();
+    petLibrary.reset();
     ownerQueueState.reset();
     agentsState.reset();
     spaceState.reset();

@@ -10,7 +10,11 @@ vi.mock('./api', async importOriginal => {
     markAllNotificationsRead: vi.fn(),
     deleteNotification: vi.fn(),
     scheduledTasks: vi.fn(),
-    scheduledTaskRuns: vi.fn()
+    scheduledTaskRuns: vi.fn(),
+    patchScheduledTask: vi.fn(),
+    runScheduledTaskNow: vi.fn(),
+    cancelScheduledTaskRun: vi.fn(),
+    deleteScheduledTask: vi.fn()
   };
 });
 
@@ -101,6 +105,11 @@ beforeEach(() => {
   vi.mocked(api.deleteNotification).mockResolvedValue(undefined);
   vi.mocked(api.scheduledTasks).mockResolvedValue([]);
   vi.mocked(api.scheduledTaskRuns).mockResolvedValue([]);
+  vi.mocked(api.patchScheduledTask).mockResolvedValue(task());
+  vi.mocked(api.runScheduledTaskNow).mockResolvedValue(run());
+  vi.mocked(api.cancelScheduledTaskRun).mockResolvedValue(undefined);
+  vi.mocked(api.deleteScheduledTask).mockResolvedValue(undefined);
+  scheduledState.actionBusy = '';
   scheduledState.notifications = [];
   scheduledState.unread = 0;
   scheduledState.tasks = [];
@@ -308,5 +317,49 @@ describe('stale async responses', () => {
     await first;
     expect(scheduledState.notifications.map(item => item.id)).toEqual(['n-new']);
     expect(scheduledState.unread).toBe(2);
+  });
+});
+
+describe('task action serialization', () => {
+  it('blocks every other task action while one is in flight and clears busy only for the owner', async () => {
+    const pending = deferred<ScheduledTask>();
+    vi.mocked(api.patchScheduledTask).mockReturnValueOnce(pending.promise);
+    const first = scheduledState.patchTask('task-a', { state: 'paused' });
+    expect(scheduledState.actionBusy).toBe('task-a');
+
+    await scheduledState.runNow('task-b');
+    expect(api.runScheduledTaskNow).not.toHaveBeenCalled();
+    await scheduledState.stopRun('task-b');
+    expect(api.cancelScheduledTaskRun).not.toHaveBeenCalled();
+    await scheduledState.remove('task-b');
+    expect(api.deleteScheduledTask).not.toHaveBeenCalled();
+    expect(await scheduledState.patchTask('task-b', { state: 'paused' })).toBe(false);
+    expect(api.patchScheduledTask).toHaveBeenCalledTimes(1);
+    expect(scheduledState.actionBusy).toBe('task-a');
+
+    pending.resolve(task({ id: 'task-a', state: 'paused' }));
+    expect(await first).toBe(true);
+    expect(scheduledState.actionBusy).toBe('');
+  });
+
+  it('does not clear a newer action when an action from before reset settles', async () => {
+    const slow = deferred<ScheduledTask>();
+    vi.mocked(api.patchScheduledTask).mockReturnValueOnce(slow.promise);
+    const old = scheduledState.patchTask('task-a', { state: 'paused' });
+    scheduledState.reset();
+    expect(scheduledState.actionBusy).toBe('');
+
+    const newest = deferred<ScheduledTask>();
+    vi.mocked(api.patchScheduledTask).mockReturnValueOnce(newest.promise);
+    const current = scheduledState.patchTask('task-b', { state: 'paused' });
+    expect(scheduledState.actionBusy).toBe('task-b');
+
+    slow.resolve(task({ id: 'task-a', state: 'paused' }));
+    await old;
+    expect(scheduledState.actionBusy).toBe('task-b');
+
+    newest.resolve(task({ id: 'task-b', state: 'paused' }));
+    await current;
+    expect(scheduledState.actionBusy).toBe('');
   });
 });

@@ -1832,8 +1832,13 @@ mod tests {
         );
         let (_directory, store, providers, job) =
             bot_wake_fixture(&output, &brief, "Nothing to report.", None).await;
-        // `process_job` records the diagnostics on the job row.
-        process_job(&store, &providers, &job).await;
+        // `process_job` settles a claimed job and records its diagnostics.
+        let claimed = store
+            .claim_memory_job(job.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        process_job(&store, &providers, &claimed).await;
         let diagnostics = job_diagnostics(&store, &job.id).unwrap_or_default();
         assert!(
             diagnostics.contains("rejected_server=1"),
@@ -1879,7 +1884,12 @@ mod tests {
         let (_directory, store, providers, job) =
             bot_wake_fixture(&output, &brief, ASSISTANT_FACT, None).await;
         // The wake makes no tool call, so nothing but the wake rule taints it.
-        process_job(&store, &providers, &job).await;
+        let claimed = store
+            .claim_memory_job(job.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        process_job(&store, &providers, &claimed).await;
         let diagnostics = job_diagnostics(&store, &job.id).unwrap_or_default();
         assert!(
             diagnostics.contains("rejected_tainted=1"),

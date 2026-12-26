@@ -551,6 +551,7 @@ pub const SCHEDULED_TASK_MAX_ACTIVE: i64 = 10;
 pub const SCHEDULED_TASK_MAX_CONCURRENT_RUNS: i64 = 2;
 pub const SCHEDULED_TASK_MIN_INTERVAL_MS: i64 = 3_600_000;
 pub const SCHEDULED_TASK_RUN_RETENTION: i64 = 200;
+pub const BOT_CHECK_RUN_RETENTION: i64 = 200;
 pub const SCHEDULED_TASK_MAX_FAILURES: i64 = 5;
 pub const SCHEDULED_TASK_RUN_WATCHDOG_MS: i64 = 10 * 60 * 1000;
 pub const SCHEDULED_TASK_CATCH_UP_MS: i64 = 24 * 60 * 60 * 1000;
@@ -9551,6 +9552,40 @@ impl Store {
         .await
     }
 
+    /// Delete finished check runs beyond `keep` per check, newest first by
+    /// `started_at_ms`, so the durable check history stays bounded. In-flight
+    /// runs (finished_at_ms IS NULL) are always preserved and program calls
+    /// cascade with their run. The daily maintenance pass calls this once.
+    pub async fn prune_bot_check_runs(&self, keep: i64) -> Result<usize, StoreError> {
+        let keep = keep.clamp(1, BOT_CHECK_RUN_RETENTION);
+        self.call(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let check_ids: Vec<String> = {
+                let mut statement =
+                    transaction.prepare("SELECT DISTINCT check_id FROM bot_check_runs")?;
+                let rows = statement.query_map([], |row| row.get(0))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            let mut deleted = 0usize;
+            for check_id in check_ids {
+                deleted += transaction.execute(
+                    "DELETE FROM bot_check_runs
+                     WHERE check_id=?1 AND finished_at_ms IS NOT NULL
+                       AND id NOT IN (
+                         SELECT id FROM bot_check_runs
+                         WHERE check_id=?1 AND finished_at_ms IS NOT NULL
+                         ORDER BY started_at_ms DESC,rowid DESC LIMIT ?2
+                       )",
+                    params![check_id, keep],
+                )?;
+            }
+            commit_timed(transaction)?;
+            Ok(deleted)
+        })
+        .await
+    }
+
     /// Startup recovery: mark every in-flight run `failed/interrupted` once.
     /// The `finished_at_ms IS NULL` predicate makes a second call a no-op, so
     /// a restart never rewrites a settled run or duplicates work.
@@ -11226,7 +11261,7 @@ impl Store {
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let now = now_ms();
             let changed = transaction.execute(
-                "UPDATE memory_jobs SET state=?2,last_error=?3,updated_at_ms=?4 WHERE id=?1",
+                "UPDATE memory_jobs SET state=?2,last_error=?3,updated_at_ms=?4 WHERE id=?1 AND state='running'",
                 params![id, state, error, now],
             )?;
             if changed == 1 && matches!(state.as_str(), "done" | "failed") {
@@ -11258,19 +11293,21 @@ impl Store {
             )?;
             let now = now_ms();
             if attempts >= 3 {
-                transaction.execute(
-                    "UPDATE memory_jobs SET state='failed',last_error=?2,updated_at_ms=?3 WHERE id=?1",
+                let changed = transaction.execute(
+                    "UPDATE memory_jobs SET state='failed',last_error=?2,updated_at_ms=?3 WHERE id=?1 AND state='running'",
                     params![id, error, now],
                 )?;
-                transaction.execute(
-                    "UPDATE memory_compaction_spans SET extraction_state='failed'
-                     WHERE extraction_job_id=?1 AND extraction_state='queued'",
-                    [&id],
-                )?;
+                if changed == 1 {
+                    transaction.execute(
+                        "UPDATE memory_compaction_spans SET extraction_state='failed'
+                         WHERE extraction_job_id=?1 AND extraction_state='queued'",
+                        [&id],
+                    )?;
+                }
             } else {
                 let backoff = 30_000_i64 << (attempts.max(1) as u32);
                 transaction.execute(
-                    "UPDATE memory_jobs SET state='queued',last_error=?2,next_attempt_at_ms=?3,updated_at_ms=?4 WHERE id=?1",
+                    "UPDATE memory_jobs SET state='queued',last_error=?2,next_attempt_at_ms=?3,updated_at_ms=?4 WHERE id=?1 AND state='running'",
                     params![id, error, now + backoff.min(300_000), now],
                 )?;
             }
@@ -11677,7 +11714,7 @@ impl Store {
         let error = bounded_optional(error, 500)?;
         self.call(move |connection| {
             connection.execute(
-                "UPDATE memory_maintenance_jobs SET state=?2,last_error=?3,updated_at_ms=?4 WHERE id=?1",
+                "UPDATE memory_maintenance_jobs SET state=?2,last_error=?3,updated_at_ms=?4 WHERE id=?1 AND state='running'",
                 params![id, state, error, now_ms()],
             )?;
             Ok(())
@@ -11692,24 +11729,27 @@ impl Store {
     ) -> Result<(), StoreError> {
         let error = bounded_optional(error, 500)?;
         self.call(move |connection| {
-            let attempts: i64 = connection.query_row(
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let attempts: i64 = transaction.query_row(
                 "SELECT attempts FROM memory_maintenance_jobs WHERE id=?1",
                 [&id],
                 |row| row.get(0),
             )?;
             let now = now_ms();
             if attempts >= 3 {
-                connection.execute(
-                    "UPDATE memory_maintenance_jobs SET state='failed',last_error=?2,updated_at_ms=?3 WHERE id=?1",
+                transaction.execute(
+                    "UPDATE memory_maintenance_jobs SET state='failed',last_error=?2,updated_at_ms=?3 WHERE id=?1 AND state='running'",
                     params![id, error, now],
                 )?;
             } else {
                 let backoff = 120_000_i64 << (attempts.max(1) as u32);
-                connection.execute(
-                    "UPDATE memory_maintenance_jobs SET state='queued',last_error=?2,next_attempt_at_ms=?3,updated_at_ms=?4 WHERE id=?1",
+                transaction.execute(
+                    "UPDATE memory_maintenance_jobs SET state='queued',last_error=?2,next_attempt_at_ms=?3,updated_at_ms=?4 WHERE id=?1 AND state='running'",
                     params![id, error, now + backoff.min(1_800_000), now],
                 )?;
             }
+            commit_timed(transaction)?;
             Ok(())
         })
         .await
@@ -41702,6 +41742,159 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn prune_bot_check_runs_keeps_newest_finished_per_check_and_in_flight() {
+        let (_directory, store) = new_store().await;
+        let bot = store.create_bot(Some("Retention".into())).await.unwrap();
+        let now = now_ms();
+        new_check(&store, &bot.id, "check-retain-a", "Retain A", now).await;
+        new_check(&store, &bot.id, "check-retain-b", "Retain B", now).await;
+
+        let mut runs = Vec::new();
+        for index in 0..5 {
+            let run = store
+                .insert_bot_check_run(NewBotCheckRun {
+                    check_id: "check-retain-a".into(),
+                    started_at_ms: now + index * 1_000,
+                })
+                .await
+                .unwrap();
+            let finished = store
+                .finish_bot_check_run(
+                    run.id.clone(),
+                    BotCheckRunFinish {
+                        exit_code: Some(0),
+                        output_digest: Some(format!("digest-{index}")),
+                        output_excerpt: None,
+                        outcome: "quiet".into(),
+                        wake_id: None,
+                        error_code: None,
+                        error_message: None,
+                        finished_at_ms: now + index * 1_000 + 500,
+                    },
+                )
+                .await
+                .unwrap();
+            runs.push(finished);
+        }
+        for index in 0..2 {
+            let run = store
+                .insert_bot_check_run(NewBotCheckRun {
+                    check_id: "check-retain-b".into(),
+                    started_at_ms: now + index * 1_000,
+                })
+                .await
+                .unwrap();
+            store
+                .finish_bot_check_run(
+                    run.id.clone(),
+                    BotCheckRunFinish {
+                        exit_code: Some(0),
+                        output_digest: Some(format!("b-digest-{index}")),
+                        output_excerpt: None,
+                        outcome: "quiet".into(),
+                        wake_id: None,
+                        error_code: None,
+                        error_message: None,
+                        finished_at_ms: now + index * 1_000 + 500,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let in_flight = store
+            .insert_bot_check_run(NewBotCheckRun {
+                check_id: "check-retain-a".into(),
+                started_at_ms: now + 9_000,
+            })
+            .await
+            .unwrap();
+        store
+            .insert_bot_program_call(NewBotProgramCall {
+                id: "retain-call-old".into(),
+                check_id: "check-retain-a".into(),
+                run_id: runs[0].id.clone(),
+                seq: 0,
+                tool: "fetch".into(),
+                arguments_json: "{}".into(),
+                arguments_digest: "old".into(),
+                started_at_ms: now,
+            })
+            .await
+            .unwrap();
+        store
+            .insert_bot_program_call(NewBotProgramCall {
+                id: "retain-call-new".into(),
+                check_id: "check-retain-a".into(),
+                run_id: runs[4].id.clone(),
+                seq: 0,
+                tool: "fetch".into(),
+                arguments_json: "{}".into(),
+                arguments_digest: "new".into(),
+                started_at_ms: now + 4_000,
+            })
+            .await
+            .unwrap();
+
+        let pruned = store.prune_bot_check_runs(2).await.unwrap();
+        assert_eq!(pruned, 3, "only the three oldest finished runs are removed");
+        let kept = store
+            .list_bot_check_runs("check-retain-a".into(), 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            kept.len(),
+            3,
+            "two newest finished plus the in-flight run remain"
+        );
+        assert!(kept.iter().any(|run| run.id == in_flight.id));
+        assert_eq!(
+            kept.iter()
+                .filter(|run| run.finished_at_ms.is_some())
+                .count(),
+            2
+        );
+        assert!(kept.iter().all(|run| run.id != runs[0].id));
+        assert!(kept.iter().any(|run| run.id == runs[3].id));
+        assert!(kept.iter().any(|run| run.id == runs[4].id));
+        let other = store
+            .list_bot_check_runs("check-retain-b".into(), 100)
+            .await
+            .unwrap();
+        assert_eq!(other.len(), 2, "another check keeps its history");
+        let calls: Vec<String> = store
+            .call(|connection| {
+                let mut statement =
+                    connection.prepare("SELECT id FROM bot_program_calls ORDER BY id")?;
+                let rows = statement.query_map([], |row| row.get(0))?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            calls,
+            vec!["retain-call-new"],
+            "old program calls cascade with their run"
+        );
+
+        let clamped = store.prune_bot_check_runs(0).await.unwrap();
+        assert_eq!(
+            clamped, 2,
+            "keep is clamped to one finished run per check, across both checks"
+        );
+        let kept = store
+            .list_bot_check_runs("check-retain-a".into(), 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            kept.iter()
+                .filter(|run| run.finished_at_ms.is_some())
+                .count(),
+            1
+        );
+        assert!(kept.iter().any(|run| run.id == in_flight.id));
     }
 
     #[tokio::test]

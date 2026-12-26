@@ -35,6 +35,7 @@ import { ownerQueueState } from './owner-queue-state.svelte';
 import { agentsState } from './agents-state.svelte';
 import { spaceState } from './space-state.svelte';
 import { libraryState } from './library-state.svelte';
+import { petLibrary } from './pets/pet-library.svelte';
 import { emptyLibraryView } from './library';
 import type { AuthSession } from './client-api.generated';
 
@@ -83,6 +84,7 @@ beforeEach(() => {
   agentsState.reset();
   spaceState.reset();
   libraryState.reset();
+  petLibrary.reset();
 });
 
 afterEach(async () => {
@@ -175,6 +177,10 @@ describe('sign-out teardown', () => {
     libraryState.focusId = 'lib_1';
     libraryState.focusMissing = true;
     libraryState.focusBusy = true;
+    petLibrary.uploaded = [
+      { id: 'pet-1', name: 'Old Pet', description: '', src: '/api/v1/pets/pet-1/spritesheet', origin: 'uploaded' }
+    ];
+    petLibrary.error = 'stale';
     await app.signOut();
 
     expect(app.session).toBeNull();
@@ -223,6 +229,8 @@ describe('sign-out teardown', () => {
     expect(libraryState.focusId).toBeNull();
     expect(libraryState.focusMissing).toBe(false);
     expect(libraryState.focusBusy).toBe(false);
+    expect(petLibrary.uploaded).toEqual([]);
+    expect(petLibrary.error).toBeNull();
 
     const afterSignOut = vi.mocked(api.conversations).mock.calls.length;
     await vi.advanceTimersByTimeAsync(6_100);

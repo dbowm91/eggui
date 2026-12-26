@@ -83,6 +83,7 @@ class ScheduledState {
   private selectTaskToken = 0;
   private refreshRunsToken = 0;
   private notificationsRequestToken = 0;
+  private actionToken = 0;
 
   get selectedTask(): ScheduledTask | null {
     return this.tasks.find(task => task.id === this.selectedTaskId) ?? null;
@@ -217,6 +218,7 @@ class ScheduledState {
     this.selectTaskToken += 1;
     this.refreshRunsToken += 1;
     this.notificationsRequestToken += 1;
+    this.actionToken += 1;
     this.tasks = [];
     this.runs = [];
     this.notifications = [];
@@ -332,7 +334,9 @@ class ScheduledState {
   }
 
   async patchTask(taskId: string, patch: ScheduledTaskPatch): Promise<boolean> {
+    if (this.actionBusy) return false;
     this.actionBusy = taskId;
+    const token = ++this.actionToken;
     try {
       const saved = await patchScheduledTask(taskId, patch);
       await this.load();
@@ -343,7 +347,7 @@ class ScheduledState {
       toasts.error(messageOf(cause, 'The task could not be updated.'));
       return false;
     } finally {
-      this.actionBusy = '';
+      if (this.actionToken === token) this.actionBusy = '';
     }
   }
 
@@ -356,7 +360,9 @@ class ScheduledState {
   }
 
   async runNow(taskId: string): Promise<void> {
+    if (this.actionBusy) return;
     this.actionBusy = taskId;
+    const token = ++this.actionToken;
     try {
       await runScheduledTaskNow(taskId);
       await this.refreshRuns();
@@ -364,24 +370,28 @@ class ScheduledState {
     } catch (cause) {
       toasts.error(messageOf(cause, 'The task could not be started.'));
     } finally {
-      this.actionBusy = '';
+      if (this.actionToken === token) this.actionBusy = '';
     }
   }
 
   async stopRun(taskId: string): Promise<void> {
+    if (this.actionBusy) return;
     this.actionBusy = taskId;
+    const token = ++this.actionToken;
     try {
       await cancelRunApi(taskId);
       await this.refreshRuns();
     } catch (cause) {
       toasts.error(messageOf(cause, 'The run could not be stopped.'));
     } finally {
-      this.actionBusy = '';
+      if (this.actionToken === token) this.actionBusy = '';
     }
   }
 
   async remove(taskId: string): Promise<void> {
+    if (this.actionBusy) return;
     this.actionBusy = taskId;
+    const token = ++this.actionToken;
     try {
       await deleteScheduledTask(taskId);
       if (this.selectedTaskId === taskId) {
@@ -393,7 +403,7 @@ class ScheduledState {
     } catch (cause) {
       toasts.error(messageOf(cause, 'The task could not be deleted.'));
     } finally {
-      this.actionBusy = '';
+      if (this.actionToken === token) this.actionBusy = '';
     }
   }
 

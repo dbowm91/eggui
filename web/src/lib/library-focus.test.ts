@@ -181,7 +181,7 @@ describe('Library asset focus', () => {
     const target = asset({ id: 'lib_beyond', title: 'Deep Link Target' });
     vi.mocked(api.libraryAsset).mockResolvedValue(target);
     vi.mocked(api.libraryAssets).mockImplementation(async query => {
-      const offset = query.offset ?? 0;
+      const offset = query?.offset ?? 0;
       const prefix = offset === 0 ? 'lib' : 'lib_far';
       return pageOf(
         Array.from({ length: LIBRARY_PAGE_SIZE }, (_, index) => `${prefix}_${offset + index}`),

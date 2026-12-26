@@ -33,6 +33,7 @@
         : null)
   );
   const disabled = $derived(!app.scheduledTasksEnabled);
+  const busy = $derived(scheduledState.actionBusy !== '');
   const browserTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
   const defaultTimezone = $derived(app.taskTimezone || browserTimezone);
 
@@ -230,17 +231,17 @@
             </button>
             {#if menuTaskId === task.id}
               <div class="scheduled-menu" role="menu">
-                <button type="button" role="menuitem" onclick={() => openEdit(task)}>
+                <button type="button" role="menuitem" onclick={() => openEdit(task)} disabled={busy}>
                   <Pencil class="icon-sm" aria-hidden="true" /> Edit
                 </button>
-                <button type="button" role="menuitem" onclick={() => void togglePause(task)}>
+                <button type="button" role="menuitem" onclick={() => void togglePause(task)} disabled={busy}>
                   {#if task.state === 'paused'}<Play class="icon-sm" aria-hidden="true" /> Resume{:else}<Pause class="icon-sm" aria-hidden="true" /> Pause{/if}
                 </button>
                 <button
                   type="button"
                   role="menuitem"
                   onclick={() => void runNow(task)}
-                  disabled={disabled || task.state !== 'active' || scheduledState.actionBusy === task.id}
+                  disabled={disabled || task.state !== 'active' || busy}
                 >
                   <Play class="icon-sm" aria-hidden="true" /> Run now
                 </button>
@@ -248,11 +249,11 @@
                   type="button"
                   role="menuitem"
                   onclick={() => void stopRun(task)}
-                  disabled={scheduledState.actionBusy === task.id}
+                  disabled={busy}
                 >
                   <Square class="icon-sm" aria-hidden="true" /> Stop current run
                 </button>
-                <button type="button" role="menuitem" class="is-danger" onclick={() => void remove(task)}>
+                <button type="button" role="menuitem" class="is-danger" onclick={() => void remove(task)} disabled={busy}>
                   <Trash2 class="icon-sm" aria-hidden="true" /> Delete
                 </button>
               </div>
@@ -271,17 +272,17 @@
           <p class="scheduled-row-meta">{selected.schedule_summary} · {selected.timezone}</p>
         </div>
         <div class="scheduled-detail-actions">
-          <button type="button" class="btn btn--secondary" onclick={() => openEdit(selected)}>Edit</button>
+          <button type="button" class="btn btn--secondary" onclick={() => openEdit(selected)} disabled={busy}>Edit</button>
           {#if selected.state === 'paused'}
-            <button type="button" class="btn btn--secondary" onclick={() => void scheduledState.resume(selected.id)}>Resume</button>
+            <button type="button" class="btn btn--secondary" onclick={() => void scheduledState.resume(selected.id)} disabled={busy}>Resume</button>
           {:else if selected.state !== 'completed'}
-            <button type="button" class="btn btn--secondary" onclick={() => void scheduledState.pause(selected.id)}>Pause</button>
+            <button type="button" class="btn btn--secondary" onclick={() => void scheduledState.pause(selected.id)} disabled={busy}>Pause</button>
           {/if}
           <button
             type="button"
             class="btn btn--primary"
             onclick={() => void scheduledState.runNow(selected.id)}
-            disabled={disabled || selected.state !== 'active' || scheduledState.actionBusy === selected.id}
+            disabled={disabled || selected.state !== 'active' || busy}
           >Run now</button>
         </div>
       </header>

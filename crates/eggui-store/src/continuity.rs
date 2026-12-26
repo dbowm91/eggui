@@ -1043,6 +1043,270 @@ mod tests {
         assert_eq!(spans, 2, "job settlement never deletes a span");
     }
 
+    async fn maintenance_job_state(store: &Store, id: &str) -> (String, i64) {
+        let id = id.to_owned();
+        store
+            .call(move |connection| {
+                Ok(connection.query_row(
+                    "SELECT state,attempts FROM memory_maintenance_jobs WHERE id=?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancelled_extraction_job_ignores_late_finish_and_retry() {
+        let (_directory, store) = setup().await;
+        let bot = store
+            .create_bot(Some("Cancelled extraction".into()))
+            .await
+            .unwrap();
+        let started = begin(&store, &bot.conversation_id).await;
+        let branch = started.run.branch_id.clone();
+        let through = started.user_message.id.clone();
+        let job = store
+            .ensure_compaction_extraction(NewMemoryJob {
+                conversation_id: bot.conversation_id.clone(),
+                branch_id: branch.clone(),
+                through_message_id: through.clone(),
+                run_id: Some(started.run.id.clone()),
+                model_connection_id: "connection".into(),
+                model_id: "model".into(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .apply_compaction_summary(
+                bot.conversation_id.clone(),
+                branch.clone(),
+                through.clone(),
+                "A cancelled extraction.".into(),
+                1,
+                Some(job.id.clone()),
+                "queued".into(),
+            )
+            .await
+            .unwrap();
+        let claimed = store
+            .claim_memory_job(job.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            memory_job_state(&store, &job.id).await,
+            ("running".into(), 1)
+        );
+        assert_eq!(
+            store
+                .cancel_memory_jobs_for_conversation(bot.conversation_id.clone())
+                .await
+                .unwrap(),
+            1
+        );
+        store
+            .finish_memory_job(claimed.id.clone(), "done".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            memory_job_state(&store, &job.id).await,
+            ("cancelled".into(), 1),
+            "a late finish leaves the cancelled job and its attempts unchanged"
+        );
+        assert_eq!(
+            compaction_span_state(&store, &bot.conversation_id, &branch, &through).await,
+            "queued",
+            "a 0-row finish never moves the compaction span"
+        );
+        store
+            .retry_memory_job(job.id.clone(), Some("late_provider_error".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            memory_job_state(&store, &job.id).await,
+            ("cancelled".into(), 1),
+            "a late retry never requeues a cancelled job"
+        );
+        assert_eq!(
+            compaction_span_state(&store, &bot.conversation_id, &branch, &through).await,
+            "queued"
+        );
+    }
+
+    #[tokio::test]
+    async fn running_extraction_job_keeps_first_terminal_state_and_retries_until_cap() {
+        let (_directory, store) = setup().await;
+        let bot = store
+            .create_bot(Some("Terminal extraction".into()))
+            .await
+            .unwrap();
+        let started = begin(&store, &bot.conversation_id).await;
+        let job = store
+            .ensure_compaction_extraction(NewMemoryJob {
+                conversation_id: bot.conversation_id.clone(),
+                branch_id: started.run.branch_id.clone(),
+                through_message_id: started.user_message.id.clone(),
+                run_id: Some(started.run.id.clone()),
+                model_connection_id: "connection".into(),
+                model_id: "model".into(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let claimed = store
+            .claim_memory_job(job.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .finish_memory_job(claimed.id.clone(), "done".into(), None)
+            .await
+            .unwrap();
+        store
+            .finish_memory_job(claimed.id.clone(), "failed".into(), Some("late".into()))
+            .await
+            .unwrap();
+        store
+            .retry_memory_job(claimed.id.clone(), Some("late".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            memory_job_state(&store, &job.id).await,
+            ("done".into(), 1),
+            "only a running job may settle or retry"
+        );
+
+        let retry_bot = store
+            .create_bot(Some("Retry extraction".into()))
+            .await
+            .unwrap();
+        let retry_started = begin(&store, &retry_bot.conversation_id).await;
+        let retry_job = store
+            .ensure_compaction_extraction(NewMemoryJob {
+                conversation_id: retry_bot.conversation_id.clone(),
+                branch_id: retry_started.run.branch_id.clone(),
+                through_message_id: retry_started.user_message.id.clone(),
+                run_id: Some(retry_started.run.id.clone()),
+                model_connection_id: "connection".into(),
+                model_id: "model".into(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        for attempt in 1..=3 {
+            let claimed = store
+                .claim_memory_job(retry_job.id.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(claimed.attempts, attempt);
+            store
+                .retry_memory_job(retry_job.id.clone(), Some("provider_timeout".into()))
+                .await
+                .unwrap();
+            let expected = if attempt < 3 { "queued" } else { "failed" };
+            assert_eq!(
+                memory_job_state(&store, &retry_job.id).await,
+                (expected.into(), attempt)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_maintenance_job_ignores_late_settlement_and_running_jobs_retry_atomic() {
+        let (_directory, store) = setup().await;
+        let job = store
+            .enqueue_memory_maintenance("global".into(), None)
+            .await
+            .unwrap();
+        let claimed = store
+            .claim_memory_maintenance_job(job.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.attempts, 1);
+        store
+            .call({
+                let id = job.id.clone();
+                move |connection| {
+                    connection.execute(
+                        "UPDATE memory_maintenance_jobs SET state='cancelled' WHERE id=?1",
+                        [id],
+                    )?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        store
+            .finish_memory_maintenance_job(job.id.clone(), "done".into(), None)
+            .await
+            .unwrap();
+        store
+            .retry_memory_maintenance_job(job.id.clone(), Some("late".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            maintenance_job_state(&store, &job.id).await,
+            ("cancelled".into(), 1)
+        );
+
+        let retry_job = store
+            .enqueue_memory_maintenance("global".into(), None)
+            .await
+            .unwrap();
+        for attempt in 1..=3 {
+            let claimed = store
+                .claim_memory_maintenance_job(retry_job.id.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(claimed.attempts, attempt);
+            store
+                .retry_memory_maintenance_job(retry_job.id.clone(), Some("provider_busy".into()))
+                .await
+                .unwrap();
+            let expected = if attempt < 3 { "queued" } else { "failed" };
+            assert_eq!(
+                maintenance_job_state(&store, &retry_job.id).await,
+                (expected.into(), attempt)
+            );
+        }
+        store
+            .finish_memory_maintenance_job(retry_job.id.clone(), "done".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            maintenance_job_state(&store, &retry_job.id).await,
+            ("failed".into(), 3)
+        );
+
+        let first_terminal = store
+            .enqueue_memory_maintenance("global".into(), None)
+            .await
+            .unwrap();
+        let claimed = store
+            .claim_memory_maintenance_job(first_terminal.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .finish_memory_maintenance_job(claimed.id.clone(), "done".into(), None)
+            .await
+            .unwrap();
+        store
+            .finish_memory_maintenance_job(claimed.id.clone(), "failed".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            maintenance_job_state(&store, &first_terminal.id).await,
+            ("done".into(), 1)
+        );
+    }
+
     #[tokio::test]
     async fn failed_span_sweep_retries_within_cap_and_skips_unextractable_without_model() {
         let (_directory, store) = setup().await;

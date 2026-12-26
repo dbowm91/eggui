@@ -626,7 +626,64 @@ pub(crate) async fn delete_check(
     if !state.store.delete_bot_check(check.id).await? {
         return Err(CheckError::NotFound);
     }
+    remove_check_script(state, bot, &check.script_path).await;
     Ok(())
+}
+
+/// A stored check script path is workspace-relative and names a file directly
+/// under `checks`. Anything else is skipped rather than joined onto the
+/// workspace root.
+fn relative_check_script(script_path: &str) -> Option<&Path> {
+    let relative = Path::new(script_path);
+    let mut components = relative.components();
+    let first_is_checks = matches!(
+        components.next(),
+        Some(std::path::Component::Normal(name)) if name.to_str() == Some("checks")
+    );
+    if !first_is_checks || components.next().is_none() {
+        return None;
+    }
+    relative
+        .components()
+        .all(|component| matches!(component, std::path::Component::Normal(_)))
+        .then_some(relative)
+}
+
+/// Best-effort removal of a deleted check's script. The row is already gone,
+/// so a workspace lookup or unlink failure is logged and never fails the
+/// request.
+async fn remove_check_script(state: &AppState, bot: &BotRecord, script_path: &str) {
+    let Some(relative) = relative_check_script(script_path) else {
+        tracing::warn!(
+            bot_id = %bot.id,
+            script_path,
+            "skipping removal of a check script outside the check workspace"
+        );
+        return;
+    };
+    let workspace = match state.store.bot_check_workspace(bot.id.clone()).await {
+        Ok(Some(mapping)) => mapping.workspace,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(
+                bot_id = %bot.id,
+                %error,
+                "failed to resolve the check workspace for script removal"
+            );
+            return;
+        }
+    };
+    let path = Path::new(&workspace.root_path).join(relative);
+    if let Err(error) = std::fs::remove_file(&path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(
+            bot_id = %bot.id,
+            path = %path.display(),
+            %error,
+            "failed to remove a deleted check script"
+        );
+    }
 }
 
 pub(crate) async fn list_checks(
@@ -1956,9 +2013,38 @@ mod tests {
         assert!(matches!(invalid, CheckError::Invalid(_)));
 
         delete_check(&state, &bot, &created.id).await.unwrap();
+        assert!(
+            !script_path.is_file(),
+            "deleting a check removes its script file"
+        );
         assert!(list_checks(&state, &bot).await.unwrap().is_empty());
         let gone = delete_check(&state, &bot, &created.id).await.unwrap_err();
         assert!(matches!(gone, CheckError::NotFound));
+    }
+
+    #[test]
+    fn relative_check_script_stays_inside_the_check_workspace() {
+        assert_eq!(
+            relative_check_script("checks/abc.sh"),
+            Some(Path::new("checks/abc.sh"))
+        );
+        assert!(relative_check_script("checks/nested/abc.py").is_some());
+        assert!(relative_check_script("checks/./abc.sh").is_some());
+        for bad in [
+            "",
+            "checks",
+            "checks/",
+            "other/abc.sh",
+            "../checks/abc.sh",
+            "checks/../abc.sh",
+            "/checks/abc.sh",
+        ] {
+            assert_eq!(
+                relative_check_script(bad),
+                None,
+                "{bad:?} must not be joined onto the workspace root"
+            );
+        }
     }
 
     #[tokio::test]

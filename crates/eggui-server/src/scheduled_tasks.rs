@@ -451,6 +451,13 @@ pub(crate) async fn maintenance(state: &AppState) {
         .store
         .prune_read_notifications(now_ms() - eggui_store::NOTIFICATION_READ_RETENTION_MS)
         .await;
+    if let Err(error) = state
+        .store
+        .prune_bot_check_runs(eggui_store::BOT_CHECK_RUN_RETENTION)
+        .await
+    {
+        tracing::warn!(%error, "bot check run prune failed");
+    }
     // Repair any charge a crash lost between the durable Usage event
     // and its ledger row, then return a system-paused bot to active work when
     // allowance is available again. No wake is started here.
@@ -1960,4 +1967,88 @@ pub(crate) async fn notification_events(state: AppState) -> Response {
         .header(axum::http::header::CACHE_CONTROL, "no-cache")
         .body(axum::body::Body::from_stream(stream))
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use eggui_store::{BotCheckRunFinish, NewBotCheck, NewBotCheckRun, Store};
+
+    use super::*;
+    use crate::AppState;
+
+    async fn test_state() -> (tempfile::TempDir, AppState) {
+        let directory = tempfile::tempdir().unwrap();
+        let providers =
+            eggui_integrations::ProviderManager::open(directory.path().join("providers.toml"))
+                .await
+                .unwrap();
+        let store = Store::open(directory.path().join("eggui.sqlite3"))
+            .await
+            .unwrap();
+        let state = AppState::new("127.0.0.1:1", providers, store);
+        (directory, state)
+    }
+
+    #[tokio::test]
+    async fn daily_maintenance_prunes_bot_check_runs_to_the_retention_window() {
+        let (_directory, state) = test_state().await;
+        let bot = state
+            .store
+            .create_bot(Some("Maintenance retention".into()))
+            .await
+            .unwrap();
+        let now = crate::now_ms();
+        state
+            .store
+            .create_bot_check(NewBotCheck {
+                id: "check-maintenance".into(),
+                bot_id: bot.id.clone(),
+                name: "Maintenance".into(),
+                script_path: "checks/check-maintenance.sh".into(),
+                interval_seconds: 600,
+                condition: "nonzero".into(),
+                next_run_at_ms: Some(now + 600_000),
+                language: Some("sh".into()),
+                network: Some("none".into()),
+            })
+            .await
+            .unwrap();
+        for index in 0..(eggui_store::BOT_CHECK_RUN_RETENTION + 1) {
+            let run = state
+                .store
+                .insert_bot_check_run(NewBotCheckRun {
+                    check_id: "check-maintenance".into(),
+                    started_at_ms: now + index * 1_000,
+                })
+                .await
+                .unwrap();
+            state
+                .store
+                .finish_bot_check_run(
+                    run.id,
+                    BotCheckRunFinish {
+                        exit_code: Some(0),
+                        output_digest: Some(format!("digest-{index}")),
+                        output_excerpt: None,
+                        outcome: "quiet".into(),
+                        wake_id: None,
+                        error_code: None,
+                        error_message: None,
+                        finished_at_ms: now + index * 1_000 + 500,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            state.store.table_counts().await.unwrap()["bot_check_runs"],
+            eggui_store::BOT_CHECK_RUN_RETENTION + 1
+        );
+        maintenance(&state).await;
+        assert_eq!(
+            state.store.table_counts().await.unwrap()["bot_check_runs"],
+            eggui_store::BOT_CHECK_RUN_RETENTION,
+            "daily maintenance prunes check runs to the retention window"
+        );
+    }
 }
